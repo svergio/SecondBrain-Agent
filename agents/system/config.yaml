@@ -1,0 +1,51 @@
+# scan_roots: optional override (default from paths.local.yaml / SECOND_BRAIN_SCAN_ROOTS)
+crawl_mode: exhaustive
+ollama_model: deepseek-r1:14b
+ollama_host: http://localhost:11434
+temperature: 0.05
+rag_context_enabled: true
+rag_context_top_k: 6
+rag_context_max_total_chars: 4500
+max_file_size_bytes: 300000
+max_depth: 12
+max_files_per_project: 80
+max_projects_per_run: 10
+max_runtime_minutes: 300
+max_files_total: 220000
+max_bytes_total: 3000000000
+checkpoint_every_n_files: 500
+inventory_shard_size: 2000
+summarize_every_n_dirs: 12
+follow_symlinks: false
+interesting_extensions:
+  - .py
+  - .md
+  - .json
+  - .yml
+  - .yaml
+  - .toml
+  - .ts
+  - .tsx
+  - .js
+  - .ps1
+exclude_dir_names:
+  - .git
+  - node_modules
+  - __pycache__
+  - .venv
+  - venv
+  - .cursor
+exclude_globs:
+  - '**/site-packages/**'
+  - '**/dist/**'
+  - '**/build/**'
+  - '**/.next/**'
+  - '**/target/**'
+  - '**/tmp/**'
+  - '**/Temp/**'
+  - '**/$RECYCLE.BIN/**'
+  - '**/System Volume Information/**'
+  - '**/docker-data/**'
+  - '**/ollama/**'
+  - '**/huggingface/**'
+  - '**/.cache/**'

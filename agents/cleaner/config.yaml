@@ -1,0 +1,12 @@
+# allowed_roots / blocked_roots default from vault layout; override here if needed
+ollama_model: deepseek-r1:14b
+ollama_host: http://localhost:11434
+llm_provider: ollama
+temperature: 0.05
+max_actions_per_llm_batch: 6
+max_note_body_chars: 8000
+use_llm: true
+passthrough_without_llm: true
+rag_context_enabled: true
+rag_context_top_k: 5
+rag_context_max_total_chars: 4000

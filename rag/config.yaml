@@ -1,0 +1,7 @@
+# smart_env_dir: /path/to/your/vault/.smart-env
+embedding_model_key: TaylorAI/bge-micro-v2
+require_obsidian: true
+reindex_wait_sec: 300
+reindex_poll_sec: 3
+source_preview_chars: 1800
+top_k: 6

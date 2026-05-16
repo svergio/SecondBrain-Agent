@@ -1,0 +1,11 @@
+ollama_model: deepseek-r1:14b
+ollama_host: http://localhost:11434
+temperature: 0.1
+max_notes_per_run: 80
+max_note_chars: 16000
+large_note_chars: 8000
+max_links_per_note: 6
+dry_run: false
+rag_context_enabled: true
+rag_context_top_k: 5
+rag_context_max_total_chars: 4000
