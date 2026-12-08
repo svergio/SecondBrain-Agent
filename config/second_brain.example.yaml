@@ -114,6 +114,7 @@ pipelines:
     tools: []
 
 vault:
+  # Thematic vault sections (PARA Areas/Resources). Key name "families" is legacy / frontmatter id.
   families:
     - Ideas
     - Creative

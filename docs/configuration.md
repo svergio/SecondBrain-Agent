@@ -5,7 +5,7 @@
 | Слой | Файл | Что хранить |
 |---|---|---|
 | Секреты и пути | `.env` | API-ключи, URL серверов, абсолютный путь к vault |
-| Поведение агентов | `config/second_brain.yaml` | Модели по ролям, тулы, `max_steps`, семейства |
+| Поведение агентов | `config/second_brain.yaml` | Модели по ролям, тулы, `max_steps`, тематические разделы |
 
 Приоритет при чтении: **переменная окружения → YAML → нейтральный fallback в коде**.
 
@@ -108,6 +108,7 @@ pipelines:
     tools: [vault_rag, obsidian_search]
 
 vault:
+  # families = тематические разделы vault (Areas/Resources), корневые папки вроде Homelab/
   families:
     - AI
     - Homelab
@@ -126,6 +127,8 @@ vault:
   incoming_convert:
     use_vlm: true
 ```
+
+`vault.families` — список **тематических разделов** (корневых папок). В терминах PARA это ближе к Areas / Resources, не к «семьям». Ключ `families` в YAML сохранён для совместимости с полем frontmatter `family:`.
 
 Подстройте `tools` и `max_steps` под свою задачу: меньше шагов — быстрее и дешевле; больше — глубже обход vault/web.
 
