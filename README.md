@@ -10,7 +10,7 @@
 ## Возможности
 
 - ReAct-цикл тулов: ответы инструментов возвращаются в контекст как `ToolMessage`; после `max_steps` — мягкое приземление (`tools=[]` + финальный ответ)
-- Пайплайны: курация Raw → семейные заметки, wiki, thought-заметки, VLM-ingest, конвертация PDF/DOCX, hybrid-оркестратор
+- Пайплайны: курация Raw → заметки тематических разделов, wiki, thought-заметки, VLM-ingest, конвертация PDF/DOCX, hybrid-оркестратор
 - Инструменты: `vault_rag` / grep / Obsidian Local REST / веб-поиск / scrape / vision / skills / делегирование на роль `tools`
 - Headroom-сжатие длинных диалогов без потери связки `tool_calls` ↔ `ToolMessage`
 
@@ -27,7 +27,7 @@ cp .env.example .env
 # В .env: URL провайдера, API-ключ, путь к Obsidian vault
 
 cp config/second_brain.example.yaml config/second_brain.yaml
-# В YAML: id моделей по ролям, тулы и max_steps пайплайнов, папки семейств
+# В YAML: id моделей по ролям, тулы и max_steps пайплайнов, тематические разделы vault
 
 python scripts/second_brainctl.py status
 python scripts/second_brainctl.py incoming-convert
@@ -40,7 +40,7 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 | Файл | Содержимое |
 |---|---|
 | `.env` | Секреты, URL провайдера (`LLM_BASE_URL` / `OMLX_BASE_URL`), ключи, путь к vault |
-| `config/second_brain.yaml` | Модели по ролям, списки тулов, `max_steps`, семейства vault |
+| `config/second_brain.yaml` | Модели по ролям, списки тулов, `max_steps`, тематические разделы vault |
 
 ### Внешние зависимости
 
@@ -71,7 +71,7 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 | [docs/configuration.md](docs/configuration.md) | `.env` vs YAML, профили провайдеров |
 | [docs/architecture.md](docs/architecture.md) | Харнес, брокер, пайплайны |
 | [docs/paths.md](docs/paths.md) | Структура vault |
-| [docs/obsidian.md](docs/obsidian.md) | Семейства, bases, защита папок |
+| [docs/obsidian.md](docs/obsidian.md) | Тематические разделы, bases, защита папок |
 
 ## Структура репозитория
 

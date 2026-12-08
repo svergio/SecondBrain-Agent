@@ -39,7 +39,7 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 |---|---|
 | `status` / `monitor` | Локи, очереди, зонд LLM-endpoint |
 | `incoming-convert` | PDF/DOCX → markdown в Raw |
-| `curate-raw` | Decide + синтез семейных заметок |
+| `curate-raw` | Decide + синтез заметок тематических разделов |
 | `vlm-ingest --path …` | Скриншот / картинка → Raw inbox |
 | `thought-batch` / `thought-write` | Глубокие заметки из Raw |
 | `wiki-search` / `wiki-write` / `wiki-link` / `wiki-audit` | Wiki-пайплайн |

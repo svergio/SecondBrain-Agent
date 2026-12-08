@@ -1,30 +1,28 @@
 # Конвенции Obsidian
 
-## Семейства
+## Тематические разделы
 
-Курируемые заметки живут в папках семейств. Список задаётся в `config/second_brain.yaml` → `vault.families` (например `Homelab`, `Work-Dev`, `Startups`, …). У каждого семейства должен быть `_HOME.md` как хаб: свежие ссылки, scope и точки входа для агентов (`hubs-update`).
+Курируемые заметки живут в **корневых тематических папках** vault (в духе Areas / Resources из PARA: постоянные зоны вроде `Homelab`, `Work-Dev`, `Startups`). Список задаётся в `config/second_brain.yaml` → `vault.families` (ключ конфигурации исторический; по смыслу это разделы, не «семьи»).
+
+У каждого раздела желателен `_HOME.md` — хаб вроде MOC (Map of Content): свежие ссылки, scope и точки входа для агентов (`hubs-update`).
 
 ## Форма заметки
 
-- YAML frontmatter: `title`, `tags`, опционально `family`, `sources`, даты
+- YAML frontmatter: `title`, `tags`, опционально `family` (id раздела), `sources`, даты
 - Obsidian Flavored Markdown: wikilinks `[[Note]]`, callouts, embeds
-- Предпочтительно одна каноническая заметка на тему; `curate-raw` склеивает связанные Raw-чаты в группы
+- Одна каноническая заметка на тему; `curate-raw` сливает связанные чаты из Raw в одну заметку раздела
 
 ## Bases / Canvas
 
-- Файлы `.base` — отфильтрованные таблицы по свойствам семейства (status, project, tags)
-- Файлы `.canvas` — пространственные карты проектов; агенты могут ссылаться на пути, но не подменяют ручную раскладку canvas, если пайплайн явно не пишет их
+- Файлы `.base` — отфильтрованные таблицы по свойствам раздела (status, project, tags)
+- Файлы `.canvas` — пространственные карты проектов; агенты могут ссылаться на пути, но не подменяют ручную раскладку, пока пайплайн явно не пишет canvas
 
 ## Безопасность
 
-- Агенты отказываются писать в папки из `vault.protected_folders` (по умолчанию `Важно/`)
-- Promote с высокой уверенностью идёт в `Promotion/` через явную очередь
-- Удаление шума/smoke в Raw в `curate-raw` — намеренное; архивы под `Экспорты чатов/` сохраняются
+- Агенты не пишут в личные защищённые папки из `vault.protected_folders` (часто `Важно/`)
+- Высокая уверенность → `Promotion/` только через явный enqueue
+- Удаление шума из Raw в `curate-raw` намеренное; архивы чатов (если есть) остаются на месте
 
 ## Local REST
 
-Все интерактивные put/get/search заметок идут через плагин Obsidian Local REST API, чтобы приложение оставалось источником правды для UI-состояния vault. Настройка ключа и порта — [installation.md](installation.md) и [configuration.md](configuration.md).
-
-## Связь с агентом
-
-Vault grounding подмешивает `_HOME` и снимок структуры перед задачей. Поиск: `vault_rag` → `obsidian_get` / `_HOME` → `vault_grep`. Тяжёлый обход тулов роль `decision` может делегировать на роль `tools` (`harness.allow_delegate`).
+Put/get/search заметок идут через плагин Obsidian Local REST API, чтобы открытый Obsidian оставался источником истины для UI vault.
