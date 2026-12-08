@@ -1,5 +1,8 @@
 # SecondBrain-Agent
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+
 Автономный агентный движок для [Obsidian](https://obsidian.md): LangGraph ReAct-харнес, гибридный локальный RAG (`vault_rag`: FTS5 + эмбеддинги) и сжатие контекста через Headroom.
 
 Работает с **любым OpenAI-совместимым API** — локальным (Ollama, LM Studio, vLLM, llama.cpp / llama-swap, oMLX) или облачным (OpenRouter, OpenAI, DeepSeek, Together). Можно назначить 2–3 модели по ролям (`decision` / `tools` / `vision`) или одну универсальную модель на все роли.
@@ -14,7 +17,7 @@
 ## Быстрый старт (≈5 минут)
 
 ```bash
-git clone <url-репозитория> SecondBrain-Agent
+git clone https://github.com/svergio/SecondBrain-Agent.git
 cd SecondBrain-Agent
 
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
