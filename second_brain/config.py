@@ -21,6 +21,7 @@ DEFAULT_DECISION_MODEL = "decision-model"
 DEFAULT_TOOLS_MODEL = "tools-model"
 DEFAULT_VISION_MODEL = "vision-model"
 DEFAULT_CODER_MODEL = "coder-model"
+DEFAULT_STT_MODEL = "Qwen3-ASR-1.7B-8bit"
 DEFAULT_EMBEDDINGS_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_VAULT_FAMILIES = [
     "Ideas",
@@ -472,6 +473,58 @@ def vision_model() -> str:
     )
 
 
+def stt_model() -> str:
+    """Speech-to-text model id (YAML role: models.stt). OpenAI-compatible /audio/transcriptions."""
+    return (
+        env("LOCAL_STT_MODEL")
+        or _yaml_model("stt", DEFAULT_STT_MODEL)
+        or DEFAULT_STT_MODEL
+    )
+
+
+def stt_language() -> str:
+    """STT language hint (ENV LOCAL_STT_LANG or YAML audio.language)."""
+    raw = env("LOCAL_STT_LANG")
+    if raw:
+        return raw.strip()
+    yaml_lang = yaml_get("audio", "language", default="")
+    if isinstance(yaml_lang, str) and yaml_lang.strip():
+        return yaml_lang.strip()
+    return "Russian"
+
+
+def stt_prompt() -> str:
+    """Optional ASR prompt (ENV LOCAL_STT_PROMPT or YAML audio.prompt). Empty → pipeline default."""
+    raw = env("LOCAL_STT_PROMPT")
+    if raw:
+        return raw.strip()
+    yaml_prompt = yaml_get("audio", "prompt", default="")
+    if isinstance(yaml_prompt, str):
+        return yaml_prompt.strip()
+    return ""
+
+
+def audio_api_base() -> str:
+    """OpenAI-compatible base for /audio/transcriptions (ENV → YAML audio.base_url → LLM/VLM base)."""
+    raw = (
+        env("LOCAL_AUDIO_BASE_URL")
+        or env("LOCAL_VLM_BASE_URL")
+        or str(yaml_get("audio", "base_url", default="") or "").strip()
+        or api_base()
+        or "http://127.0.0.1:8000/v1"
+    )
+    return normalize_api_base(raw) or "http://127.0.0.1:8000/v1"
+
+
+def audio_api_key() -> str:
+    return (
+        env("LOCAL_AUDIO_API_KEY")
+        or env("LOCAL_VLM_API_KEY")
+        or api_key()
+        or "local"
+    )
+
+
 def vision_validator_model() -> str:
     """Multimodal validator (defaults to decision model)."""
     return env("LOCAL_VISION_VALIDATOR_MODEL", decision_model())
@@ -860,8 +913,10 @@ TEXT_LLM_COMMANDS = frozenset(
         "promote-queued",
         "hubs-update",
         "contradict-scan",
-        "tg-audio",
-        "tg-audio-loop",
+        "telegram",
+        "telegram-loop",
+        "audio-ingest",
+        "audio-loop",
     }
 )
 VISION_LLM_COMMANDS = frozenset({"vlm-ingest"})
@@ -916,6 +971,7 @@ def prompt_template_vars() -> dict[str, str]:
         "vision_model": vision_model(),
         "coder_model": coder_model(),
         "validator_model": vision_validator_model(),
+        "stt_model": stt_model(),
     }
 
 

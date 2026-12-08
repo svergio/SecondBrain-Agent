@@ -60,7 +60,8 @@ from second_brain.pipelines.thought import (  # noqa: E402
     run_thought_batch,
     run_thought_write,
 )
-from second_brain.pipelines.tg_audio import run_tg_audio_loop, run_tg_audio_once  # noqa: E402
+from second_brain.pipelines.audio_stt import run_audio_ingest, run_audio_loop  # noqa: E402
+from second_brain.pipelines.telegram_bot import run_telegram_loop, run_telegram_once  # noqa: E402
 from second_brain.pipelines.vlm_ingest import run_vlm_ingest  # noqa: E402
 from second_brain.pipelines.incoming_convert import convert_incoming  # noqa: E402
 from second_brain.pipelines.wiki import load_state as load_wiki_state  # noqa: E402
@@ -239,8 +240,10 @@ def main() -> int:
             "promote-queued",
             "vlm-ingest",
             "incoming-convert",
-            "tg-audio",
-            "tg-audio-loop",
+            "audio-ingest",
+            "audio-loop",
+            "telegram",
+            "telegram-loop",
             "raw-drain",
             "vault-rag-reindex",
             "vault-rag-search",
@@ -721,9 +724,32 @@ def main() -> int:
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 2
-    if args.command == "tg-audio":
+    if args.command == "audio-ingest":
         try:
-            result = run_tg_audio_once(
+            result = run_audio_ingest(vault)
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 2
+    if args.command == "audio-loop":
+        try:
+            result = run_audio_loop(
+                vault,
+                sleep_seconds=max(1, int(args.sleep_seconds or 5)),
+                once=False,
+            )
+        except KeyboardInterrupt:
+            print(json.dumps({"ok": True, "stopped": True}))
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 2
+    if args.command == "telegram":
+        try:
+            result = run_telegram_once(
                 vault,
                 model=args.model if args.model != config.default_model() else "",
             )
@@ -732,9 +758,9 @@ def main() -> int:
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 2
-    if args.command == "tg-audio-loop":
+    if args.command == "telegram-loop":
         try:
-            run_tg_audio_loop(
+            run_telegram_loop(
                 vault,
                 model=args.model if args.model != config.default_model() else "",
                 sleep_seconds=max(1, int(args.sleep_seconds or 2)),

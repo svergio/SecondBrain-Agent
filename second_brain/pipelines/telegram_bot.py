@@ -1,6 +1,7 @@
 """Telegram bot: draft buffer + buttons, /ask vault query.
 
-Env: TELEGRAM_BOT_TOKEN, LOCAL_AUDIO_*, LOCAL_STT_MODEL, OMLX_* (MainW /ask)
+Uses second_brain.pipelines.audio_stt for transcription.
+Env: TELEGRAM_BOT_TOKEN; STT via LOCAL_AUDIO_* / LOCAL_STT_* (see audio_stt).
 """
 
 from __future__ import annotations
@@ -19,55 +20,24 @@ from typing import Any
 
 from .. import config
 from ..gpu_lock import acquire_gpu
+from .audio_stt import (
+    AUDIO_EXTS,
+    inbox_dir,
+    now_utc,
+    stt_model,
+    transcribe_audio,
+)
 
-AUDIO_EXTS = {".ogg", ".oga", ".mp3", ".wav", ".m4a", ".webm", ".flac"}
-DEFAULT_STT = "Qwen3-ASR-1.7B-8bit"
 HELP_TEXT = (
     "Черновик: отправь несколько текстов или голосовых — бот ответит reply с кнопками.\n"
     "Создать заметку — один файл в Raw/inbox/.\n"
-    "Спросить vault — RAG + Obsidian (brilliance на MainW).\n"
+    "Спросить vault — RAG + Obsidian (vault RAG).\n"
     "Быстрый вопрос: /ask текст или голос с подписью /ask."
 )
 _ASK_CMD = re.compile(r"(?is)^/ask(?:@\w+)?(?:\s+(.+))?$")
 _CB_CREATE = "c:create"
 _CB_ASK = "c:ask"
 _CB_RESET = "c:reset"
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def audio_api_base() -> str:
-    base = (
-        config.env("LOCAL_AUDIO_BASE_URL")
-        or config.env("LOCAL_VLM_BASE_URL")
-        or config.api_base()
-        or "http://127.0.0.1:8000/v1"
-    )
-    base = base.replace("host.docker.internal", "127.0.0.1").rstrip("/")
-    if not base.endswith("/v1"):
-        base = f"{base}/v1"
-    return base
-
-
-def audio_api_key() -> str:
-    return (
-        config.env("LOCAL_AUDIO_API_KEY")
-        or config.env("LOCAL_VLM_API_KEY")
-        or config.api_key()
-        or "local"
-    )
-
-
-def stt_model() -> str:
-    return config.env("LOCAL_STT_MODEL") or DEFAULT_STT
-
-
-def inbox_dir(vault: Path) -> Path:
-    path = vault / "Raw" / "inbox"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
 
 
 def state_path(vault: Path) -> Path:
@@ -199,105 +169,6 @@ def tg_download_file(file_id: str, dest: Path) -> Path:
     with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310
         dest.write_bytes(resp.read())
     return dest
-
-
-RU_ASR_PROMPT = (
-    "Распознай речь. Выведи ТОЛЬКО дословный текст говорящего на русском языке. "
-    "Запрещено: перевод, английский, пояснения, кавычки."
-)
-
-
-def _strip_stt_meta(text: str) -> str:
-    text = (text or "").strip()
-    if not text:
-        return ""
-    qs = re.findall(r"[«\"']([^»\"']{4,})[»\"']", text)
-    if qs:
-
-        def score(s: str) -> tuple[int, int]:
-            cyr = sum(1 for ch in s if "а" <= ch.lower() <= "я" or ch.lower() == "ё")
-            return (cyr, len(s))
-
-        best = max(qs, key=score)
-        if score(best)[0] >= 3:
-            return best.strip()
-    m = re.search(
-        r"(?is)(?:transcribed as|translates to|following words|says|saying)\s*[:：]?\s*[«\"']?(.*)",
-        text,
-    )
-    if m:
-        return m.group(1).strip(" «»\"'")
-    return text
-
-
-def _cyr_ratio(text: str) -> float:
-    letters = [ch for ch in text if ch.isalpha()]
-    if not letters:
-        return 0.0
-    cyr = sum(1 for ch in letters if "а" <= ch.lower() <= "я" or ch.lower() == "ё")
-    return cyr / len(letters)
-
-
-def _stt_once(path: Path, *, model: str, language: str, prompt: str) -> str:
-    boundary = f"----stt{int(time.time() * 1000)}"
-    raw = path.read_bytes()
-    fields = [("model", model), ("temperature", "0")]
-    if language and language.lower() not in {"auto", ""}:
-        fields.append(("language", language))
-    if prompt:
-        fields.append(("prompt", prompt))
-    chunks: list[bytes] = []
-    for name, value in fields:
-        chunks.append(
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode()
-        )
-    chunks.append(
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
-            f"Content-Type: application/octet-stream\r\n\r\n"
-        ).encode()
-        + raw
-        + b"\r\n"
-    )
-    chunks.append(f"--{boundary}--\r\n".encode())
-    body = b"".join(chunks)
-    req = urllib.request.Request(
-        audio_api_base().rstrip("/") + "/audio/transcriptions",
-        data=body,
-        headers={
-            "Authorization": f"Bearer {audio_api_key()}",
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=300) as resp:  # noqa: S310
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    if isinstance(data, dict) and data.get("text") is not None:
-        return _strip_stt_meta(str(data.get("text") or ""))
-    raise RuntimeError(f"stt empty: {data!r}"[:500])
-
-
-def transcribe_audio(
-    path: Path,
-    *,
-    model: str | None = None,
-    prompt: str = "",
-    language: str | None = None,
-) -> str:
-    mid = (model or stt_model()).strip()
-    lang = (language if language is not None else (config.env("LOCAL_STT_LANG") or "ru")).strip()
-    asr_prompt = (prompt or config.env("LOCAL_STT_PROMPT") or RU_ASR_PROMPT).strip()
-    text = _stt_once(path, model=mid, language=lang, prompt=asr_prompt)
-    if _cyr_ratio(text) < 0.35 and (lang.lower() in {"ru", "russian", "рус"} or not lang):
-        retry_prompt = (
-            "Это русская речь. Напиши дословно по-русски то, что сказано. "
-            "Только кириллица и пунктуация. Никакого English."
-        )
-        text2 = _stt_once(path, model=mid, language="ru", prompt=retry_prompt)
-        if _cyr_ratio(text2) >= _cyr_ratio(text):
-            text = text2
-    return text
 
 
 def _extract_audio_ref(message: dict[str, Any]) -> tuple[str, str] | None:
@@ -491,7 +362,7 @@ def add_voice_to_draft(vault: Path, message: dict[str, Any]) -> dict[str, Any]:
     out_dir = inbox_dir(vault)
     audio_path = out_dir / f"tg-{stamp}-{kind}.ogg"
     tg_send_chat_action(chat_id, "typing")
-    lock = acquire_gpu(vault, "tg-audio")
+    lock = acquire_gpu(vault, "audio-stt")
     try:
         tg_download_file(file_id, audio_path)
         transcript = transcribe_audio(audio_path)
@@ -584,7 +455,7 @@ def ask_from_voice(vault: Path, message: dict[str, Any], *, model: str = "") -> 
     out_dir = inbox_dir(vault)
     audio_path = out_dir / f"tg-{stamp}-{kind}.ogg"
     tg_send_chat_action(chat_id, "typing")
-    lock = acquire_gpu(vault, "tg-audio")
+    lock = acquire_gpu(vault, "audio-stt")
     try:
         tg_download_file(file_id, audio_path)
         question = inline_q or transcribe_audio(audio_path)
@@ -700,7 +571,7 @@ def handle_message(vault: Path, message: dict[str, Any], *, model: str = "") -> 
     return None
 
 
-def run_tg_audio_once(vault: Path, *, model: str = "") -> dict[str, Any]:
+def run_telegram_once(vault: Path, *, model: str = "") -> dict[str, Any]:
     if not _tg_token():
         return {"ok": False, "error": "TELEGRAM_BOT_TOKEN missing"}
     spath = state_path(vault)
@@ -745,7 +616,7 @@ def run_tg_audio_once(vault: Path, *, model: str = "") -> dict[str, Any]:
     return {"ok": True, "handled": handled, "count": len(handled), "offset": offset}
 
 
-def run_tg_audio_loop(
+def run_telegram_loop(
     vault: Path,
     *,
     model: str = "",
@@ -753,12 +624,12 @@ def run_tg_audio_loop(
 ) -> dict[str, Any]:
     cycles = 0
     total = 0
-    logging.info("tg bot loop start stt=%s", stt_model())
+    logging.info("telegram bot loop start stt=%s", stt_model())
     while True:
-        out = run_tg_audio_once(vault, model=model)
+        out = run_telegram_once(vault, model=model)
         cycles += 1
         total += int(out.get("count") or 0)
         if out.get("count"):
-            logging.info("tg bot cycle=%s handled=%s", cycles, out.get("count"))
+            logging.info("telegram bot cycle=%s handled=%s", cycles, out.get("count"))
         time.sleep(max(1, sleep_seconds))
     return {"ok": True, "cycles": cycles, "total": total}

@@ -7,6 +7,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 from langchain.tools import tool
@@ -387,6 +388,41 @@ def tool_vision_peek(image_rel: str = "", prompt: str = "") -> str:
     return f"image={res.get('image')} model={res.get('model')}\n{text}"
 
 
+def tool_transcribe_audio(path: str) -> str:
+    """Transcribe an audio file via local STT (OpenAI-compatible /audio/transcriptions)."""
+    from .gpu_lock import acquire_gpu
+    from .pipelines.audio_stt import AUDIO_EXTS, stt_model, transcribe_audio
+
+    raw = (path or "").strip()
+    if not raw:
+        return "transcribe_audio error: empty path"
+    vault = config.vault_root().resolve()
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        under_vault = (vault / candidate).resolve()
+        if under_vault.is_file():
+            candidate = under_vault
+        else:
+            candidate = resolve_path(raw)
+    else:
+        candidate = resolve_path(raw)
+    if candidate.suffix.lower() not in AUDIO_EXTS:
+        return f"transcribe_audio error: unsupported_ext:{candidate.suffix} allowed={sorted(AUDIO_EXTS)}"
+    if not candidate.is_file():
+        return f"transcribe_audio error: not a file: {candidate}"
+    lock = acquire_gpu(vault, "audio-stt")
+    try:
+        text = transcribe_audio(candidate)
+    except Exception as exc:  # noqa: BLE001
+        return f"transcribe_audio error: {exc}"
+    finally:
+        lock.release()
+    text = (text or "").strip()
+    if not text:
+        return f"transcribe_audio error: stt_empty path={candidate.name} model={stt_model()}"
+    return f"path={candidate}\nmodel={stt_model()}\n{text[:8000]}"
+
+
 def tool_scrape_site(url: str, css_selector: str = "", max_chars: int = 8000) -> str:
     """Fetch a page via Scrapling MCP when live, else urllib+selector fallback."""
     url = (url or "").strip()
@@ -684,6 +720,11 @@ def build_tools(
         return _wrap("vision_peek", lambda **_: tool_vision_peek(image_rel, prompt))()
 
     @tool
+    def transcribe_audio(path: str) -> str:
+        """Transcribe vault/local audio (.ogg/.mp3/.wav/…) via STT."""
+        return _wrap("transcribe_audio", lambda **_: tool_transcribe_audio(path))()
+
+    @tool
     def scrape_site(url: str, css_selector: str = "", max_chars: int = 8000) -> str:
         """Scrape a site (Scrapling MCP if up, else urllib+selector)."""
         return _wrap("scrape_site", lambda **_: tool_scrape_site(url, css_selector, max_chars))()
@@ -750,6 +791,7 @@ def build_tools(
         scrape_site,
         calendar_now,
         vision_peek,
+        transcribe_audio,
         obsidian_status,
         obsidian_list,
         obsidian_get,

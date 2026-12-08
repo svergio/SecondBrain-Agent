@@ -15,6 +15,8 @@ models:
   tools: your-tools-model
   vision: your-vision-model
   coder: your-coder-model
+  # Speech-to-text via OpenAI-compatible /audio/transcriptions (Qwen-ASR, Whisper, …)
+  stt: Qwen3-ASR-1.7B-8bit
   embeddings:
     backend: st
     model: sentence-transformers/all-MiniLM-L6-v2
@@ -22,6 +24,12 @@ models:
   planner_candidates: []
   # Models that trigger longer VRAM swap cooldown when rotating between them
   heavy: []
+
+# Optional: dedicated STT endpoint / language (secrets & vault stay in .env)
+audio:
+  # base_url: http://127.0.0.1:8000/v1
+  language: Russian
+  # prompt: ""
 
 harness:
   headroom_enabled: true
@@ -69,6 +77,7 @@ pipelines:
       - fetch_url
       - scrape_site
       - vision_peek
+      - transcribe_audio
       - delegate_to_inkling
   wiki_extract:
     max_steps: 8
@@ -92,6 +101,7 @@ pipelines:
       - scrape_site
       - list_skills
       - load_skill
+      - transcribe_audio
   thought_write:
     max_steps: 8
     max_tokens: 4000
@@ -105,6 +115,7 @@ pipelines:
       - fetch_url
       - scrape_site
       - vision_peek
+      - transcribe_audio
       - list_skills
       - load_skill
       - calendar_now
@@ -114,6 +125,7 @@ pipelines:
     tools: []
 
 vault:
+  # Thematic vault sections (PARA Areas/Resources). Key name "families" is legacy / frontmatter id.
   families:
     - Ideas
     - Creative

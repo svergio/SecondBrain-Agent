@@ -10,9 +10,9 @@ flowchart TB
   curate --> decide["curate-decide (роль decision)"]
   decide --> toolsPrep["prep / бюджеты (роль tools)"]
   toolsPrep --> synth["синтез заметок (роль decision)"]
-  synth --> families[Заметки семейств]
-  families --> wiki[wiki-search extract write link audit]
-  families --> thought[thought-prepare apply batch]
+  synth --> sections[Заметки тематических разделов]
+  sections --> wiki[wiki-search extract write link audit]
+  sections --> thought[thought-prepare apply batch]
   wiki --> vaultRag[vault_rag FTS plus embeddings]
   thought --> vaultRag
   hybrid["orchestrate-hybrid (роль tools)"] --> curate
@@ -35,7 +35,7 @@ flowchart TB
 3. **ModelBroker** — маршрутизация по ролям `decision` / `tools` / `vision`; при `swap_manage_vram: true` — сериализация GPU-фаз и ротация весов.
 4. **Пайплайны** — curation, wiki, thought, VLM, incoming convert, hybrid-планировщик, promote/graph/hubs.
 5. **Vault I/O** — Obsidian Local REST для заметок; файловая система для `Raw/_machine` и `Wiki/_machine`.
-6. **Поиск** — `vault_rag`: гибридный индекс по семействам + Wiki + distilled Raw.
+6. **Поиск** — `vault_rag`: гибридный индекс по тематическим разделам + Wiki + distilled Raw.
 
 ## ReAct-цикл тулов
 
@@ -81,7 +81,7 @@ flowchart LR
 
 | Роль | Примеры использования |
 |---|---|
-| `decision` | decide, синтез семейных заметок, wiki draft |
+| `decision` | decide, синтез заметок разделов, wiki draft |
 | `tools` | тяжёлые обходы тулов, hybrid plan, mid-batch делегирование |
 | `vision` | `vlm-ingest`, слабый текст PDF |
 

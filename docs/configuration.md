@@ -61,6 +61,9 @@
 | `INCOMING_PDF_USE_VLM` / `INCOMING_PDF_FORCE_VLM` | VLM-fallback для PDF |
 | `INCOMING_PDF_VISION_MIN_CHARS` | Порог «силы» текста на страницу |
 | `JEV_ENABLED` / `JEV_BASE_URL` / `JEV_API_KEY` | Опциональный гейт wiki |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Telegram-бот (`telegram-loop`) |
+| `LOCAL_STT_MODEL` / `LOCAL_STT_LANG` / `LOCAL_STT_PROMPT` | Перекрытие YAML `models.stt` / `audio.*` |
+| `LOCAL_AUDIO_BASE_URL` / `LOCAL_AUDIO_API_KEY` | Отдельный endpoint для `/audio/transcriptions` |
 
 ---
 
@@ -78,9 +81,14 @@ models:
   tools: your-fast-model      # может совпадать с decision
   vision: your-vlm-model
   coder: your-coder-model
+  stt: Qwen3-ASR-1.7B-8bit   # или whisper-large-v3 / другая ASR на /audio/transcriptions
   embeddings:
     backend: st
     model: sentence-transformers/all-MiniLM-L6-v2
+
+audio:
+  # base_url: http://127.0.0.1:8000/v1   # опционально; иначе LLM/VLM base
+  language: Russian
 
 harness:
   headroom_enabled: true
