@@ -18,7 +18,7 @@ def skills_root() -> Path:
     override = config.env("SECOND_BRAIN_SKILLS_ROOT", "")
     if override:
         return Path(override).expanduser().resolve()
-    # local-llm-agent/second_brain -> BibLLMsteak/.agents/skills
+    # local-llm-agent (REPO_ROOT) -> BibLLMsteak/.agents/skills
     return (config.REPO_ROOT.parent / ".agents" / "skills").resolve()
 
 

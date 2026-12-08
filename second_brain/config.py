@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
-REPO_ROOT = PACKAGE_ROOT.parent
+# Host nest: local-llm-agent/tools/second_brain. Standalone clone: <repo>/second_brain.
+REPO_ROOT = (
+    PACKAGE_ROOT.parent.parent
+    if PACKAGE_ROOT.parent.name == "tools"
+    else PACKAGE_ROOT.parent
+)
 TOOLS_ROOT = REPO_ROOT / "tools"
 PROMPTS_DIR = PACKAGE_ROOT / "prompts"
 CONFIG_DIR = PACKAGE_ROOT / "config"
