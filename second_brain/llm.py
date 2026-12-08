@@ -1,0 +1,100 @@
+"""Shared ChatOpenAI construction (ngrok headers, api_base fallback, reasoning helpers)."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from langchain_openai import ChatOpenAI
+
+from . import config
+from .llm_usage import record_response_usage
+from .mainw_forensics import get_forensics_callbacks, set_call_context
+
+THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def openai_client_kwargs(
+    *,
+    base_url: str = "",
+    api_key: str = "",
+    thinking: bool = False,
+    **extra: Any,
+) -> dict[str, Any]:
+    base = (base_url or config.api_base()).strip()
+    key = (api_key or config.api_key() or "local").strip()
+    kw: dict[str, Any] = {
+        "api_key": key,
+        "base_url": base,
+    }
+    if "ngrok" in base.lower():
+        kw["default_headers"] = {"ngrok-skip-browser-warning": "true"}
+    if not thinking and "extra_body" not in extra:
+        kw["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+    # Always attach MainW crash forensics (fsync begin before HTTP returns)
+    cbs = list(extra.pop("callbacks", None) or [])
+    for cb in get_forensics_callbacks():
+        if cb not in cbs:
+            cbs.append(cb)
+    if cbs:
+        kw["callbacks"] = cbs
+    kw.update(extra)
+    return kw
+
+
+def make_chat_openai(model: str, *, thinking: bool = False, **extra: Any) -> ChatOpenAI:
+    return ChatOpenAI(model=model.strip(), **openai_client_kwargs(thinking=thinking, **extra))
+
+
+def make_planner_chat_openai(
+    model: str,
+    *,
+    base_url: str = "",
+    api_key: str = "",
+    thinking: bool = False,
+    **extra: Any,
+) -> ChatOpenAI:
+    return ChatOpenAI(
+        model=model.strip(),
+        **openai_client_kwargs(
+            base_url=base_url or config.planner_api_base() or config.api_base(),
+            api_key=api_key or config.planner_api_key(),
+            thinking=thinking,
+            **extra,
+        ),
+    )
+
+
+def extract_message_text(
+    resp: Any,
+    *,
+    model: str = "",
+    phase: str = "",
+    command: str = "",
+    record_usage: bool = True,
+) -> str:
+    """Extract clean text from AIMessage when model uses content or reasoning_content."""
+    if phase or command:
+        set_call_context(phase=phase, command=command)
+    if record_usage:
+        mid = (model or "").strip()
+        if not mid:
+            mid = str((getattr(resp, "response_metadata", None) or {}).get("model_name") or "")
+        record_response_usage(resp, model=mid, phase=phase, command=command)
+    raw = resp.content if isinstance(getattr(resp, "content", None), str) else str(getattr(resp, "content", "") or "")
+    raw = THINK_TAG_RE.sub("", raw).strip()
+    if raw:
+        return raw
+    ak = getattr(resp, "additional_kwargs", None) or {}
+    for key in ("reasoning_content", "reasoning"):
+        v = ak.get(key)
+        if v and str(v).strip():
+            return str(v).strip()
+    rm = getattr(resp, "response_metadata", None) or {}
+    body = rm.get("body") if isinstance(rm.get("body"), dict) else {}
+    msg = (body.get("choices") or [{}])[0].get("message") or {}
+    for key in ("content", "reasoning_content", "reasoning"):
+        v = msg.get(key)
+        if v and str(v).strip():
+            return THINK_TAG_RE.sub("", str(v)).strip()
+    return raw
