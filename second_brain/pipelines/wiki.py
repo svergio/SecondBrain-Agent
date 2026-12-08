@@ -1,0 +1,882 @@
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from ..llm import extract_message_text, make_chat_openai
+
+from .. import config
+from ..harness import run_agent_loop
+from ..jev_judge import judge_wiki_draft
+from ..link_verify import filter_web_snippets, verify_links
+from ..obsidian_format import ensure_frontmatter, sanitize_obsidian_note, strip_frontmatter
+from ..pidlock import PidLock, _pid_alive
+from ..skills import WRITE_PRELOAD_DEFAULT, with_skills
+from ..tools import (
+    WebSearchUnavailable,
+    assert_web_usable,
+    clear_search_down,
+    searx_healthcheck,
+    set_search_down,
+    tool_obsidian_get,
+    tool_obsidian_put,
+    tool_obsidian_search,
+    tool_vault_rag,
+    tool_web_search,
+)
+
+WIKI_EXTRACT_TOOLS = frozenset(
+    {
+        "vault_rag",
+        "vault_grep",
+        "obsidian_list",
+        "obsidian_get",
+        "obsidian_search",
+    }
+)
+WIKI_WRITE_TOOLS = frozenset(
+    {
+        "vault_rag",
+        "vault_grep",
+        "obsidian_get",
+        "obsidian_search",
+        "web_search",
+        "fetch_url",
+        "scrape_site",
+        "list_skills",
+        "load_skill",
+    }
+)
+from ..wiki_schema import required_headings, verify_wiki_markdown
+from ..wiki_triage import apply_kind, infer_kind, kind_after_schema_fail, local_skip_reason
+
+
+def search_is_running(vault: Path) -> bool:
+    """True when wiki-search holds its pid lock (one-GPU: write must not start)."""
+    path = vault / "Wiki" / "_machine" / "wiki-search.pid"
+    if not path.exists():
+        return False
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip() or "0")
+    except ValueError:
+        return False
+    return _pid_alive(pid)
+
+KIND_DIRS = {
+    "technology": "Technologies",
+    "term": "Terms",
+    "concept": "Concepts",
+}
+SCAN_FAMILIES = [
+    "Ideas",
+    "Creative",
+    "Startups",
+    "AI",
+    "Work-Dev",
+    "Pet-Projects",
+    "Homelab",
+    "Roleplay",
+    "Life",
+    "Entertainment",
+    "Raw",
+    "Wiki",
+]
+SKIP_DIR_NAMES = {"_machine", ".obsidian", "Важно"}
+MAX_ATTEMPTS = 2
+
+
+def now_utc() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def slugify_title(value: str) -> str:
+    value = re.sub(r"[\r\n\t]+", " ", value).strip()
+    value = re.sub(r"[\\/:*?\"<>|#^]", "-", value)
+    value = re.sub(r"\s+", " ", value)
+    value = value.strip(" .-")
+    return value[:120] or "Без названия"
+
+
+def normalize_key(value: str) -> str:
+    value = value.casefold()
+    value = re.sub(r"[^0-9a-zа-яё]+", " ", value, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def state_path(vault: Path) -> Path:
+    return vault / "Wiki" / "_machine" / "state.json"
+
+
+def inventory_path(vault: Path) -> Path:
+    return vault / "Wiki" / "_INVENTORY.md"
+
+
+def metrics_path(vault: Path) -> Path:
+    return vault / "Wiki" / "_machine" / "write-metrics.jsonl"
+
+
+def load_state(vault: Path) -> dict[str, Any]:
+    path = state_path(vault)
+    if not path.exists():
+        return {"version": 1, "items": {}, "extract": {}, "stats": {}}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def recompute_stats(state: dict[str, Any]) -> None:
+    counts = {"pending": 0, "written": 0, "skipped": 0, "failed": 0}
+    for item in state.get("items", {}).values():
+        st = str(item.get("status") or "pending")
+        counts[st] = counts.get(st, 0) + 1
+    prev = state.get("stats") or {}
+    keep = {
+        k: prev[k]
+        for k in ("search_down_skips",)
+        if k in prev
+    }
+    state["stats"] = {k: counts.get(k, 0) for k in ("pending", "written", "skipped", "failed")}
+    state["stats"].update(keep)
+    state["updated_at"] = now_utc()
+
+
+def save_state(vault: Path, state: dict[str, Any]) -> None:
+    recompute_stats(state)
+    path = state_path(vault)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def write_inventory(vault: Path, state: dict[str, Any]) -> None:
+    lines = [
+        "# Wiki inventory",
+        "",
+        f"updated_at: `{state.get('updated_at')}`",
+        f"stats: `{json.dumps(state.get('stats') or {}, ensure_ascii=False)}`",
+        "",
+        "| status | kind | name | page | backend |",
+        "|---|---|---|---|---|",
+    ]
+    items = sorted(
+        state.get("items", {}).values(),
+        key=lambda x: ((x.get("status") or "").casefold(), (x.get("name") or "").casefold()),
+    )
+    for item in items:
+        lines.append(
+            f"| {item.get('status')} | {item.get('kind')} | {item.get('name')} | "
+            f"{item.get('page_path') or ''} | {item.get('write_backend') or ''} |"
+        )
+    inventory_path(vault).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def append_metric(vault: Path, row: dict[str, Any]) -> None:
+    path = metrics_path(vault)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def page_rel(item: dict[str, Any]) -> str:
+    folder = KIND_DIRS.get(item.get("kind", "term"), "Terms")
+    return f"Wiki/{folder}/{slugify_title(item['name'])}.md"
+
+
+def page_body(page: str) -> str:
+    try:
+        body = tool_obsidian_get(page)
+        if body.startswith("http=200"):
+            return body.split("\n", 1)[-1]
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+def iter_scan_files(vault: Path) -> list[Path]:
+    out: list[Path] = []
+    for family in SCAN_FAMILIES:
+        root = vault / family
+        if not root.exists():
+            continue
+        for path in root.rglob("*.md"):
+            if any(part in SKIP_DIR_NAMES for part in path.parts):
+                continue
+            if path.name.startswith("_"):
+                continue
+            out.append(path)
+    return sorted(out)
+
+
+def _loads_json_object(blob: str) -> dict[str, Any] | None:
+    blob = (blob or "").strip()
+    if not blob:
+        return None
+    variants = [blob, re.sub(r",\s*([}\]])", r"\1", blob)]
+    decoder = json.JSONDecoder()
+    for cand in variants:
+        try:
+            obj = json.loads(cand)
+        except json.JSONDecodeError:
+            try:
+                obj, _end = decoder.raw_decode(cand)
+            except json.JSONDecodeError:
+                continue
+        if isinstance(obj, dict):
+            return obj
+        if isinstance(obj, list):
+            return {"items": obj}
+    return None
+
+
+def _salvage_items(text: str) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for match in re.finditer(r"\{[^{}]*\"name\"\s*:\s*\"(?:\\.|[^\"\\])+\"[^{}]*\}", text):
+        try:
+            row = json.loads(re.sub(r",\s*([}\]])", r"\1", match.group(0)))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("name"):
+            items.append(row)
+    return items
+
+
+def _parse_json_answer(text: str) -> dict[str, Any]:
+    text = (text or "").strip()
+    if not text:
+        return {"items": []}
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1).strip()
+    candidates = [text]
+    start = text.find("{")
+    if start >= 0:
+        candidates.append(text[start:])
+        end = text.rfind("}")
+        if end > start:
+            candidates.append(text[start : end + 1])
+    for cand in candidates:
+        parsed = _loads_json_object(cand)
+        if parsed is not None:
+            return parsed
+    salvaged = _salvage_items(text)
+    if salvaged:
+        return {"items": salvaged}
+    raise json.JSONDecodeError("could not parse wiki extract JSON", text, 0)
+
+
+def upsert_extract_item(state: dict[str, Any], raw: dict[str, Any], source_rel: str) -> None:
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        return
+    key = normalize_key(name)
+    if not key:
+        return
+    kind = str(raw.get("kind") or "term").strip().lower()
+    if kind not in KIND_DIRS:
+        kind = "term"
+    items = state.setdefault("items", {})
+    existing = items.get(key)
+    if existing and existing.get("status") == "written":
+        sources = list(existing.get("source_paths") or [])
+        if source_rel not in sources:
+            sources.append(source_rel)
+        existing["source_paths"] = sources[:20]
+        existing["updated_at"] = now_utc()
+        return
+    sources = list((existing or {}).get("source_paths") or [])
+    if source_rel not in sources:
+        sources.append(source_rel)
+    prev_status = (existing or {}).get("status") or "pending"
+    # Re-staging a failed card puts it back in the write queue.
+    if prev_status == "failed":
+        status = "pending"
+        attempts = 0
+    else:
+        status = prev_status
+        attempts = (existing or {}).get("attempts") or 0
+    items[key] = {
+        "id": key,
+        "name": name,
+        "kind": kind,
+        "aliases": raw.get("aliases") or (existing or {}).get("aliases") or [],
+        "domain_hint": raw.get("domain_hint") or (existing or {}).get("domain_hint"),
+        "why_seen": raw.get("why_seen") or (existing or {}).get("why_seen"),
+        "source_paths": sources[:20],
+        "status": status,
+        "page_path": (existing or {}).get("page_path"),
+        "write_backend": (existing or {}).get("write_backend"),
+        "skip_reason": None,
+        "attempts": attempts,
+        "updated_at": now_utc(),
+    }
+
+
+def run_wiki_extract(
+    vault: Path,
+    *,
+    model: str,
+    max_files: int = 0,
+    batch_size: int = 2,
+    max_steps: int = 8,
+    max_tokens: int = 1400,
+    pause_ms: int = 1500,
+) -> dict[str, Any]:
+    state = load_state(vault)
+    files = iter_scan_files(vault)
+    if max_files > 0:
+        files = files[:max_files]
+    logging.info("Wiki extract files=%s batch_size=%s steps=%s", len(files), batch_size, max_steps)
+    system = (
+        config.load_prompt("wiki_extract.md").rstrip()
+        + "\n\nТы агент внутри vault: перед добавлением кандидата проверь vault_rag / "
+        "obsidian_search / Wiki/, нет ли уже такой страницы. Финал — JSON {\"items\":[...]} без tool call."
+    )
+    sid = f"wiki-extract-{dt.date.today().isoformat()}"
+    processed = 0
+    for i in range(0, len(files), max(1, batch_size)):
+        batch = files[i : i + max(1, batch_size)]
+        blobs = []
+        for path in batch:
+            rel = path.relative_to(vault).as_posix()
+            if not path.is_file():
+                logging.warning("wiki extract missing file skip %s", rel)
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")[:3500]
+            except (FileNotFoundError, OSError) as exc:
+                logging.warning("wiki extract read skip %s: %s", rel, exc)
+                continue
+            blobs.append(f"### {rel}\n{text}\n")
+        if not blobs:
+            processed += len(batch)
+            continue
+        user = (
+            "Извлеки wiki candidates. При сомнении вызови vault_rag / obsidian_search. "
+            'Верни только JSON {"items":[...]}.\n\n' + "\n".join(blobs)
+        )
+        try:
+            answer = ""
+            loop_res = run_agent_loop(
+                user,
+                model=model,
+                max_steps=max(2, min(int(max_steps), 10)),
+                max_tokens=max_tokens,
+                system_prompt=system,
+                include_tools=set(WIKI_EXTRACT_TOOLS),
+                agent_name="wiki-extract",
+                session_id=sid,
+                enable_history=True,
+                enable_grounding=True,
+                enable_delegate=False,
+            )
+            if loop_res.get("ok"):
+                answer = str(loop_res.get("answer") or "")
+            if not answer.strip():
+                llm = make_chat_openai(model, temperature=0.1, max_tokens=max_tokens)
+                resp = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
+                answer = extract_message_text(resp)
+            payload = _parse_json_answer(answer)
+            for raw in payload.get("items") or []:
+                if not isinstance(raw, dict):
+                    continue
+                for path in batch:
+                    upsert_extract_item(state, raw, path.relative_to(vault).as_posix())
+        except Exception as exc:  # noqa: BLE001
+            logging.error("extract batch failed: %s", exc)
+        processed += len(batch)
+        state["extract"] = {
+            "status": "partial" if processed < len(files) else "completed",
+            "processed_files": processed,
+            "total_files": len(files),
+            "updated_at": now_utc(),
+            "backend": "agent-loop",
+        }
+        save_state(vault, state)
+        write_inventory(vault, state)
+        if pause_ms:
+            time.sleep(pause_ms / 1000.0)
+    state["extract"]["status"] = "completed"
+    save_state(vault, state)
+    write_inventory(vault, state)
+    return state.get("stats") or {}
+
+
+def _heading_block(kind: str) -> str:
+    return "\n".join(required_headings(kind))
+
+
+def gather_context(item: dict[str, Any]) -> tuple[str, str]:
+    """Fetch web + vault context. Raises WebSearchUnavailable if search is unusable."""
+    name = item.get("name") or ""
+    try:
+        web = tool_web_search(f"{name} official documentation", max_results=5)
+    except WebSearchUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise WebSearchUnavailable(f"web_search error: {exc}") from exc
+    web = assert_web_usable(web)
+    try:
+        rag_hits = tool_vault_rag(str(name), k=5)
+    except Exception as exc:  # noqa: BLE001
+        rag_hits = f"(vault_rag error: {exc})"
+    try:
+        vault_hits = tool_obsidian_search(str(name), max_results=5)
+    except Exception as exc:  # noqa: BLE001
+        vault_hits = f"(obsidian_search error: {exc})"
+    sources = "\n".join(f"- {p}" for p in (item.get("source_paths") or [])[:8])
+    return (
+        web,
+        f"SOURCE_PATHS:\n{sources}\n\nVAULT_RAG:\n{rag_hits}\n\nOBSIDIAN_SEARCH:\n{vault_hits}",
+    )
+
+
+def _bump_search_down_skips(state: dict[str, Any]) -> None:
+    stats = state.setdefault("stats", {})
+    stats["search_down_skips"] = int(stats.get("search_down_skips") or 0) + 1
+
+
+def draft_wiki_page(item: dict[str, Any], model: str, max_tokens: int, web: str, vault_ctx: str) -> str:
+    kind = item.get("kind", "term")
+    name = item.get("name")
+    system = with_skills(config.load_prompt("wiki_write.md"), WRITE_PRELOAD_DEFAULT)
+    system = (
+        system.rstrip()
+        + "\n\nТы агент внутри vault. Можешь vault_rag / vault_grep / obsidian_get / web_search / "
+        "fetch_url / scrape_site / load_skill перед финалом. Финальный ответ — ТОЛЬКО markdown wiki page."
+    )
+    user = f"""\
+Собери wiki page.
+
+kind={kind}
+name={name}
+aliases={json.dumps(item.get('aliases') or [], ensure_ascii=False)}
+domain_hint={item.get('domain_hint')}
+why_seen={item.get('why_seen')}
+
+Обязательные заголовки (ровно такие ## строки):
+{_heading_block(kind)}
+
+Также после ## Источники добавь:
+### Vault
+### Web
+
+Если WEB RESULTS или VAULT CONTEXT недостаточны — сам вызови web_search / scrape_site / vault_rag.
+
+VAULT CONTEXT:
+{vault_ctx}
+
+WEB RESULTS:
+{web}
+"""
+    sid = f"wiki-write-{dt.date.today().isoformat()}"
+    content = ""
+    try:
+        loop_res = run_agent_loop(
+            user,
+            model=model,
+            max_steps=8,
+            max_tokens=max_tokens,
+            system_prompt=system,
+            include_tools=set(WIKI_WRITE_TOOLS),
+            agent_name="wiki-write",
+            session_id=sid,
+            enable_history=True,
+            enable_grounding=True,
+            enable_delegate=False,
+        )
+        if loop_res.get("ok"):
+            content = str(loop_res.get("answer") or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("[wiki-write] agent loop error for %s: %s", name, exc)
+    if not content.strip():
+        llm = make_chat_openai(model, temperature=0.25, max_tokens=max_tokens)
+        resp = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
+        content = extract_message_text(resp).strip()
+    if content.startswith("```"):
+        content = re.sub(r"^```(?:markdown|md)?\s*", "", content)
+        content = re.sub(r"\s*```$", "", content)
+    body_no_fm = strip_frontmatter(content).strip()
+    first = body_no_fm.splitlines()[0] if body_no_fm else ""
+    if not re.match(r"^#\s+[^#]", first or ""):
+        body_no_fm = f"# {name}\n\n{body_no_fm}"
+    dest_guess = f"Wiki/{kind}s/{name}.md" if kind else f"Wiki/{name}.md"
+    cleaned = sanitize_obsidian_note(body_no_fm, note_rel=dest_guess)
+    content = ensure_frontmatter(
+        cleaned,
+        title=str(name or "Wiki"),
+        family="Wiki",
+        note_type=f"wiki-{kind}",
+        status="active",
+        tags=["wiki", str(kind)],
+        aliases=[str(a) for a in (item.get("aliases") or []) if str(a).strip()],
+        sources=[str(p) for p in (item.get("source_paths") or [])[:6] if str(p).strip()],
+    )
+    return content
+
+
+def write_one_hybrid(
+    vault: Path,
+    item: dict[str, Any],
+    *,
+    model: str,
+    max_tokens: int,
+) -> dict[str, Any]:
+    started = time.time()
+    name = item.get("name")
+    attempts = int(item.get("attempts") or 0) + 1
+    item["attempts"] = attempts
+
+    # 2) Local medicine/lifestyle / chat-noise skip (no Jev key needed)
+    skip = local_skip_reason(item)
+    if skip:
+        page = page_rel(item)
+        logging.info("Skip %s (%s)", name, skip)
+        return {
+            "ok": False,
+            "status": "skipped",
+            "reason": skip,
+            "page": page,
+            "latency_sec": round(time.time() - started, 2),
+            "schema_ok": True,
+            "jev": {"decision": "reject", "reasons": [skip], "disabled": True},
+            "links": {},
+        }
+
+    # 3) Kind auto-fix before draft
+    fixed = infer_kind(item)
+    if apply_kind(item, fixed):
+        logging.info("Kind fix %s: %s -> %s", name, item.get("kind_fixed_from"), fixed)
+
+    kind = item.get("kind", "term")
+    page = page_rel(item)
+
+    try:
+        web, vault_ctx = gather_context(item)
+    except WebSearchUnavailable as exc:
+        # Do not burn attempts on search outage — stay pending for retry.
+        item["attempts"] = max(0, attempts - 1)
+        logging.error("SEARCH_DOWN skip write %s: %s", name, exc)
+        return {
+            "ok": False,
+            "status": "pending",
+            "reason": f"search_down:{exc}",
+            "page": page,
+            "latency_sec": round(time.time() - started, 2),
+            "schema_ok": False,
+            "jev": {"decision": "pass", "reasons": ["search_down"], "disabled": True},
+            "links": {},
+            "search_down": True,
+        }
+    web = filter_web_snippets(str(name), web)
+
+    draft = draft_wiki_page(item, model, max_tokens, web, vault_ctx)
+
+    def _gates(md: str) -> tuple[list[str], dict[str, Any], dict[str, Any]]:
+        schema_probs = verify_wiki_markdown(kind, str(name), md)
+        links = verify_links(name=str(name), kind=str(kind), draft_md=md, web_snippets=web)
+        j = judge_wiki_draft(kind=str(kind), name=str(name), draft_md=md, web_snippets=web)
+        all_probs = list(schema_probs) + list(links.get("problems") or [])
+        return all_probs, j, links
+
+    problems, judge, links = _gates(draft)
+
+    # Apply Jev/local kind suggestion when present
+    suggested = judge.get("suggested_kind")
+    if suggested in KIND_DIRS and suggested != kind:
+        apply_kind(item, suggested)
+        kind = item["kind"]
+        page = page_rel(item)
+
+    need_rewrite = bool(problems) or judge.get("decision") == "rewrite"
+    if need_rewrite and attempts < MAX_ATTEMPTS:
+        demote = kind_after_schema_fail(item, problems)
+        if demote and apply_kind(item, demote):
+            kind = item["kind"]
+            page = page_rel(item)
+            logging.info("Kind demote after schema fail %s -> %s problems=%s", name, demote, problems)
+
+        logging.info(
+            "Rewrite %s kind=%s schema/links=%s jev=%s bad_urls=%s",
+            name,
+            kind,
+            problems,
+            judge.get("reasons"),
+            (links.get("bad_urls") or [])[:5],
+        )
+        cleaned = links.get("sanitized_md") or draft
+        draft = draft_wiki_page(
+            item,
+            model,
+            max_tokens,
+            web,
+            vault_ctx
+            + "\n\nPREVIOUS_PROBLEMS:\n"
+            + json.dumps(
+                {
+                    "schema_or_links": problems,
+                    "bad_urls": links.get("bad_urls"),
+                    "kind_now": kind,
+                    "jev": judge.get("reasons"),
+                    "hint": (
+                        "Do not invent URLs. Drop example.com/your-username/localhost. "
+                        "Use only WEB RESULTS. Match headings to current kind."
+                    ),
+                },
+                ensure_ascii=False,
+            )
+            + "\n\nDRAFT_WITH_BAD_URLS_STRIPPED:\n"
+            + cleaned[:4000],
+        )
+        problems, judge, links = _gates(draft)
+
+    if judge.get("decision") == "reject":
+        return {
+            "ok": False,
+            "status": "skipped",
+            "reason": f"jev_reject:{judge.get('reasons')}",
+            "page": page,
+            "latency_sec": round(time.time() - started, 2),
+            "schema_ok": not problems,
+            "jev": judge,
+            "links": links.get("report"),
+        }
+
+    if problems:
+        schema_only = verify_wiki_markdown(kind, str(name), links.get("sanitized_md") or draft)
+        link_probs = [p for p in problems if p.startswith(("bad_url:", "http_fail:", "jev_bad_url:", "jev_web_score"))]
+        if not schema_only and link_probs and (links.get("sanitized_md") or "") != draft:
+            draft = links["sanitized_md"]
+            problems, judge, links = _gates(draft)
+            if links.get("bad_urls"):
+                draft = links.get("sanitized_md") or draft
+                problems = list(verify_wiki_markdown(kind, str(name), draft)) + list(
+                    verify_links(name=str(name), kind=str(kind), draft_md=draft, web_snippets=web).get("problems") or []
+                )
+
+    if problems:
+        status = "pending" if attempts < MAX_ATTEMPTS else "failed"
+        return {
+            "ok": False,
+            "status": status,
+            "reason": f"schema_or_links:{problems}; jev:{judge.get('reasons')}",
+            "page": page,
+            "latency_sec": round(time.time() - started, 2),
+            "schema_ok": False,
+            "jev": judge,
+            "links": links.get("report"),
+        }
+
+    # Deterministic wikilinks to already-written cards (skip self / short aliases).
+    # Lazy import: wiki_link imports KIND_DIRS/load_state from this module.
+    try:
+        from .wiki_link import link_markdown, wiki_index
+
+        index = [
+            entry
+            for entry in wiki_index(vault)
+            if str(entry.get("name") or "").casefold() != str(name or "").casefold()
+            and str(entry.get("page") or "") != page
+        ]
+        draft, linked_names = link_markdown(draft, index)
+        if linked_names:
+            logging.info("Wiki page links %s -> %s", name, linked_names[:12])
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("wiki self-link failed for %s: %s", name, exc)
+
+    tool_obsidian_put(page, draft)
+    body = page_body(page)
+    post_problems = verify_wiki_markdown(kind, str(name), body or draft)
+    post_links = verify_links(name=str(name), kind=str(kind), draft_md=body or draft, web_snippets=web)
+    if post_problems or post_links.get("problems"):
+        status = "pending" if attempts < MAX_ATTEMPTS else "failed"
+        return {
+            "ok": False,
+            "status": status,
+            "reason": f"post_put:{post_problems + (post_links.get('problems') or [])}",
+            "page": page,
+            "latency_sec": round(time.time() - started, 2),
+            "schema_ok": False,
+            "jev": judge,
+            "links": post_links.get("report"),
+        }
+
+    return {
+        "ok": True,
+        "status": "written",
+        "page": page,
+        "latency_sec": round(time.time() - started, 2),
+        "schema_ok": True,
+        "jev": judge,
+        "links": links.get("report"),
+        "backend": "hybrid-omlx-obsidian-jev",
+    }
+
+
+def run_wiki_write(
+    vault: Path,
+    *,
+    model: str,
+    max_items: int = 20,
+    max_steps: int = 10,
+    max_tokens: int = 1600,
+    pause_ms: int = 2000,
+    loop: bool = False,
+    sleep_seconds: int = 10,
+    pick_names: list[str] | None = None,
+) -> dict[str, Any]:
+    del max_steps  # hybrid path does not use ReAct step budget
+    machine = vault / "Wiki" / "_machine"
+    write_priority = machine / "WRITE_PRIORITY"
+    search_priority = machine / "SEARCH_PRIORITY"
+    # WRITE_PRIORITY wins: peer agents flip SEARCH_PRIORITY while draining pending.
+    if write_priority.exists():
+        search_priority.unlink(missing_ok=True)
+    elif search_priority.exists():
+        raise RuntimeError(
+            f"SEARCH_PRIORITY active ({search_priority.name}); refuse wiki-write until brain scan completes"
+        )
+    if not write_priority.exists() and search_is_running(vault):
+        # Search guardians SIGKILL writers; refuse cleanly instead of dying mid-item.
+        raise RuntimeError(
+            "wiki-search holds Wiki/_machine/wiki-search.pid; refuse wiki-write (one GPU)"
+        )
+    lock = PidLock(machine / "wiki-write.pid")
+    with lock:
+        if not write_priority.exists() and search_is_running(vault):
+            raise RuntimeError(
+                "wiki-search grabbed the lock before write could start (one GPU)"
+            )
+        logging.info("Wiki write hybrid backend=omlx+obsidian+jev_gate pid=%s", lock.path)
+        while True:
+            ok_searx, searx_reason = searx_healthcheck()
+            if not ok_searx:
+                set_search_down(vault, searx_reason)
+                logging.error(
+                    "SEARCH_DOWN wiki-write PAUSED searx=%s — not writing blind hallucinations",
+                    searx_reason,
+                )
+                state = load_state(vault)
+                _bump_search_down_skips(state)
+                save_state(vault, state)
+                if not loop:
+                    raise RuntimeError(f"SEARCH_DOWN: {searx_reason}")
+                logging.info("wiki-write sleep %ss waiting for SearXNG", sleep_seconds)
+                time.sleep(max(5, sleep_seconds))
+                continue
+            clear_search_down(vault)
+
+            state = load_state(vault)
+            pending_keys = [
+                k
+                for k, v in state.get("items", {}).items()
+                if v.get("status") == "pending" and int(v.get("attempts") or 0) < MAX_ATTEMPTS
+            ]
+            # also retry failed with attempts < MAX
+            pending_keys += [
+                k
+                for k, v in state.get("items", {}).items()
+                if v.get("status") == "failed" and int(v.get("attempts") or 0) < MAX_ATTEMPTS and k not in pending_keys
+            ]
+            pending_keys.sort(key=lambda k: state["items"][k].get("name", "").casefold())
+            if pick_names:
+                want_keys = {normalize_key(n) for n in pick_names if (n or "").strip()}
+                want_fold = {n.casefold() for n in pick_names if (n or "").strip()}
+                want_stems = {Path(n).stem.casefold() for n in pick_names if (n or "").strip()}
+                pending_keys = [
+                    k
+                    for k in pending_keys
+                    if k in want_keys
+                    or normalize_key(state["items"][k].get("name") or "") in want_keys
+                    or (state["items"][k].get("name") or "").casefold() in want_fold
+                    or (state["items"][k].get("name") or "").casefold() in want_stems
+                ]
+            if max_items > 0:
+                pending_keys = pending_keys[:max_items]
+            logging.info(
+                "Wiki write queued=%s pick=%s searx=%s",
+                len(pending_keys),
+                bool(pick_names),
+                searx_reason,
+            )
+            if not pending_keys:
+                return state.get("stats") or {}
+
+            search_down_hit = False
+            for key in pending_keys:
+                item = state["items"][key]
+                try:
+                    out = write_one_hybrid(vault, item, model=model, max_tokens=max_tokens)
+                    if out.get("search_down"):
+                        set_search_down(vault, out.get("reason") or "web_search failed")
+                        _bump_search_down_skips(state)
+                        search_down_hit = True
+                        item["status"] = "pending"
+                        item["skip_reason"] = out.get("reason")
+                        item["updated_at"] = now_utc()
+                        save_state(vault, state)
+                        logging.error(
+                            "SEARCH_DOWN mid-batch — pausing remaining writes (%s)",
+                            out.get("reason"),
+                        )
+                        break
+                    item["status"] = out["status"]
+                    item["page_path"] = out.get("page")
+                    item["write_backend"] = out.get("backend") or item.get("write_backend")
+                    item["skip_reason"] = None if out.get("ok") else out.get("reason")
+                    item["jev_decision"] = (out.get("jev") or {}).get("decision")
+                    item["updated_at"] = now_utc()
+                    link_rep = out.get("links") or {}
+                    append_metric(
+                        vault,
+                        {
+                            "ts": now_utc(),
+                            "name": item.get("name"),
+                            "ok": out.get("ok"),
+                            "status": out.get("status"),
+                            "latency_sec": out.get("latency_sec"),
+                            "schema_ok": out.get("schema_ok"),
+                            "jev": (out.get("jev") or {}).get("decision"),
+                            "bad_urls": len((link_rep.get("local_hits") or {}))
+                            + len((link_rep.get("jev") or {}).get("bad") or []),
+                            "attempts": item.get("attempts"),
+                        },
+                    )
+                    if out.get("ok"):
+                        logging.info(
+                            "Wrote %s -> %s latency=%ss jev=%s",
+                            item.get("name"),
+                            out.get("page"),
+                            out.get("latency_sec"),
+                            (out.get("jev") or {}).get("decision"),
+                        )
+                    else:
+                        logging.error("Write outcome %s: %s", item.get("name"), out.get("reason"))
+                except Exception as exc:  # noqa: BLE001
+                    item["attempts"] = int(item.get("attempts") or 0) + 1
+                    item["status"] = "pending" if item["attempts"] < MAX_ATTEMPTS else "failed"
+                    item["skip_reason"] = str(exc)
+                    item["updated_at"] = now_utc()
+                    logging.exception("Exception %s: %s", item.get("name"), exc)
+                save_state(vault, state)
+                write_inventory(vault, state)
+                if pause_ms:
+                    time.sleep(pause_ms / 1000.0)
+
+            if search_down_hit:
+                if not loop:
+                    raise RuntimeError("SEARCH_DOWN during wiki-write batch")
+                logging.info("wiki-write sleep %ss waiting for SearXNG after mid-batch fail", sleep_seconds)
+                time.sleep(max(5, sleep_seconds))
+                continue
+
+            state = load_state(vault)
+            pending = int((state.get("stats") or {}).get("pending") or 0)
+            if not loop or pending == 0:
+                return state.get("stats") or {}
+            logging.info("wiki-write loop sleep %ss pending=%s", sleep_seconds, pending)
+            time.sleep(sleep_seconds)

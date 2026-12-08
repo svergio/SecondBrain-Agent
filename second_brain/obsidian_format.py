@@ -1,0 +1,559 @@
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from .wiki_junk import is_junk_wiki_path
+
+FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n+", re.DOTALL)
+H1_LINE_RE = re.compile(r"(?m)^#\s+(.+)$")
+WIKILINK_FIND_RE = re.compile(r"\[\[([^\]]+)\]\]")
+ABS_PATH_RE = re.compile(
+    r"(?:/Users/[^\s\]\|<>\"']+|/home/[^\s\]\|<>\"']+)"
+)
+SESSION_URL_RE = re.compile(
+    r"https?://(?:claude\.ai/chat|chatgpt\.com/c|chat\.openai\.com/c|gemini\.google\.com/app)/[^\s\)\]>\"']+",
+    re.IGNORECASE,
+)
+EMPTY_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(\s*\)")
+EMPTY_LABEL_MD_LINK_RE = re.compile(r"\[\s*\]\(([^)]+)\)")
+VAULT_TYPO_RE = re.compile(r"\bBibloiteka\b", re.IGNORECASE)
+DOUBLE_ESC_PIPE_RE = re.compile(r"\[\[([^\]|]+)\\{2,}\|([^\]]+)\]\]")
+
+
+def today_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def strip_frontmatter(text: str) -> str:
+    body = (text or "").lstrip("\ufeff")
+    m = FRONTMATTER_RE.match(body)
+    if m:
+        return body[m.end() :].lstrip("\n")
+    return body
+
+
+def has_frontmatter(text: str) -> bool:
+    return bool(FRONTMATTER_RE.match((text or "").lstrip("\ufeff")))
+
+
+def extract_h1_title(text: str, fallback: str = "Note") -> str:
+    body = strip_frontmatter(text)
+    m = H1_LINE_RE.search(body)
+    if m:
+        return m.group(1).strip()
+    return fallback
+
+
+def parse_wikilink(inner: str) -> tuple[str, str, str]:
+    """Parse wikilink inner text → (target, alias, heading). Honors \\| alias escape."""
+    raw = (inner or "").strip()
+    if not raw:
+        return "", "", ""
+    heading = ""
+    alias = ""
+    esc = raw.find(r"\|")
+    bare = -1
+    i = 0
+    while i < len(raw):
+        if raw[i] == "|" and (i == 0 or raw[i - 1] != "\\"):
+            bare = i
+            break
+        i += 1
+    if esc >= 0 and (bare < 0 or esc < bare):
+        target_part = raw[:esc]
+        alias = raw[esc + 2 :]
+    elif bare >= 0:
+        target_part = raw[:bare]
+        alias = raw[bare + 1 :]
+    else:
+        target_part = raw
+    if "#" in target_part:
+        target, heading = target_part.split("#", 1)
+    else:
+        target = target_part
+    target = target.strip().rstrip("\\").replace("\\/", "/")
+    if target.endswith(".md"):
+        target = target[:-3]
+    return target.strip(), alias.strip(), heading.strip()
+
+
+def _yaml_quote(value: str) -> str:
+    s = str(value or "").strip().replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{s}"'
+
+
+def _sanitize_tag(tag: str) -> str:
+    cleaned = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_/-]+", "-", (tag or "").strip().lower()).strip("-/")
+    if not cleaned or cleaned.isdigit():
+        return ""
+    return cleaned
+
+
+def escape_table_wikilinks(text: str) -> str:
+    out_lines: list[str] = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|") and "[[" in line:
+            line = re.sub(
+                r"\[\[([^\]|\\]+)\|([^\]]+)\]\]",
+                r"[[\1\|\2]]",
+                line,
+            )
+        out_lines.append(line)
+    return "\n".join(out_lines) + ("\n" if (text or "").endswith("\n") else "")
+
+
+def sanitize_obsidian_note(text: str, *, note_rel: str = "", vault_root: str = "") -> str:
+    """Post-write cleanup aligned with obsidian-markdown skill."""
+    body = text or ""
+    body = DOUBLE_ESC_PIPE_RE.sub(r"[[\1\|\2]]", body)
+    body = escape_table_wikilinks(body)
+    body = EMPTY_MD_LINK_RE.sub(r"\1", body)
+    body = EMPTY_LABEL_MD_LINK_RE.sub(r"\1", body)
+    body = SESSION_URL_RE.sub("", body)
+    body = VAULT_TYPO_RE.sub("Библиотека", body)
+
+    vault = (vault_root or "").rstrip("/")
+    if vault:
+
+        def _abs_to_rel(m: re.Match[str]) -> str:
+            path = m.group(0)
+            if path.startswith(vault + "/"):
+                return path[len(vault) + 1 :]
+            if path == vault:
+                return ""
+            return ""
+
+        body = ABS_PATH_RE.sub(_abs_to_rel, body)
+    else:
+        body = ABS_PATH_RE.sub("", body)
+
+    def _rewrite_wiki(m: re.Match[str]) -> str:
+        target, alias, heading = parse_wikilink(m.group(1))
+        t_norm = target.replace("\\", "/").strip("/")
+        if t_norm.endswith(".md"):
+            t_norm = t_norm[:-3]
+        if is_junk_wiki_path(t_norm):
+            return alias or Path(t_norm).name
+        if note_rel:
+            rel = note_rel.replace("\\", "/").lstrip("/")
+            if rel.endswith(".md"):
+                rel = rel[:-3]
+            note_leaf = Path(rel).name
+            if t_norm == rel or t_norm == note_leaf or Path(t_norm).name == note_leaf:
+                if heading:
+                    return f"[[#{heading}]]"
+                return alias or note_leaf
+        inner = t_norm
+        if heading:
+            inner = f"{inner}#{heading}"
+        if alias:
+            if r"\|" in m.group(1):
+                return f"[[{inner}\\|{alias}]]"
+            return f"[[{inner}|{alias}]]"
+        return f"[[{inner}]]"
+
+    body = WIKILINK_FIND_RE.sub(_rewrite_wiki, body)
+
+    body = re.sub(r"(?m)^-\s*$", "", body)
+    body = re.sub(r"\n{3,}", "\n\n", body)
+    return body
+
+
+def ensure_frontmatter(
+    text: str,
+    *,
+    title: str = "",
+    family: str = "",
+    note_type: str = "thought",
+    status: str = "active",
+    tags: list[str] | None = None,
+    aliases: list[str] | None = None,
+    sources: list[str] | None = None,
+) -> str:
+    raw = escape_table_wikilinks((text or "").strip())
+    if has_frontmatter(raw):
+        return raw + "\n"
+
+    body = strip_frontmatter(raw)
+    resolved_title = (title or extract_h1_title(body, "Note")).strip()
+    tag_list: list[str] = []
+    for candidate in [family.lower() if family else "", note_type, *(tags or [])]:
+        t = _sanitize_tag(candidate)
+        if t and t not in tag_list:
+            tag_list.append(t)
+    if not tag_list:
+        tag_list.append("second-brain")
+
+    date_str = today_iso()
+    fm_lines = [
+        "---",
+        f"title: {_yaml_quote(resolved_title)}",
+        f"created: {date_str}",
+        f"updated: {date_str}",
+    ]
+    if family:
+        fm_lines.append(f"family: {_yaml_quote(family)}")
+    if note_type:
+        fm_lines.append(f"type: {_yaml_quote(note_type)}")
+    if status:
+        fm_lines.append(f"status: {_yaml_quote(status)}")
+    fm_lines.append("tags:")
+    for t in tag_list[:8]:
+        fm_lines.append(f"  - {t}")
+    if aliases:
+        clean_aliases = [str(a).strip() for a in aliases if str(a).strip()]
+        if clean_aliases:
+            fm_lines.append("aliases:")
+            for a in clean_aliases[:6]:
+                fm_lines.append(f"  - {_yaml_quote(a)}")
+    if sources:
+        clean_sources = [str(s).strip() for s in sources if str(s).strip()]
+        if clean_sources:
+            fm_lines.append("sources:")
+            for s in clean_sources[:8]:
+                link = s[:-3] if s.endswith(".md") else s
+                if not link.startswith("[["):
+                    link = f"[[{link}]]"
+                fm_lines.append(f"  - {_yaml_quote(link)}")
+    fm_lines.append("---")
+    return "\n".join(fm_lines) + "\n\n" + body.strip() + "\n"
+
+
+def build_second_brain_base_yaml() -> str:
+    return """filters:
+  and:
+    - 'file.ext == "md"'
+    - not:
+        - 'file.inFolder("Важно")'
+        - 'file.inFolder("Raw")'
+        - 'file.name.startsWith("_")'
+
+formulas:
+  days_since_update: '(now() - file.mtime).days.round(0)'
+  size_kb: '(file.size / 1024).round(1)'
+
+properties:
+  note.family:
+    displayName: "Family"
+  note.type:
+    displayName: "Type"
+  note.status:
+    displayName: "Status"
+  formula.days_since_update:
+    displayName: "Days Old"
+  formula.size_kb:
+    displayName: "Size (KB)"
+
+views:
+  - type: table
+    name: "All Knowledge"
+    limit: 100
+    sort:
+      - property: file.mtime
+        direction: DESC
+    order:
+      - file.name
+      - note.family
+      - note.type
+      - note.status
+      - formula.size_kb
+      - formula.days_since_update
+
+  - type: table
+    name: "By Family"
+    groupBy:
+      property: file.folder
+      direction: ASC
+    sort:
+      - property: file.mtime
+        direction: DESC
+    order:
+      - file.name
+      - note.type
+      - note.status
+      - formula.size_kb
+
+  - type: kanban
+    name: "Knowledge Lifecycle"
+    groupBy:
+      property: note.status
+      direction: ASC
+    groupOrder:
+      - active
+      - evergreen
+      - review
+      - null
+    order:
+      - file.name
+      - note.family
+      - note.type
+"""
+
+
+def build_wiki_base_yaml() -> str:
+    return """filters:
+  and:
+    - 'file.inFolder("Wiki")'
+    - 'file.ext == "md"'
+    - not:
+        - 'file.inFolder("Wiki/_machine")'
+        - 'file.name.startsWith("_")'
+
+formulas:
+  days_since_update: '(now() - file.mtime).days.round(0)'
+
+properties:
+  note.type:
+    displayName: "Kind"
+  note.status:
+    displayName: "Status"
+  formula.days_since_update:
+    displayName: "Days Old"
+
+views:
+  - type: table
+    name: "Wiki Atoms"
+    groupBy:
+      property: file.folder
+      direction: ASC
+    sort:
+      - property: file.name
+        direction: ASC
+    order:
+      - file.name
+      - file.folder
+      - note.type
+      - formula.days_since_update
+
+  - type: cards
+    name: "Wiki Cards"
+    limit: 60
+    order:
+      - file.name
+      - file.folder
+      - note.tags
+"""
+
+
+def _hex_id(seed: str) -> str:
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+
+
+def build_second_brain_canvas(vault: Path, families: list[str]) -> dict[str, Any]:
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+
+    root_id = _hex_id("root:_SECOND_BRAIN_HOME")
+    nodes.append(
+        {
+            "id": root_id,
+            "type": "file",
+            "file": "_SECOND_BRAIN_HOME.md",
+            "x": 0,
+            "y": 0,
+            "width": 420,
+            "height": 260,
+            "color": "5",
+        }
+    )
+
+    cols = 4
+    col_w = 560
+    row_h = 420
+    colors = ["1", "2", "3", "4", "5", "6"]
+
+    for idx, fam in enumerate(families):
+        col = idx % cols
+        row = idx // cols
+        gx = (col - 1) * col_w - 280
+        gy = (row + 1) * row_h
+        gid = _hex_id(f"group:{fam}")
+        color = colors[idx % len(colors)]
+        nodes.append(
+            {
+                "id": gid,
+                "type": "group",
+                "x": gx,
+                "y": gy,
+                "width": 500,
+                "height": 340,
+                "label": fam,
+                "color": color,
+            }
+        )
+        home_rel = f"{fam}/_HOME.md"
+        home_id = _hex_id(f"file:{home_rel}")
+        if (vault / home_rel).is_file():
+            nodes.append(
+                {
+                    "id": home_id,
+                    "type": "file",
+                    "file": home_rel,
+                    "x": gx + 20,
+                    "y": gy + 30,
+                    "width": 460,
+                    "height": 140,
+                    "color": color,
+                }
+            )
+        else:
+            nodes.append(
+                {
+                    "id": home_id,
+                    "type": "text",
+                    "text": f"# {fam}\n\nFamily hub `{home_rel}`",
+                    "x": gx + 20,
+                    "y": gy + 30,
+                    "width": 460,
+                    "height": 140,
+                    "color": color,
+                }
+            )
+        edges.append(
+            {
+                "id": _hex_id(f"edge:{root_id}->{home_id}"),
+                "fromNode": root_id,
+                "fromSide": "bottom",
+                "toNode": home_id,
+                "toSide": "top",
+                "toEnd": "arrow",
+                "label": fam,
+            }
+        )
+
+        fam_dir = vault / fam
+        if fam_dir.is_dir():
+            recent = sorted(
+                (
+                    p
+                    for p in fam_dir.glob("*.md")
+                    if p.is_file() and not p.name.startswith("_")
+                ),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:1]
+            for note_p in recent:
+                rel = note_p.relative_to(vault).as_posix()
+                nid = _hex_id(f"recent:{rel}")
+                nodes.append(
+                    {
+                        "id": nid,
+                        "type": "file",
+                        "file": rel,
+                        "x": gx + 20,
+                        "y": gy + 190,
+                        "width": 460,
+                        "height": 120,
+                    }
+                )
+                edges.append(
+                    {
+                        "id": _hex_id(f"edge:{home_id}->{nid}"),
+                        "fromNode": home_id,
+                        "fromSide": "bottom",
+                        "toNode": nid,
+                        "toSide": "top",
+                        "toEnd": "arrow",
+                    }
+                )
+
+    return {"nodes": nodes, "edges": edges}
+
+
+def validate_base_yaml(text: str) -> list[str]:
+    problems: list[str] = []
+    body = (text or "").strip()
+    if not body:
+        return ["empty_base"]
+    if "views:" not in body:
+        return ["missing_views"]
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(body)
+        if not isinstance(data, dict):
+            problems.append("base_not_mapping")
+        elif not isinstance(data.get("views"), list) or not data.get("views"):
+            problems.append("views_empty")
+    except ImportError:
+        # PyYAML optional: structural string checks only
+        if "filters:" not in body and "formulas:" not in body:
+            problems.append("missing_filters_or_formulas")
+    except Exception as exc:  # noqa: BLE001
+        problems.append(f"yaml_error:{type(exc).__name__}")
+    return problems
+
+
+def validate_canvas_json(data: dict[str, Any]) -> list[str]:
+    problems: list[str] = []
+    nodes = data.get("nodes") or []
+    edges = data.get("edges") or []
+    if not isinstance(nodes, list) or not isinstance(edges, list):
+        return ["canvas_shape"]
+    ids: set[str] = set()
+    for n in nodes:
+        if not isinstance(n, dict):
+            problems.append("node_not_object")
+            continue
+        nid = str(n.get("id") or "")
+        if not re.fullmatch(r"[0-9a-f]{16}", nid):
+            problems.append(f"bad_node_id:{nid[:24]}")
+        if nid in ids:
+            problems.append(f"dup_node_id:{nid}")
+        ids.add(nid)
+        if n.get("type") not in {"file", "text", "link", "group"}:
+            problems.append(f"bad_node_type:{n.get('type')}")
+    for e in edges:
+        if not isinstance(e, dict):
+            problems.append("edge_not_object")
+            continue
+        eid = str(e.get("id") or "")
+        if not re.fullmatch(r"[0-9a-f]{16}", eid):
+            problems.append(f"bad_edge_id:{eid[:24]}")
+        fr = str(e.get("fromNode") or "")
+        to = str(e.get("toNode") or "")
+        if fr not in ids:
+            problems.append(f"edge_from_missing:{fr}")
+        if to not in ids:
+            problems.append(f"edge_to_missing:{to}")
+    return problems
+
+
+def write_vault_bases_and_canvas(vault: Path, families: list[str]) -> dict[str, Any]:
+    written: list[str] = []
+    problems: list[str] = []
+    sb_yaml = build_second_brain_base_yaml()
+    problems.extend(f"sb:{p}" for p in validate_base_yaml(sb_yaml))
+    sb_base = vault / "_Second_Brain.base"
+    sb_base.write_text(sb_yaml, encoding="utf-8")
+    written.append("_Second_Brain.base")
+
+    wiki_dir = vault / "Wiki"
+    if wiki_dir.is_dir():
+        w_yaml = build_wiki_base_yaml()
+        problems.extend(f"wiki:{p}" for p in validate_base_yaml(w_yaml))
+        w_base = wiki_dir / "_Wiki.base"
+        w_base.write_text(w_yaml, encoding="utf-8")
+        written.append("Wiki/_Wiki.base")
+
+    canvas_data = build_second_brain_canvas(vault, families)
+    problems.extend(validate_canvas_json(canvas_data))
+    canvas_path = vault / "_Second_Brain_Map.canvas"
+    canvas_path.write_text(
+        json.dumps(canvas_data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    written.append("_Second_Brain_Map.canvas")
+    return {
+        "ok": not problems,
+        "written": written,
+        "canvas_nodes": len(canvas_data["nodes"]),
+        "canvas_edges": len(canvas_data["edges"]),
+        "problems": problems,
+    }

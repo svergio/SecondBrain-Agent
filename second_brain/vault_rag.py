@@ -1,0 +1,570 @@
+"""Hybrid vault RAG: SQLite FTS5 + local embeddings (sentence-transformers / oMLX).
+
+Corpus (allowlist): family folders + Wiki/ + Raw/_machine/distilled/.
+Excludes: Raw/_machine state/logs, flat chat dumps, Экспорты чатов, _* files.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import sqlite3
+import struct
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import config
+
+log = logging.getLogger(__name__)
+
+# Keep in sync with pipelines/intake.py — avoid importing intake (pulls LangGraph harness).
+FAMILIES = (
+    "Ideas",
+    "Creative",
+    "Startups",
+    "AI",
+    "Work-Dev",
+    "Pet-Projects",
+    "Homelab",
+    "Roleplay",
+    "Life",
+    "Entertainment",
+)
+
+SCHEMA_VERSION = 1
+DEFAULT_CHUNK_CHARS = 3200
+DEFAULT_OVERLAP_CHARS = 400
+DEFAULT_K = 8
+EMBED_DIM_MINILM = 384
+
+_ST_MODEL = None
+_ST_NAME: str | None = None
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def db_path() -> Path:
+    raw = _env("VAULT_RAG_DB")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (config.REPO_ROOT / "data" / "vault-rag.db").resolve()
+
+
+def embed_url() -> str:
+    # Used only when VAULT_RAG_EMBED_BACKEND=omlx|auto hits remote /embeddings.
+    # Default backend is local sentence-transformers on Mac (no MainW chat weights).
+    base = _env("VAULT_RAG_EMBED_URL") or _env("OMLX_LOCAL_URL") or config.api_base() or "http://127.0.0.1:8000/v1"
+    base = base.rstrip("/")
+    if not base.endswith("/v1"):
+        base = f"{base}/v1"
+    return base
+
+
+def embed_model_name() -> str:
+    return _env("VAULT_RAG_EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+
+
+def embed_backend() -> str:
+    """st | omlx | auto (try omlx then st)."""
+    return (_env("VAULT_RAG_EMBED_BACKEND", "auto") or "auto").lower()
+
+
+def _mac_omlx_key() -> str:
+    key = _env("VAULT_RAG_EMBED_API_KEY") or _env("OMLX_LOCAL_API_KEY")
+    if key:
+        return key
+    settings = Path.home() / ".omlx" / "settings.json"
+    if settings.exists():
+        try:
+            data = json.loads(settings.read_text(encoding="utf-8"))
+            return str((data.get("auth") or {}).get("api_key") or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+    return ""
+
+
+def connect(path: Path | None = None) -> sqlite3.Connection:
+    db = path or db_path()
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    _ensure_schema(conn)
+    return conn
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS documents (
+          path TEXT PRIMARY KEY,
+          sha1 TEXT NOT NULL,
+          mtime REAL NOT NULL,
+          updated_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chunks (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          path TEXT NOT NULL,
+          chunk_index INTEGER NOT NULL,
+          heading TEXT NOT NULL DEFAULT '',
+          text TEXT NOT NULL,
+          sha1 TEXT NOT NULL,
+          UNIQUE(path, chunk_index)
+        );
+        CREATE TABLE IF NOT EXISTS embeddings (
+          chunk_id INTEGER PRIMARY KEY,
+          dim INTEGER NOT NULL,
+          vector BLOB NOT NULL,
+          model TEXT NOT NULL,
+          FOREIGN KEY(chunk_id) REFERENCES chunks(id) ON DELETE CASCADE
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+          text,
+          path UNINDEXED,
+          heading UNINDEXED,
+          content='chunks',
+          content_rowid='id'
+        );
+        CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+          INSERT INTO chunks_fts(rowid, text, path, heading)
+          VALUES (new.id, new.text, new.path, new.heading);
+        END;
+        CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+          INSERT INTO chunks_fts(chunks_fts, rowid, text, path, heading)
+          VALUES ('delete', old.id, old.text, old.path, old.heading);
+        END;
+        CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+          INSERT INTO chunks_fts(chunks_fts, rowid, text, path, heading)
+          VALUES ('delete', old.id, old.text, old.path, old.heading);
+          INSERT INTO chunks_fts(rowid, text, path, heading)
+          VALUES (new.id, new.text, new.path, new.heading);
+        END;
+        """
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+        (str(SCHEMA_VERSION),),
+    )
+    conn.commit()
+
+
+def iter_corpus(vault: Path) -> Iterable[Path]:
+    vault = vault.resolve()
+    allow_roots = set(FAMILIES) | {"Wiki"}
+    # Family notes
+    for fam in FAMILIES:
+        root = vault / fam
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*.md"):
+            if path.name.startswith("_") and path.name not in {"_HOME.md"}:
+                # keep _HOME; skip other underscore service files
+                if path.name != "_HOME.md":
+                    continue
+            if path.name.startswith(".") or "/." in path.as_posix():
+                continue
+            yield path
+    # Wiki (skip _machine)
+    wiki = vault / "Wiki"
+    if wiki.is_dir():
+        for path in wiki.rglob("*.md"):
+            rel = path.relative_to(vault).as_posix()
+            if "/_machine/" in f"/{rel}/" or path.name.startswith("_"):
+                continue
+            yield path
+    # Distilled knowledge cards
+    distilled = vault / "Raw" / "_machine" / "distilled"
+    if distilled.is_dir():
+        for path in distilled.rglob("*.md"):
+            if path.name.startswith("_"):
+                continue
+            yield path
+
+
+def _sha1_text(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def chunk_markdown(text: str, *, chunk_chars: int = DEFAULT_CHUNK_CHARS, overlap: int = DEFAULT_OVERLAP_CHARS) -> list[dict[str, str]]:
+    text = text.replace("\r\n", "\n")
+    if not text.strip():
+        return []
+    # Split by headings while keeping heading context
+    parts = re.split(r"(?m)^(#{1,6}\s+.+)$", text)
+    sections: list[tuple[str, str]] = []
+    heading = ""
+    buf: list[str] = []
+    for i, part in enumerate(parts):
+        if i % 2 == 1:
+            if buf:
+                sections.append((heading, "\n".join(buf).strip()))
+                buf = []
+            heading = part.strip().lstrip("#").strip()
+        else:
+            if part.strip():
+                buf.append(part.strip())
+    if buf:
+        sections.append((heading, "\n".join(buf).strip()))
+    if not sections:
+        sections = [("", text.strip())]
+
+    out: list[dict[str, str]] = []
+    for heading, body in sections:
+        if not body:
+            continue
+        if len(body) <= chunk_chars:
+            out.append({"heading": heading, "text": body})
+            continue
+        start = 0
+        while start < len(body):
+            end = min(len(body), start + chunk_chars)
+            # prefer break on paragraph
+            if end < len(body):
+                cut = body.rfind("\n\n", start, end)
+                if cut > start + chunk_chars // 3:
+                    end = cut
+            piece = body[start:end].strip()
+            if piece:
+                out.append({"heading": heading, "text": piece})
+            if end >= len(body):
+                break
+            start = max(end - overlap, start + 1)
+    return out
+
+
+def _pack_vector(vec: list[float] | Any) -> bytes:
+    vals = [float(x) for x in vec]
+    return struct.pack(f"<{len(vals)}f", *vals)
+
+
+def _unpack_vector(blob: bytes) -> list[float]:
+    n = len(blob) // 4
+    return list(struct.unpack(f"<{n}f", blob))
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    if na <= 0 or nb <= 0:
+        return 0.0
+    return dot / (math.sqrt(na) * math.sqrt(nb))
+
+
+def _load_st(model_name: str):
+    global _ST_MODEL, _ST_NAME
+    if _ST_MODEL is not None and _ST_NAME == model_name:
+        return _ST_MODEL
+    from sentence_transformers import SentenceTransformer
+
+    _ST_MODEL = SentenceTransformer(model_name)
+    _ST_NAME = model_name
+    return _ST_MODEL
+
+
+def _embed_st(texts: list[str], model_name: str) -> list[list[float]]:
+    model = _load_st(model_name)
+    vecs = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
+    return [[float(x) for x in row] for row in vecs]
+
+
+def _embed_omlx(texts: list[str], model_name: str) -> list[list[float]]:
+    url = f"{embed_url()}/embeddings"
+    key = _mac_omlx_key()
+    body = json.dumps({"model": model_name, "input": texts if len(texts) > 1 else texts[0]}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            **({"Authorization": f"Bearer {key}"} if key else {}),
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    data = payload.get("data") or []
+    data = sorted(data, key=lambda row: int(row.get("index") or 0))
+    out = [[float(x) for x in (row.get("embedding") or [])] for row in data]
+    if len(out) != len(texts):
+        raise RuntimeError(f"embed count mismatch: got {len(out)} want {len(texts)}")
+    return out
+
+
+def embed_texts(texts: list[str], *, model_name: str | None = None) -> tuple[list[list[float]], str]:
+    if not texts:
+        return [], model_name or embed_model_name()
+    name = model_name or embed_model_name()
+    backend = embed_backend()
+    errors: list[str] = []
+    if backend in ("omlx", "auto"):
+        try:
+            return _embed_omlx(texts, name), f"omlx:{name}"
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"omlx:{exc}")
+            if backend == "omlx":
+                raise
+    # sentence-transformers path (default / fallback)
+    st_name = name
+    if "/" not in st_name and "MiniLM" not in st_name:
+        st_name = "sentence-transformers/all-MiniLM-L6-v2"
+    try:
+        return _embed_st(texts, st_name), f"st:{st_name}"
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"st:{exc}")
+        raise RuntimeError("embed failed: " + " | ".join(errors)) from exc
+
+
+def _delete_path_chunks(conn: sqlite3.Connection, path: str) -> None:
+    rows = conn.execute("SELECT id FROM chunks WHERE path = ?", (path,)).fetchall()
+    ids = [int(r["id"]) for r in rows]
+    if ids:
+        conn.executemany("DELETE FROM embeddings WHERE chunk_id = ?", [(i,) for i in ids])
+        conn.execute("DELETE FROM chunks WHERE path = ?", (path,))
+
+
+def upsert_path(vault: Path, path: Path, *, force: bool = False, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    vault = vault.resolve()
+    path = path.resolve()
+    rel = path.relative_to(vault).as_posix()
+    text = path.read_text(encoding="utf-8", errors="replace")
+    sha = _sha1_text(text)
+    mtime = path.stat().st_mtime
+    own = conn is None
+    conn = conn or connect()
+    try:
+        prev = conn.execute("SELECT sha1 FROM documents WHERE path = ?", (rel,)).fetchone()
+        if prev and prev["sha1"] == sha and not force:
+            return {"path": rel, "status": "skipped", "chunks": 0}
+        chunks = chunk_markdown(text)
+        _delete_path_chunks(conn, rel)
+        if not chunks:
+            conn.execute(
+                "INSERT OR REPLACE INTO documents(path, sha1, mtime, updated_at) VALUES (?,?,?,?)",
+                (rel, sha, mtime, time.time()),
+            )
+            conn.commit()
+            return {"path": rel, "status": "empty", "chunks": 0}
+        texts = [c["text"] for c in chunks]
+        vectors, model_used = embed_texts(texts)
+        chunk_ids: list[int] = []
+        for i, ch in enumerate(chunks):
+            cur = conn.execute(
+                "INSERT INTO chunks(path, chunk_index, heading, text, sha1) VALUES (?,?,?,?,?)",
+                (rel, i, ch.get("heading") or "", ch["text"], _sha1_text(ch["text"])),
+            )
+            chunk_ids.append(int(cur.lastrowid))
+        for cid, vec in zip(chunk_ids, vectors):
+            conn.execute(
+                "INSERT OR REPLACE INTO embeddings(chunk_id, dim, vector, model) VALUES (?,?,?,?)",
+                (cid, len(vec), _pack_vector(vec), model_used),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO documents(path, sha1, mtime, updated_at) VALUES (?,?,?,?)",
+            (rel, sha, mtime, time.time()),
+        )
+        conn.commit()
+        return {"path": rel, "status": "indexed", "chunks": len(chunks), "model": model_used}
+    finally:
+        if own:
+            conn.close()
+
+
+def reindex(vault: Path, *, force: bool = False, limit: int = 0) -> dict[str, Any]:
+    vault = vault.resolve()
+    conn = connect()
+    stats = {"indexed": 0, "skipped": 0, "empty": 0, "failed": 0, "files": 0, "errors": []}
+    try:
+        seen: set[str] = set()
+        for i, path in enumerate(iter_corpus(vault)):
+            if limit and i >= limit:
+                break
+            rel = path.relative_to(vault).as_posix()
+            seen.add(rel)
+            stats["files"] += 1
+            try:
+                res = upsert_path(vault, path, force=force, conn=conn)
+                st = res.get("status")
+                if st == "indexed":
+                    stats["indexed"] += 1
+                elif st == "skipped":
+                    stats["skipped"] += 1
+                elif st == "empty":
+                    stats["empty"] += 1
+                if stats["files"] % 25 == 0:
+                    log.info("vault-rag progress files=%s indexed=%s skipped=%s", stats["files"], stats["indexed"], stats["skipped"])
+            except Exception as exc:  # noqa: BLE001
+                stats["failed"] += 1
+                stats["errors"].append(f"{rel}: {exc}")
+                log.exception("vault-rag upsert failed %s", rel)
+        # drop deleted docs
+        rows = conn.execute("SELECT path FROM documents").fetchall()
+        for row in rows:
+            p = row["path"]
+            if p not in seen:
+                _delete_path_chunks(conn, p)
+                conn.execute("DELETE FROM documents WHERE path = ?", (p,))
+        conn.commit()
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_reindex_at', ?)",
+            (str(time.time()),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return stats
+
+
+def _fts_query(query: str) -> str:
+    tokens = re.findall(r"[\w\u0400-\u04FF]+", query, flags=re.UNICODE)
+    tokens = [t for t in tokens if len(t) > 1][:12]
+    if not tokens:
+        return '""'
+    return " OR ".join(f'"{t}"' for t in tokens)
+
+
+def _rrf(rank_lists: list[list[int]], k: int = 60) -> dict[int, float]:
+    scores: dict[int, float] = {}
+    for ranks in rank_lists:
+        for i, cid in enumerate(ranks):
+            scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + i + 1)
+    return scores
+
+
+def search(vault: Path | None, query: str, *, k: int = DEFAULT_K) -> list[dict[str, Any]]:
+    q = (query or "").strip()
+    if not q:
+        return []
+    k = max(1, min(int(k or DEFAULT_K), 20))
+    conn = connect()
+    try:
+        fts_ids: list[int] = []
+        try:
+            rows = conn.execute(
+                """
+                SELECT rowid AS id FROM chunks_fts
+                WHERE chunks_fts MATCH ?
+                ORDER BY rank
+                LIMIT ?
+                """,
+                (_fts_query(q), k * 3),
+            ).fetchall()
+            fts_ids = [int(r["id"]) for r in rows]
+        except sqlite3.OperationalError:
+            fts_ids = []
+
+        vec_ids: list[int] = []
+        q_vec: list[float] | None = None
+        try:
+            q_vecs, _model = embed_texts([q])
+            q_vec = q_vecs[0]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("vault-rag query embed failed: %s", exc)
+
+        if q_vec is not None:
+            emb_rows = conn.execute("SELECT chunk_id, vector FROM embeddings").fetchall()
+            scored: list[tuple[float, int]] = []
+            for row in emb_rows:
+                vec = _unpack_vector(row["vector"])
+                scored.append((_cosine(q_vec, vec), int(row["chunk_id"])))
+            scored.sort(key=lambda t: t[0], reverse=True)
+            vec_ids = [cid for score, cid in scored[: k * 3] if score > 0.15]
+
+        fused = _rrf([fts_ids, vec_ids])
+        # if only one channel populated, keep its order
+        if not fused:
+            ordered_ids = fts_ids or vec_ids
+        else:
+            ordered_ids = [cid for cid, _ in sorted(fused.items(), key=lambda kv: kv[1], reverse=True)]
+
+        results: list[dict[str, Any]] = []
+        for cid in ordered_ids[:k]:
+            row = conn.execute(
+                "SELECT c.id, c.path, c.heading, c.text, c.chunk_index FROM chunks c WHERE c.id = ?",
+                (cid,),
+            ).fetchone()
+            if not row:
+                continue
+            src = []
+            if cid in fts_ids:
+                src.append("fts")
+            if cid in vec_ids:
+                src.append("vec")
+            snippet = row["text"]
+            if len(snippet) > 500:
+                snippet = snippet[:500].rstrip() + "…"
+            results.append(
+                {
+                    "path": row["path"],
+                    "heading": row["heading"] or "",
+                    "chunk_index": int(row["chunk_index"]),
+                    "snippet": snippet,
+                    "score": round(float(fused.get(cid, 0.0)), 6),
+                    "source": "+".join(src) if src else "unknown",
+                }
+            )
+        return results
+    finally:
+        conn.close()
+
+
+def status() -> dict[str, Any]:
+    path = db_path()
+    out: dict[str, Any] = {
+        "db": str(path),
+        "exists": path.exists(),
+        "embed_backend": embed_backend(),
+        "embed_model": embed_model_name(),
+        "embed_url": embed_url(),
+    }
+    if not path.exists():
+        return out
+    conn = connect(path)
+    try:
+        docs = conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"]
+        chunks = conn.execute("SELECT COUNT(*) AS n FROM chunks").fetchone()["n"]
+        emb = conn.execute("SELECT COUNT(*) AS n FROM embeddings").fetchone()["n"]
+        last = conn.execute("SELECT value FROM meta WHERE key='last_reindex_at'").fetchone()
+        out.update(
+            {
+                "documents": int(docs),
+                "chunks": int(chunks),
+                "embeddings": int(emb),
+                "last_reindex_at": float(last["value"]) if last else None,
+            }
+        )
+    finally:
+        conn.close()
+    return out
+
+
+def format_hits(hits: list[dict[str, Any]]) -> str:
+    if not hits:
+        return "(vault_rag: no hits)"
+    lines = [f"vault_rag hits={len(hits)}"]
+    for i, h in enumerate(hits, 1):
+        heading = f" · {h['heading']}" if h.get("heading") else ""
+        lines.append(
+            f"{i}. `{h['path']}`{heading} [{h.get('source')}|score={h.get('score')}]\n{h.get('snippet','')}"
+        )
+    return "\n\n".join(lines)

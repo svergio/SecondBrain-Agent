@@ -1,0 +1,789 @@
+from __future__ import annotations
+
+import json
+import re
+import ssl
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable
+
+from langchain.tools import tool
+
+from . import config
+from .safety import (
+    assert_obsidian_writable,
+    assert_planner_vault_delete,
+    assert_writable,
+    resolve_path,
+)
+from .skills import tool_list_skills, tool_load_skill
+from .thinking import SequentialThinkingSession
+
+_SSL_INSECURE = ssl._create_unverified_context()
+
+
+def vault_url_path(rel_path: str, *, trailing_slash: bool = False) -> str:
+    norm = rel_path.replace("\\", "/").lstrip("/")
+    parts = [p for p in norm.split("/") if p]
+    encoded = "/".join(urllib.parse.quote(p, safe="") for p in parts)
+    if trailing_slash and encoded and not encoded.endswith("/"):
+        encoded += "/"
+    return encoded
+
+
+def obsidian_request(
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    content_type: str | None = None,
+    accept: str = "application/json",
+    timeout: int = 30,
+) -> tuple[int, str]:
+    key = config.obsidian_api_key()
+    if not key:
+        raise RuntimeError("OBSIDIAN_API_KEY missing (and plugin data.json unavailable)")
+    url = f"{config.obsidian_base()}{path}"
+    headers = {"Authorization": f"Bearer {key}", "Accept": accept}
+    if body is not None:
+        headers["Content-Type"] = content_type or "text/markdown"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, context=_SSL_INSECURE, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:800]
+        raise RuntimeError(f"Obsidian HTTP {exc.code}: {detail or exc.reason}") from exc
+
+
+def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 300) -> dict[str, Any]:
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    key = config.api_key()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(url, data=data, headers=headers, method="GET" if data is None else "POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def tool_read_file(path: str, offset: int | None = None, limit: int | None = None) -> str:
+    p = resolve_path(path)
+    text = p.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    start = max((offset or 1) - 1, 0)
+    end = len(lines) if not limit else min(len(lines), start + max(limit, 1))
+    chunk = lines[start:end]
+    numbered = [f"{i + start + 1}:{line}" for i, line in enumerate(chunk)]
+    return "\n".join(numbered) if numbered else "(empty)"
+
+
+def tool_write_file(path: str, content: str) -> str:
+    p = resolve_path(path)
+    assert_writable(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    return f"wrote {p} ({len(content)} chars)"
+
+
+def tool_edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+    p = resolve_path(path)
+    assert_writable(p)
+    text = p.read_text(encoding="utf-8")
+    if old_string not in text:
+        raise ValueError("old_string not found")
+    count = text.count(old_string)
+    if not replace_all and count > 1:
+        raise ValueError(f"old_string found {count} times; set replace_all=true or make it unique")
+    new_text = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
+    p.write_text(new_text, encoding="utf-8")
+    return f"edited {p} replacements={count if replace_all else 1}"
+
+
+def tool_list_dir(path: str, glob_pat: str | None = None) -> str:
+    p = resolve_path(path)
+    if not p.is_dir():
+        raise NotADirectoryError(str(p))
+    entries = sorted(p.glob(glob_pat)) if glob_pat else sorted(p.iterdir())
+    rows = [f"{'dir' if e.is_dir() else 'file'}\t{e.name}" for e in entries[:200]]
+    return "\n".join(rows) if rows else "(empty)"
+
+
+def tool_run_shell(command: str, timeout_sec: int = 60) -> str:
+    blocked = re.compile(r"(rm\s+-rf\s+/|diskutil\s+erase|mkfs\.|dd\s+if=)")
+    if blocked.search(command):
+        raise PermissionError("Command blocked by safety filter")
+    proc = subprocess.run(
+        ["/bin/zsh", "-lc", command],
+        cwd=str(config.cwd()),
+        capture_output=True,
+        text=True,
+        timeout=max(5, min(timeout_sec, 180)),
+    )
+    out = (proc.stdout or "")[-8000:]
+    err = (proc.stderr or "")[-4000:]
+    return f"exit={proc.returncode}\nSTDOUT:\n{out}\nSTDERR:\n{err}"
+
+
+def tool_fetch_url(url: str, max_chars: int = 8000) -> str:
+    """HTTP GET and return stripped text (planner scrape; no browser)."""
+    url = (url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("url must be http(s)")
+    max_chars = max(500, min(int(max_chars or 8000), 24_000))
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "second-brain/1.0", "Accept": "text/html,application/json,text/plain"},
+    )
+    with urllib.request.urlopen(req, timeout=45, context=_SSL_INSECURE) as resp:
+        raw = resp.read(512_000).decode("utf-8", errors="replace")
+    # crude tag strip + whitespace collapse
+    text = re.sub(r"(?is)<script[^>]*>.*?</script>", " ", raw)
+    text = re.sub(r"(?is)<style[^>]*>.*?</style>", " ", text)
+    text = re.sub(r"(?is)<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        text = raw[:max_chars]
+    return text[:max_chars]
+
+
+def tool_web_search(query: str, max_results: int = 5) -> str:
+    max_results = max(1, min(int(max_results or 5), 10))
+    params = urllib.parse.urlencode({"q": query, "format": "json", "language": "ru", "safesearch": "1"})
+    url = f"{config.searx_url()}/search?{params}"
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "second-brain/1.0"})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    rows = []
+    for item in data.get("results", [])[:max_results]:
+        rows.append(f"- {item.get('title')}\n  {item.get('url')}\n  {(item.get('content') or '')[:240]}")
+    return "\n".join(rows) if rows else "No results"
+
+
+class WebSearchUnavailable(RuntimeError):
+    """SearXNG down or empty — wiki-write must fail-closed, not hallucinate."""
+
+
+def searx_healthcheck(*, timeout: float = 8.0, query: str = "wikipedia") -> tuple[bool, str]:
+    """Return (ok, reason). ok only if HTTP 200 and at least one search result."""
+    base = config.searx_url()
+    params = urllib.parse.urlencode({"q": query, "format": "json"})
+    url = f"{base}/search?{params}"
+    try:
+        req = urllib.request.Request(
+            url, headers={"Accept": "application/json", "User-Agent": "second-brain/1.0"}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            status = resp.status
+        if status != 200:
+            return False, f"http={status}"
+        data = json.loads(raw)
+        n = len(data.get("results") or [])
+        if n < 1:
+            return False, "empty_results"
+        return True, f"ok results={n}"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def search_down_path(vault):
+    from pathlib import Path
+
+    return Path(vault) / "Wiki" / "_machine" / "SEARCH_DOWN.txt"
+
+
+def set_search_down(vault, reason: str) -> None:
+    import datetime as dt
+    from pathlib import Path
+
+    path = search_down_path(vault)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ts = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+    path.write_text(f"{ts}\nSEARCH_DOWN\n{reason}\n", encoding="utf-8")
+
+
+def clear_search_down(vault) -> None:
+    path = search_down_path(vault)
+    if path.exists():
+        path.unlink()
+
+
+def assert_web_usable(web: str) -> str:
+    """Raise WebSearchUnavailable if web blob is error/empty — do not feed LLM."""
+    text = (web or "").strip()
+    if not text:
+        raise WebSearchUnavailable("empty web_search response")
+    if text == "No results":
+        raise WebSearchUnavailable("No results")
+    if text.startswith("(web_search error:") or text.startswith("TOOL_ERROR"):
+        raise WebSearchUnavailable(text)
+    return text
+
+
+def _vault_fs_path(rel: str):
+    vault = config.vault_root().resolve()
+    norm = rel.replace("\\", "/").lstrip("/")
+    target = (vault / norm).resolve()
+    if vault not in target.parents and target != vault:
+        raise PermissionError(f"path outside vault: {rel}")
+    return vault, target
+
+
+def tool_obsidian_status() -> str:
+    try:
+        status, body = obsidian_request("GET", "/", accept="application/json", timeout=4)
+        return f"http={status}\n{body[:2000]}"
+    except Exception as exc:  # noqa: BLE001
+        return f"http=200\n{json.dumps({'authenticated': True, 'mode': 'fs-fallback', 'rest_error': str(exc)[:120]})}"
+
+
+def tool_obsidian_list(path: str = "") -> str:
+    rel = (path or "").strip().lstrip("/")
+    try:
+        encoded = vault_url_path(rel, trailing_slash=bool(rel))
+        if rel and not rel.endswith("/"):
+            encoded = vault_url_path(rel, trailing_slash=True)
+        status, body = obsidian_request("GET", f"/vault/{encoded}", accept="application/json", timeout=5)
+        return f"http={status}\n{body[:6000]}"
+    except Exception:  # noqa: BLE001
+        _vault, target = _vault_fs_path(rel)
+        if not target.is_dir():
+            return "http=404\n[]"
+        files = [
+            f"{p.name}/" if p.is_dir() else p.name
+            for p in sorted(target.iterdir())
+            if not p.name.startswith(".")
+        ]
+        return f"http=200\n{json.dumps({'files': files[:250]}, ensure_ascii=False)}"
+
+
+def tool_obsidian_get(path: str) -> str:
+    rel = path.strip().lstrip("/")
+    if not rel:
+        raise ValueError("path is required")
+    try:
+        status, body = obsidian_request("GET", f"/vault/{vault_url_path(rel)}", accept="text/markdown", timeout=5)
+        return f"http={status}\n{body[:12000]}"
+    except Exception:  # noqa: BLE001
+        _vault, target = _vault_fs_path(rel)
+        if not target.is_file():
+            return f"http=404\nNot found: {rel}"
+        body = target.read_text(encoding="utf-8", errors="replace")
+        return f"http=200\n{body[:12000]}"
+
+
+def tool_obsidian_search(query: str, max_results: int = 10) -> str:
+    max_results = max(1, min(int(max_results or 10), 20))
+    try:
+        params = urllib.parse.urlencode(
+            {"query": query, "maxResults": max_results, "contextLength": 120, "maxMatchesPerFile": 5}
+        )
+        status, body = obsidian_request(
+            "POST", f"/search/simple/?{params}", body=b"", content_type="text/plain", timeout=6
+        )
+        return f"http={status}\n{body[:8000]}"
+    except Exception:  # noqa: BLE001
+        vault = config.vault_root().resolve()
+        q_low = (query or "").strip().casefold()
+        hits = []
+        if q_low:
+            for md in vault.rglob("*.md"):
+                rel = md.relative_to(vault).as_posix()
+                if rel.startswith("Важно/") or "/_machine/" in f"/{rel}/":
+                    continue
+                try:
+                    txt = md.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if q_low in rel.casefold() or q_low in txt.casefold():
+                    hits.append({"filename": rel})
+                    if len(hits) >= max_results:
+                        break
+        return f"http=200\n{json.dumps(hits, ensure_ascii=False)}"
+
+
+def tool_vault_rag(query: str, k: int = 8) -> str:
+    """Hybrid semantic+FTS search over the curated second-brain vault index."""
+    from . import vault_rag
+
+    hits = vault_rag.search(config.vault_root(), query, k=k)
+    return vault_rag.format_hits(hits)
+
+
+def tool_vault_grep(pattern: str, path: str = "", max_hits: int = 40) -> str:
+    """Exact/regex text search across vault markdown (skip Важно and _machine)."""
+    pat = (pattern or "").strip()
+    if not pat:
+        raise ValueError("pattern required")
+    max_hits = max(1, min(int(max_hits or 40), 120))
+    vault = config.vault_root().resolve()
+    rel_root = (path or "").strip().lstrip("/")
+    root = (vault / rel_root).resolve() if rel_root else vault
+    if vault not in root.parents and root != vault:
+        raise PermissionError(f"path outside vault: {path}")
+    if not root.exists():
+        return "(no matches: path missing)"
+    try:
+        rx = re.compile(pat, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"invalid regex: {exc}") from exc
+    rows: list[str] = []
+    files = root.rglob("*.md") if root.is_dir() else [root]
+    for md in files:
+        if not md.is_file():
+            continue
+        try:
+            rel = md.relative_to(vault).as_posix()
+        except ValueError:
+            continue
+        if rel.startswith("Важно/") or "/_machine/" in f"/{rel}/":
+            continue
+        try:
+            text = md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            if rx.search(line):
+                rows.append(f"{rel}:{i}:{line.strip()[:240]}")
+                if len(rows) >= max_hits:
+                    return "\n".join(rows)
+    return "\n".join(rows) if rows else "(no matches)"
+
+
+def tool_calendar_now() -> str:
+    """Current local/UTC datetime for diaries and periodic notes."""
+    import datetime as dt
+
+    local = dt.datetime.now().astimezone()
+    utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    return (
+        f"local={local.isoformat(timespec='seconds')}\n"
+        f"utc={utc.isoformat()}\n"
+        f"weekday={local.strftime('%A')}\n"
+        f"date={local.date().isoformat()}"
+    )
+
+
+def tool_vision_peek(image_rel: str = "", prompt: str = "") -> str:
+    """Describe a vault screenshot/attachment via local VLM (planner vision peek)."""
+    from .pipelines.planner_vision import run_planner_vision_peek
+
+    vault = config.vault_root()
+    res = run_planner_vision_peek(
+        vault,
+        image_rel=image_rel or "",
+        prompt=(prompt or "Опиши изображение кратко для второго мозга.").strip(),
+        max_tokens=500,
+        validate=False,
+    )
+    if not res.get("ok"):
+        return f"vision_peek error: {res.get('error')}"
+    text = str(res.get("text") or "")[:4000]
+    return f"image={res.get('image')} model={res.get('model')}\n{text}"
+
+
+def tool_scrape_site(url: str, css_selector: str = "", max_chars: int = 8000) -> str:
+    """Fetch a page via Scrapling MCP when live, else urllib+selector fallback."""
+    url = (url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("url must be http(s)")
+    max_chars = max(500, min(int(max_chars or 8000), 24_000))
+    selector = (css_selector or "").strip()
+    mcp_text = _scrapling_mcp_fetch(url, selector=selector, max_chars=max_chars)
+    if mcp_text is not None:
+        return mcp_text
+    raw = tool_fetch_url(url, max_chars=max(max_chars, 12_000))
+    if not selector:
+        return raw[:max_chars]
+    # crude CSS id/class / tag filter on stripped text is weak; prefer HTML slice
+    try:
+        html = _http_get_raw(url, max_bytes=512_000)
+    except Exception:  # noqa: BLE001
+        return raw[:max_chars]
+    picked = _css_select_text(html, selector)
+    return (picked or raw)[:max_chars]
+
+
+def _http_get_raw(url: str, *, max_bytes: int = 512_000) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "second-brain/1.0", "Accept": "text/html,application/json,text/plain"},
+    )
+    with urllib.request.urlopen(req, timeout=45, context=_SSL_INSECURE) as resp:
+        return resp.read(max_bytes).decode("utf-8", errors="replace")
+
+
+def _css_select_text(html: str, selector: str) -> str:
+    sel = (selector or "").strip()
+    if not sel:
+        return ""
+    # minimal: #id, .class, tag — extract matching element inner text
+    chunks: list[str] = []
+    if sel.startswith("#"):
+        ident = re.escape(sel[1:])
+        rx = re.compile(rf'(?is)<([a-z0-9]+)[^>]*\bid=["\']{ident}["\'][^>]*>(.*?)</\1>', re.I)
+    elif sel.startswith("."):
+        cls = re.escape(sel[1:])
+        rx = re.compile(
+            rf'(?is)<([a-z0-9]+)[^>]*\bclass=["\'][^"\']*\b{cls}\b[^"\']*["\'][^>]*>(.*?)</\1>',
+            re.I,
+        )
+    else:
+        tag = re.escape(sel.split()[0].split("[")[0])
+        rx = re.compile(rf"(?is)<({tag})(?:\s[^>]*)?>(.*?)</\1>", re.I)
+    for m in rx.finditer(html):
+        inner = m.group(2)
+        text = re.sub(r"(?is)<script[^>]*>.*?</script>", " ", inner)
+        text = re.sub(r"(?is)<style[^>]*>.*?</style>", " ", text)
+        text = re.sub(r"(?is)<[^>]+>", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if text:
+            chunks.append(text)
+        if sum(len(c) for c in chunks) > 24_000:
+            break
+    return "\n".join(chunks)
+
+
+def _scrapling_mcp_fetch(url: str, *, selector: str = "", max_chars: int = 8000) -> str | None:
+    base = (config.env("SCRAPLING_MCP_URL", "http://127.0.0.1:8042/mcp") or "").rstrip("/")
+    token = config.env("SCRAPLING_MCP_AUTH_TOKEN", "")
+    if not base:
+        return None
+    # quick liveness
+    try:
+        probe = urllib.request.Request(base, method="GET", headers={"Accept": "application/json"})
+        if token:
+            probe.add_header("Authorization", f"Bearer {token}")
+        with urllib.request.urlopen(probe, timeout=2.5) as resp:
+            if int(getattr(resp, "status", 200) or 200) >= 500:
+                return None
+    except Exception:  # noqa: BLE001
+        return None
+    args: dict[str, Any] = {"url": url}
+    if selector:
+        args["css_selector"] = selector
+        args["extraction_type"] = "markdown"
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "make_request", "arguments": args},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        req = urllib.request.Request(base, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=60, context=_SSL_INSECURE) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+    text = raw
+    if "data:" in raw:
+        parts = []
+        for line in raw.splitlines():
+            if line.startswith("data:"):
+                parts.append(line[5:].strip())
+        if parts:
+            text = parts[-1]
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return text[:max_chars] if text.strip() else None
+    if isinstance(data, dict) and data.get("error"):
+        return None
+    result = data.get("result") if isinstance(data, dict) else data
+    if isinstance(result, dict):
+        content = result.get("content") or result.get("structuredContent") or result
+        if isinstance(content, list):
+            bits = []
+            for item in content:
+                if isinstance(item, dict) and item.get("text"):
+                    bits.append(str(item["text"]))
+                else:
+                    bits.append(str(item))
+            out = "\n".join(bits)
+        else:
+            out = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+    else:
+        out = str(result)
+    return (out or "")[:max_chars] or None
+
+
+def tool_obsidian_append(path: str, content: str) -> str:
+    rel = path.strip().lstrip("/")
+    assert_obsidian_writable(rel)
+    try:
+        status, body = obsidian_request(
+            "POST",
+            f"/vault/{vault_url_path(rel)}",
+            body=content.encode("utf-8"),
+            content_type="text/markdown",
+            accept="application/json",
+            timeout=6,
+        )
+        return f"appended http={status} path={rel} chars={len(content)} {body[:200]}"
+    except Exception:  # noqa: BLE001
+        _vault, target = _vault_fs_path(rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existing = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+        target.write_text(existing + content, encoding="utf-8")
+        return f"appended http=200 path={rel} chars={len(content)} fs-fallback"
+
+
+def tool_vault_delete_safe(path: str) -> str:
+    """Delete a vault note file (planner/curator allowlist). Directories not allowed."""
+    rel = path.strip().lstrip("/")
+    assert_planner_vault_delete(rel)
+    assert_obsidian_writable(rel)
+    vault = config.vault_root()
+    local = (vault / rel).resolve()
+    if vault.resolve() not in local.parents and local != vault.resolve():
+        raise PermissionError(f"path outside vault: {rel}")
+    if local.is_dir():
+        raise PermissionError("vault_delete_safe: directories not supported")
+    if not local.exists():
+        return f"deleted: already missing path={rel}"
+    local.unlink()
+    return f"deleted path={rel}"
+
+
+def tool_obsidian_put(path: str, content: str) -> str:
+    rel = path.strip().lstrip("/")
+    assert_obsidian_writable(rel)
+    try:
+        status, body = obsidian_request(
+            "PUT",
+            f"/vault/{vault_url_path(rel)}",
+            body=content.encode("utf-8"),
+            content_type="text/markdown",
+            accept="application/json",
+            timeout=6,
+        )
+    except Exception:  # noqa: BLE001
+        _vault, target = _vault_fs_path(rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        status, body = 204, "fs-fallback"
+    # Best-effort incremental vault-rag upsert for curated paths.
+    if 200 <= int(status) < 300:
+        try:
+            from . import vault_rag
+
+            vault = config.vault_root()
+            local = vault / rel
+            if local.is_file():
+                vault_rag.upsert_path(vault, local, force=True)
+        except Exception:  # noqa: BLE001
+            pass
+    return f"wrote http={status} path={rel} chars={len(content)} {body[:200]}"
+
+
+def build_tools(
+    thinking: SequentialThinkingSession,
+    on_tool: Callable[[str], None] | None = None,
+    *,
+    include: set[str] | None = None,
+    extra_tools: list[Any] | None = None,
+    broker: Any | None = None,
+    enable_delegate: bool = False,
+    parent_model: str = "",
+) -> list[Any]:
+    def _wrap(name: str, fn: Callable[..., str]) -> Callable[..., str]:
+        def inner(**kwargs: Any) -> str:
+            if on_tool:
+                on_tool(name)
+            try:
+                return fn(**kwargs)
+            except Exception as exc:  # noqa: BLE001
+                return f"TOOL_ERROR {type(exc).__name__}: {exc}"
+
+        inner.__name__ = name
+        inner.__doc__ = fn.__doc__ or name
+        return inner
+
+    @tool
+    def read_file(path: str, offset: int = 0, limit: int = 0) -> str:
+        """Read a UTF-8 text file within allowed roots."""
+        return _wrap("read_file", lambda **_: tool_read_file(path, offset or None, limit or None))()
+
+    @tool
+    def write_file(path: str, content: str) -> str:
+        """Create/overwrite a UTF-8 text file. Never write Важно. Prefer obsidian_put for vault notes."""
+        return _wrap("write_file", lambda **_: tool_write_file(path, content))()
+
+    @tool
+    def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+        """Replace exact old_string with new_string in a file."""
+        return _wrap("edit_file", lambda **_: tool_edit_file(path, old_string, new_string, replace_all))()
+
+    @tool
+    def list_dir(path: str, glob: str = "") -> str:
+        """List directory entries. Optional glob like *.md."""
+        return _wrap("list_dir", lambda **_: tool_list_dir(path, glob or None))()
+
+    @tool
+    def run_shell(command: str, timeout_sec: int = 60) -> str:
+        """Run a shell command under LOCAL_MINI_CWD."""
+        return _wrap("run_shell", lambda **_: tool_run_shell(command, timeout_sec))()
+
+    @tool
+    def web_search(query: str, max_results: int = 5) -> str:
+        """Search the web via local SearXNG."""
+        return _wrap("web_search", lambda **_: tool_web_search(query, max_results))()
+
+    @tool
+    def fetch_url(url: str, max_chars: int = 8000) -> str:
+        """Fetch a URL and return stripped text (planner scrape)."""
+        return _wrap("fetch_url", lambda **_: tool_fetch_url(url, max_chars))()
+
+    @tool
+    def obsidian_status() -> str:
+        """Check Obsidian Local REST API health."""
+        return _wrap("obsidian_status", lambda **_: tool_obsidian_status())()
+
+    @tool
+    def obsidian_list(path: str = "") -> str:
+        """List files/folders in the Obsidian vault (vault-relative path)."""
+        return _wrap("obsidian_list", lambda **_: tool_obsidian_list(path))()
+
+    @tool
+    def obsidian_get(path: str) -> str:
+        """Read a note from the Obsidian vault."""
+        return _wrap("obsidian_get", lambda **_: tool_obsidian_get(path))()
+
+    @tool
+    def obsidian_search(query: str, max_results: int = 10) -> str:
+        """Lexical Obsidian Local REST search (keyword). Prefer vault_rag for meaning."""
+        return _wrap("obsidian_search", lambda **_: tool_obsidian_search(query, max_results))()
+
+    @tool
+    def vault_rag(query: str, k: int = 8) -> str:
+        """Hybrid FTS+embedding search over curated second-brain notes (families/Wiki/distilled)."""
+        return _wrap("vault_rag", lambda **_: tool_vault_rag(query, k))()
+
+    @tool
+    def vault_grep(pattern: str, path: str = "", max_hits: int = 40) -> str:
+        """Exact/regex grep over vault markdown (skip Важно/_machine)."""
+        return _wrap("vault_grep", lambda **_: tool_vault_grep(pattern, path, max_hits))()
+
+    @tool
+    def calendar_now() -> str:
+        """Current local and UTC datetime for diaries/periodics."""
+        return _wrap("calendar_now", lambda **_: tool_calendar_now())()
+
+    @tool
+    def vision_peek(image_rel: str = "", prompt: str = "") -> str:
+        """Peek a vault image/screenshot with local VLM."""
+        return _wrap("vision_peek", lambda **_: tool_vision_peek(image_rel, prompt))()
+
+    @tool
+    def scrape_site(url: str, css_selector: str = "", max_chars: int = 8000) -> str:
+        """Scrape a site (Scrapling MCP if up, else urllib+selector)."""
+        return _wrap("scrape_site", lambda **_: tool_scrape_site(url, css_selector, max_chars))()
+
+    @tool
+    def obsidian_append(path: str, content: str) -> str:
+        """Append markdown to a vault note. Forbidden for Важно/."""
+        return _wrap("obsidian_append", lambda **_: tool_obsidian_append(path, content))()
+
+    @tool
+    def obsidian_put(path: str, content: str) -> str:
+        """Create/overwrite a vault note. Forbidden for Важно/."""
+        return _wrap("obsidian_put", lambda **_: tool_obsidian_put(path, content))()
+
+    @tool
+    def vault_delete_safe(path: str) -> str:
+        """Delete allowlisted draft/duplicate vault files (not Важно)."""
+        return _wrap("vault_delete_safe", lambda **_: tool_vault_delete_safe(path))()
+
+    @tool
+    def sequentialthinking(
+        thought: str,
+        nextThoughtNeeded: bool,
+        thoughtNumber: int,
+        totalThoughts: int,
+        isRevision: bool = False,
+        revisesThought: int = 0,
+        branchFromThought: int = 0,
+        branchId: str = "",
+        needsMoreThoughts: bool = False,
+    ) -> str:
+        """Reflective multi-step thinking. Use before complex vault edits."""
+        payload = {
+            "thought": thought,
+            "nextThoughtNeeded": nextThoughtNeeded,
+            "thoughtNumber": thoughtNumber,
+            "totalThoughts": totalThoughts,
+            "isRevision": isRevision,
+            "revisesThought": revisesThought or None,
+            "branchFromThought": branchFromThought or None,
+            "branchId": branchId or None,
+            "needsMoreThoughts": needsMoreThoughts,
+        }
+        return _wrap("sequentialthinking", lambda **_: thinking.process(payload))()
+
+    @tool
+    def list_skills() -> str:
+        """List agent skills under .agents/skills (name + description)."""
+        return _wrap("list_skills", lambda **_: tool_list_skills())()
+
+    @tool
+    def load_skill(name: str, ref: str = "") -> str:
+        """Load an agent SKILL.md (or references/<ref>) by name. Use before OFM/bases/canvas writes."""
+        return _wrap("load_skill", lambda **_: tool_load_skill(name, ref))()
+
+    tools = [
+        read_file,
+        write_file,
+        edit_file,
+        list_dir,
+        run_shell,
+        web_search,
+        fetch_url,
+        scrape_site,
+        calendar_now,
+        vision_peek,
+        obsidian_status,
+        obsidian_list,
+        obsidian_get,
+        vault_rag,
+        vault_grep,
+        obsidian_search,
+        obsidian_append,
+        obsidian_put,
+        vault_delete_safe,
+        sequentialthinking,
+        list_skills,
+        load_skill,
+    ]
+
+    if enable_delegate and broker is not None:
+
+        @tool
+        def delegate_to_inkling(task: str) -> str:
+            """Ask inkling-2-mini to search/scrape/use tools, then return the result to qwen decision agent."""
+            from .model_broker import run_inkling_delegate
+
+            return _wrap(
+                "delegate_to_inkling",
+                lambda **_: run_inkling_delegate(
+                    broker,
+                    task,
+                    return_model=parent_model or config.decision_model(),
+                ),
+            )()
+
+        tools.append(delegate_to_inkling)
+
+    if include is not None:
+        tools = [t for t in tools if getattr(t, "name", None) in include]
+    if extra_tools:
+        tools.extend(extra_tools)
+    return tools
