@@ -1,26 +1,30 @@
-# Obsidian conventions
+# Конвенции Obsidian
 
-## Families
+## Семейства
 
-Curated notes live under family folders (`Homelab`, `Work-Dev`, `Startups`, …). Each family should have `_HOME.md` as the hub: recent links, scope, and entry points for agents (`hubs-update`).
+Курируемые заметки живут в папках семейств (`Homelab`, `Work-Dev`, `Startups`, …). У каждого семейства должен быть `_HOME.md` как хаб: свежие ссылки, scope и точки входа для агентов (`hubs-update`).
 
-## Note shape
+## Форма заметки
 
-- YAML frontmatter: `title`, `tags`, optional `family`, `sources`, dates
+- YAML frontmatter: `title`, `tags`, опционально `family`, `sources`, даты
 - Obsidian Flavored Markdown: wikilinks `[[Note]]`, callouts, embeds
-- Prefer one canonical note per topic; `curate-raw` merges related Raw chats into groups
+- Предпочтительно одна каноническая заметка на тему; `curate-raw` склеивает связанные Raw-чаты в группы
 
 ## Bases / Canvas
 
-- `.base` files: filtered tables over family properties (status, project, tags)
-- `.canvas` files: spatial maps for projects; agents may reference paths but do not replace manual canvas layout unless a pipeline explicitly writes them
+- Файлы `.base` — отфильтрованные таблицы по свойствам семейства (status, project, tags)
+- Файлы `.canvas` — пространственные карты проектов; агенты могут ссылаться на пути, но не подменяют ручную раскладку canvas, если пайплайн явно не пишет их
 
-## Safety
+## Безопасность
 
-- Agents refuse writes to personal `Важно/`
-- High-confidence promotion goes to `Promotion/` via explicit enqueue
-- Deletes of Raw smoke/noise are intentional in `curate-raw`; chat archives under `Экспорты чатов/` remain
+- Агенты отказываются писать в личную `Важно/`
+- Promote с высокой уверенностью идёт в `Promotion/` через явную очередь
+- Удаление шума/smoke в Raw в `curate-raw` — намеренное; архивы под `Экспорты чатов/` сохраняются
 
 ## Local REST
 
-All interactive note put/get/search go through the Obsidian Local REST API plugin so the app stays the source of truth for vault UI state.
+Все интерактивные put/get/search заметок идут через плагин Obsidian Local REST API, чтобы приложение оставалось источником правды для UI-состояния vault.
+
+## Связь с агентом
+
+Vault grounding подмешивает `_HOME` и снимок структуры перед задачей. Поиск: `vault_rag` → `obsidian_get` / `_HOME` → `vault_grep`. Тяжёлый обход тулов decision-модель делегирует через `delegate_to_inkling`.

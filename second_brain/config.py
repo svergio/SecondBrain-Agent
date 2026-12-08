@@ -8,8 +8,8 @@ import urllib.request
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
-TOOLS_ROOT = PACKAGE_ROOT.parent
-REPO_ROOT = TOOLS_ROOT.parent
+REPO_ROOT = PACKAGE_ROOT.parent
+TOOLS_ROOT = REPO_ROOT / "tools"
 DEFAULT_VAULT = Path("/Users/svergio_mel/Desktop/NodeRed/BibLLMsteak/Библиотека")
 DEFAULT_ROOTS = [
     Path("/Users/svergio_mel/Desktop/NodeRed"),

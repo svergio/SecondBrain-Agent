@@ -1,30 +1,31 @@
 # SecondBrain-Agent
 
-Obsidian-native ReAct harness for a personal second brain. Generation runs on **MainW** llama-swap (via `OMLX_BASE_URL`); the Mac hosts the vault, CLI, and hybrid FTS+embedding `vault_rag`.
+Obsidian-native ReAct-харнес для личного второго мозга. Генерация идёт через **MainW** llama-swap (`OMLX_BASE_URL`); на Mac живут хранилище, CLI и гибридный FTS+embedding `vault_rag`.
 
-## Models (ModelBroker)
+## Модели (ModelBroker)
 
-| Role | Default id | Use |
+| Роль | Id по умолчанию | Зачем |
 |---|---|---|
-| Decision / synthesis | `qwen4-35b-iq2` | curate-decide, note synthesis, wiki draft |
-| Tool agent / planner | `inkling-2-mini` | agent loops, hybrid planner, mid-batch `delegate_to_inkling` |
-| Vision | `qwen25-vl-7b` | `vlm-ingest`, PDF weak-text OCR in `incoming-convert` |
+| Решение / синтез | `qwen4-35b-iq2` | `curate-decide`, синтез заметок, черновики wiki |
+| Тулы / планировщик | `inkling-2-mini` | агентные циклы, hybrid-планировщик, mid-batch `delegate_to_inkling` |
+| Зрение | `qwen25-vl-7b` | `vlm-ingest`, OCR слабого текста PDF в `incoming-convert` |
 
-Broker serializes GPU work, rotates weights between phases, and can delegate mid-batch without dropping the queue.
+Брокер сериализует GPU-работу, ротирует веса между фазами и умеет делегировать mid-batch, не сбрасывая очередь.
 
-## What you get
+## Что внутри
 
-- LangGraph `create_agent` harness with in-process **Headroom** compression, session JSONL memory, vault grounding
-- Pipelines: `curate-raw`, `wiki-*`, `thought-*`, `vlm-ingest`, `incoming-convert`, hybrid orchestrator, JEV gate
-- Tools: `vault_rag` / grep / Obsidian REST / web / scrape / vision / skills / `delegate_to_inkling`
-- Incoming PDF/DOCX → `Raw/*.md` (pymupdf4llm, VLM fallback via MainW)
+- LangGraph `create_agent` харнес с **Headroom**-сжатием в процессе, JSONL-сессиями и vault grounding
+- Цикл тулов как в Cursor / OpenCode: ответы инструментов возвращаются в контекст как `ToolMessage`; после `max_steps` — мягкое приземление (`tools=[]` + финальный ответ по уже собранным результатам)
+- Пайплайны: `curate-raw`, `wiki-*`, `thought-*`, `vlm-ingest`, `incoming-convert`, hybrid-оркестратор, JEV-гейт
+- Инструменты: `vault_rag` / grep / Obsidian REST / web / scrape / vision / skills / `delegate_to_inkling`
+- Входящие PDF/DOCX → `Raw/*.md` (pymupdf4llm, VLM-fallback через MainW)
 
-## Quick start
+## Быстрый старт
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env   # set OMLX_BASE_URL, OBSIDIAN_*, SECOND_BRAIN_VAULT_ROOT
+cp .env.example .env   # OMLX_BASE_URL, OBSIDIAN_*, SECOND_BRAIN_VAULT_ROOT
 
 python scripts/second_brainctl.py status
 python scripts/second_brainctl.py incoming-convert
@@ -32,15 +33,15 @@ python scripts/second_brainctl.py curate-raw --max-files 10 --max-items 3
 python scripts/second_brainctl.py orchestrate-hybrid --once
 ```
 
-Docs: [docs/getting-started.md](docs/getting-started.md) · [docs/architecture.md](docs/architecture.md) · [docs/configuration.md](docs/configuration.md) · [docs/paths.md](docs/paths.md) · [docs/obsidian.md](docs/obsidian.md) · [docs/installation.md](docs/installation.md)
+Документация: [docs/getting-started.md](docs/getting-started.md) · [docs/architecture.md](docs/architecture.md) · [docs/configuration.md](docs/configuration.md) · [docs/paths.md](docs/paths.md) · [docs/obsidian.md](docs/obsidian.md) · [docs/installation.md](docs/installation.md)
 
-## Layout
+## Структура репозитория
 
 ```
-second_brain/          # Python package (source of truth also lives in BibLLMsteak)
+second_brain/          # Python-пакет (источник правды также в BibLLMsteak)
 scripts/second_brainctl.py
 requirements.txt
 docs/
 ```
 
-Upstream embed path (BibLLMsteak): `local-llm-agent/tools/second_brain` + `local-llm-agent/scripts/second_brainctl.py`.
+Путь встраивания в BibLLMsteak: `local-llm-agent/second_brain` + `local-llm-agent/scripts/second_brainctl.py`.

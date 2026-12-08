@@ -1,47 +1,51 @@
-# Getting started
+# Быстрый старт
 
-1. Install deps — see [installation.md](installation.md).
-2. Copy `.env.example` → `.env` and set at least:
-   - `OMLX_BASE_URL` (MainW OpenAI-compatible `/v1`)
-   - `SECOND_BRAIN_VAULT_ROOT` (Obsidian vault path)
-   - `OBSIDIAN_API_URL` / `OBSIDIAN_API_KEY`
-3. Health check:
+1. Установите зависимости — см. [installation.md](installation.md).
+2. Скопируйте `.env.example` → `.env` и задайте как минимум:
+   - `OMLX_BASE_URL` — OpenAI-совместимый `/v1` на MainW
+   - `SECOND_BRAIN_VAULT_ROOT` — абсолютный путь к Obsidian vault
+   - `OBSIDIAN_API_URL` / `OBSIDIAN_API_KEY` — Local REST API
+3. Проверка здоровья:
 
 ```bash
 python scripts/second_brainctl.py status
 ```
 
-4. Convert any PDF/DOCX waiting in `Raw/incoming/`:
+4. Конвертация PDF/DOCX из `Raw/incoming/`:
 
 ```bash
 python scripts/second_brainctl.py incoming-convert
 ```
 
-5. Curate a small Raw batch:
+5. Небольшой батч курации Raw:
 
 ```bash
 python scripts/second_brainctl.py curate-raw --max-files 10 --max-items 3
 ```
 
-6. One hybrid planner cycle:
+6. Один цикл hybrid-планировщика:
 
 ```bash
 python scripts/second_brainctl.py orchestrate-hybrid --once
 ```
 
-## Common commands
+## Частые команды
 
-| Command | Purpose |
+| Команда | Назначение |
 |---|---|
-| `status` / `monitor` | Locks, queues, MainW probe |
-| `incoming-convert` | PDF/DOCX → Raw markdown |
-| `curate-raw` | Decide + synthesize family notes |
-| `vlm-ingest --path …` | Screenshot / image → Raw inbox |
-| `thought-batch` / `thought-write` | Deep notes from Raw |
-| `wiki-search` / `wiki-write` / `wiki-link` / `wiki-audit` | Wiki pipeline |
-| `vault-rag-reindex` / `vault-rag-search` | Hybrid index |
-| `orchestrate-hybrid` | Inkling plans one step per cycle |
-| `orchestrate --apply` | Fixed ladder 0–16 |
-| `promote` / `promote-queued` | High-confidence → `Promotion/` |
+| `status` / `monitor` | Локи, очереди, зонд MainW |
+| `incoming-convert` | PDF/DOCX → markdown в Raw |
+| `curate-raw` | Decide + синтез семейных заметок |
+| `vlm-ingest --path …` | Скриншот / картинка → Raw inbox |
+| `thought-batch` / `thought-write` | Глубокие заметки из Raw |
+| `wiki-search` / `wiki-write` / `wiki-link` / `wiki-audit` | Wiki-пайплайн |
+| `vault-rag-reindex` / `vault-rag-search` | Гибридный индекс |
+| `orchestrate-hybrid` | Inkling планирует один шаг за цикл |
+| `orchestrate --apply` | Фиксированная лестница 0–16 |
+| `promote` / `promote-queued` | Высокая уверенность → `Promotion/` |
 
-Pass `--vault-root /path` to override env. Use `--dry-run` where supported.
+Переопределение корня vault: `--vault-root /path`. Где поддерживается — `--dry-run`.
+
+## Как устроен агентный ответ
+
+Команды с ReAct-циклом (`curate-raw` decide, wiki/thought, query) вызывают тулы, кладут `ToolMessage` обратно в контекст и после `max_steps` мягко приземляют модель в финальный ответ без новых tool_calls. Подробнее — [architecture.md](architecture.md).

@@ -1,10 +1,14 @@
-# Docs index
+# Документация SecondBrain-Agent
 
-| Doc | Topic |
+Оглавление. Все страницы на русском.
+
+| Документ | Тема |
 |---|---|
-| [getting-started.md](getting-started.md) | First run + common CLI |
-| [installation.md](installation.md) | Python deps, Obsidian REST, MainW |
-| [architecture.md](architecture.md) | Pipelines, harness, ModelBroker |
-| [configuration.md](configuration.md) | Env flags |
-| [paths.md](paths.md) | Vault folders |
-| [obsidian.md](obsidian.md) | Families, `_HOME`, bases, canvases |
+| [getting-started.md](getting-started.md) | Первый запуск и частые команды CLI |
+| [installation.md](installation.md) | Python-зависимости, Obsidian REST, MainW / llama-swap |
+| [architecture.md](architecture.md) | Пайплайны, ReAct-харнес, ToolMessage, ModelBroker, Headroom, сессии, JEV |
+| [configuration.md](configuration.md) | Переменные окружения (`.env`) |
+| [paths.md](paths.md) | Структура папок хранилища |
+| [obsidian.md](obsidian.md) | Семейства, `_HOME`, bases, canvases, защита `Важно/` |
+
+Корневой обзор пакета: [../README.md](../README.md).

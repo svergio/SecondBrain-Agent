@@ -2,11 +2,94 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
+from langchain.agents.middleware import ModelRequest, ModelResponse
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 os.environ.setdefault("HEADROOM_OFFLINE", "1")
 os.environ.setdefault("SECOND_BRAIN_HEADROOM", "1")
+
+
+def test_tool_budget_middleware_soft_landing() -> None:
+    from second_brain.harness import TOOL_BUDGET_LANDING_MSG, ToolBudgetMiddleware
+
+    counter = {"n": 0}
+    mw = ToolBudgetMiddleware(max_tool_steps=2, counter=counter)
+    base_msgs = [
+        HumanMessage(content="find related notes"),
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "c1", "name": "vault_rag", "args": {"query": "homelab"}}],
+        ),
+        ToolMessage(content="Homelab/_HOME.md: zerotier", tool_call_id="c1"),
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "c2", "name": "obsidian_search", "args": {"query": "zerotier"}}],
+        ),
+        ToolMessage(content="Homelab/Zerotier.md", tool_call_id="c2"),
+    ]
+    fake_tools: list[Any] = [{"type": "function", "function": {"name": "vault_rag"}}]
+    model = FakeListChatModel(responses=["final"])
+    captured: dict[str, Any] = {}
+
+    def handler(request: ModelRequest) -> ModelResponse:
+        captured["tools"] = list(request.tools or [])
+        captured["messages"] = list(request.messages or [])
+        captured["tool_choice"] = request.tool_choice
+        return ModelResponse(result=[AIMessage(content="final from tools")])
+
+    counter["n"] = 1
+    under = ModelRequest(model=model, messages=list(base_msgs), tools=list(fake_tools))
+    mw.wrap_model_call(under, handler)
+    assert captured["tools"] == fake_tools
+    assert not any(
+        isinstance(m, HumanMessage) and TOOL_BUDGET_LANDING_MSG in str(m.content)
+        for m in captured["messages"]
+    )
+
+    counter["n"] = 2
+    over = ModelRequest(model=model, messages=list(base_msgs), tools=list(fake_tools))
+    mw.wrap_model_call(over, handler)
+    assert captured["tools"] == []
+    assert captured["tool_choice"] == "none"
+    tool_ids = [getattr(m, "tool_call_id", None) for m in captured["messages"] if isinstance(m, ToolMessage)]
+    assert "c1" in tool_ids and "c2" in tool_ids
+    assert isinstance(captured["messages"][-1], HumanMessage)
+    assert TOOL_BUDGET_LANDING_MSG in str(captured["messages"][-1].content)
+
+
+def test_offline_skips_double_compress_fallback() -> None:
+    from second_brain import context_compress as cc
+
+    calls: list[str] = []
+
+    class _FakeResult:
+        def __init__(self, messages: list[Any], before: int, after: int) -> None:
+            self.messages = messages
+            self.tokens_before = before
+            self.tokens_after = after
+
+    def fake_compress(messages, **kwargs):
+        mode = str(kwargs.get("mode") or "")
+        calls.append(mode)
+        return _FakeResult(messages, before=3000, after=3000)
+
+    msgs = [{"role": "user", "content": "x" * 100}]
+    with patch.dict(os.environ, {"HEADROOM_OFFLINE": "1"}, clear=False):
+        with patch("headroom.compress", fake_compress):
+            out, before, after = cc.compress_openai_messages(
+                msgs,
+                model="gpt-4o",
+                model_limit=200_000,
+                protect_recent=2,
+                mode="agent",
+            )
+    assert before == 3000 and after == 3000
+    assert out == msgs
+    assert calls == ["agent"]
 
 
 def test_compress_preserves_tool_call_id() -> None:
@@ -33,7 +116,8 @@ def test_compress_preserves_tool_call_id() -> None:
     assert before > 0
     ids = [getattr(m, "tool_call_id", None) for m in out if isinstance(m, ToolMessage)]
     assert "call_logs_1" in ids
-    assert after < before
+    # Offline agent mode skips chat crush fallback (no ModernBERT spam); may be lossless.
+    assert after <= before
 
 
 def test_session_history_roundtrip(tmp_path: Path) -> None:
@@ -142,6 +226,8 @@ def test_delegate_forensics_rotate_sequence(tmp_path: Path) -> None:
 if __name__ == "__main__":
     import tempfile
 
+    test_tool_budget_middleware_soft_landing()
+    test_offline_skips_double_compress_fallback()
     test_compress_preserves_tool_call_id()
     test_build_tools_includes_new_organs()
     test_delegate_tool_only_when_enabled()
