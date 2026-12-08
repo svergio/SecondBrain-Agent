@@ -246,6 +246,7 @@ def main() -> int:
             "telegram-loop",
             "raw-drain",
             "vault-rag-reindex",
+            "vault-rag-rebuild-vec",
             "vault-rag-search",
             "vault-rag-status",
             "orchestrate",
@@ -592,6 +593,12 @@ def main() -> int:
         stats = vault_rag.reindex(vault, force=bool(args.force), limit=int(args.max_files or 0))
         print(json.dumps(stats, ensure_ascii=False, indent=2))
         return 0 if int(stats.get("failed") or 0) == 0 else 1
+    if args.command == "vault-rag-rebuild-vec":
+        from second_brain import vault_rag
+
+        stats = vault_rag.rebuild_vec_index()
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        return 0 if stats.get("ok") else 1
     if args.command == "vault-rag-search":
         from second_brain import vault_rag
 

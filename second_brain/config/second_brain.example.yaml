@@ -9,6 +9,18 @@ provider:
   probe_ttl_sec: 300
   # true = rotate one model into VRAM at a time (llama-swap / Ollama); false = cloud/stateless
   swap_manage_vram: true
+  # Outage handling: burst retries → dormant (rare pings) instead of killing hybrid
+  outage_burst_rounds: 4
+  outage_burst_sleep_sec: 20
+  outage_dormant_ping_sec: 300
+  outage_fail_streak_to_dormant: 2
+  outage_net_min_ok: 2
+  # connectivity_probes:  # optional override (default: 5 public hosts)
+  #   - https://cloudflare.com/cdn-cgi/trace
+  #   - https://www.google.com/generate_204
+  #   - https://dns.google/resolve?name=example.com&type=A
+  #   - https://api.github.com
+  #   - https://connectivitycheck.gstatic.com/generate_204
 
 models:
   decision: your-decision-model
@@ -125,6 +137,12 @@ pipelines:
     tools: []
 
 vault:
+  rag:
+    # bruteforce (default) | faiss_ivf (e-means centroids; needs optional faiss-cpu)
+    vec_index: bruteforce
+    faiss_nlist: 0
+    faiss_nprobe: 0
+    faiss_min_vectors: 512
   # Thematic vault sections (PARA Areas/Resources). Key name "families" is legacy / frontmatter id.
   families:
     - Ideas

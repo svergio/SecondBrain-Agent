@@ -64,6 +64,9 @@
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Telegram-бот (`telegram-loop`) |
 | `LOCAL_STT_MODEL` / `LOCAL_STT_LANG` / `LOCAL_STT_PROMPT` | Перекрытие YAML `models.stt` / `audio.*` |
 | `LOCAL_AUDIO_BASE_URL` / `LOCAL_AUDIO_API_KEY` | Отдельный endpoint для `/audio/transcriptions` |
+| `VAULT_RAG_VEC_INDEX` | `bruteforce` (default) \| `faiss_ivf` |
+| `VAULT_RAG_FAISS_*` | `NLIST` / `NPROBE` / `MIN_VECTORS` для IVF |
+| `PROVIDER_OUTAGE_*` | Burst/dormant: `BURST_ROUNDS`, `DORMANT_PING_SEC`, `NET_MIN_OK` |
 
 ---
 
@@ -75,6 +78,11 @@
 provider:
   swap_manage_vram: true   # true для локального swap/Ollama; false для облака
   probe_ttl_sec: 300
+  outage_burst_rounds: 4
+  outage_burst_sleep_sec: 20
+  outage_dormant_ping_sec: 300
+  outage_fail_streak_to_dormant: 2
+  outage_net_min_ok: 2
 
 models:
   decision: your-large-model
@@ -89,6 +97,11 @@ models:
 audio:
   # base_url: http://127.0.0.1:8000/v1   # опционально; иначе LLM/VLM base
   language: Russian
+
+vault:
+  rag:
+    vec_index: bruteforce   # или faiss_ivf (+ pip install faiss-cpu; e-means centroids)
+    faiss_min_vectors: 512
 
 harness:
   headroom_enabled: true

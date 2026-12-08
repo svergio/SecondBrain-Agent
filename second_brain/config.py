@@ -896,6 +896,99 @@ def incoming_convert_setting(key: str, default: Any = None) -> Any:
     return yaml_get("vault", "incoming_convert", key, default=default)
 
 
+def vault_rag_vec_index() -> str:
+    """bruteforce (default) | faiss_ivf."""
+    raw = env("VAULT_RAG_VEC_INDEX") or str(yaml_get("vault", "rag", "vec_index", default="bruteforce") or "")
+    mid = raw.strip().lower() or "bruteforce"
+    if mid in {"faiss", "faiss_ivf", "ivf", "e-means", "emeans"}:
+        return "faiss_ivf"
+    return "bruteforce"
+
+
+def vault_rag_faiss_nlist() -> int:
+    raw = env("VAULT_RAG_FAISS_NLIST") or str(yaml_get("vault", "rag", "faiss_nlist", default=0) or 0)
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def vault_rag_faiss_nprobe() -> int:
+    raw = env("VAULT_RAG_FAISS_NPROBE") or str(yaml_get("vault", "rag", "faiss_nprobe", default=0) or 0)
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def vault_rag_faiss_min_vectors() -> int:
+    raw = env("VAULT_RAG_FAISS_MIN_VECTORS") or str(
+        yaml_get("vault", "rag", "faiss_min_vectors", default=512) or 512
+    )
+    try:
+        return max(32, int(raw))
+    except ValueError:
+        return 512
+
+
+def _provider_outage_int(env_key: str, *yaml_keys: str, default: int) -> int:
+    raw = env(env_key)
+    if not raw:
+        raw = str(yaml_get("provider", *yaml_keys, default=default) or default)
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def outage_burst_rounds() -> int:
+    return max(1, _provider_outage_int("PROVIDER_OUTAGE_BURST_ROUNDS", "outage_burst_rounds", default=4))
+
+
+def outage_burst_sleep_sec() -> float:
+    raw = env("PROVIDER_OUTAGE_BURST_SLEEP_SEC") or str(
+        yaml_get("provider", "outage_burst_sleep_sec", default=20) or 20
+    )
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return 20.0
+
+
+def outage_dormant_ping_sec() -> float:
+    raw = env("PROVIDER_OUTAGE_DORMANT_PING_SEC") or str(
+        yaml_get("provider", "outage_dormant_ping_sec", default=300) or 300
+    )
+    try:
+        return max(30.0, float(raw))
+    except ValueError:
+        return 300.0
+
+
+def outage_fail_streak_to_dormant() -> int:
+    return max(1, _provider_outage_int("PROVIDER_OUTAGE_FAIL_STREAK", "outage_fail_streak_to_dormant", default=2))
+
+
+def outage_net_min_ok() -> int:
+    return max(1, _provider_outage_int("PROVIDER_OUTAGE_NET_MIN_OK", "outage_net_min_ok", default=2))
+
+
+DEFAULT_CONNECTIVITY_PROBES = [
+    "https://cloudflare.com/cdn-cgi/trace",
+    "https://www.google.com/generate_204",
+    "https://dns.google/resolve?name=example.com&type=A",
+    "https://api.github.com",
+    "https://connectivitycheck.gstatic.com/generate_204",
+]
+
+
+def connectivity_probes() -> list[str]:
+    raw = yaml_get("provider", "connectivity_probes", default=None)
+    if isinstance(raw, list) and raw:
+        return [str(x).strip() for x in raw if str(x).strip()][:8]
+    return list(DEFAULT_CONNECTIVITY_PROBES)
+
+
 # second_brainctl default routing when --model is omitted
 TEXT_LLM_COMMANDS = frozenset(
     {
