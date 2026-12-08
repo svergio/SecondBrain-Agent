@@ -1,21 +1,24 @@
-# Vault paths
+# Пути хранилища
 
-Assumes `SECOND_BRAIN_VAULT_ROOT` points at the Obsidian vault root.
+Предполагается, что `SECOND_BRAIN_VAULT_ROOT` указывает на корень Obsidian vault.
 
-| Path | Role |
+| Путь | Роль |
 |---|---|
-| `Raw/` | Incoming markdown exports and converted docs |
-| `Raw/incoming/` | Drop zone for `.pdf` / `.docx` |
-| `Raw/incoming/_processed/` | Sources after successful convert |
-| `Raw/.incoming_pdf_images/` | Optional PDF page image dump |
-| `Raw/_machine/` | Pipeline state, logs, distilled, VLM inbox, hybrid sessions |
-| `Raw/_machine/distilled/` | Chat-distill knowledge cards |
-| `Raw/_machine/vlm-inbox/` | VLM draft notes (filesystem) |
-| `Wiki/` | Shared wiki corpus |
-| `Wiki/_machine/` | Wiki PID locks, write metrics |
-| `{Family}/` | Curated family notes (e.g. `Homelab/`, `Work-Dev/`) |
-| `{Family}/_HOME.md` | Family hub |
-| `Promotion/` | Explicit promote target (never `Важно/`) |
-| `Экспорты чатов/` | Chat export archive (source of truth for dumps) |
+| `Raw/` | Входящие markdown-экспорты и сконвертированные документы |
+| `Raw/incoming/` | Drop-зона для `.pdf` / `.docx` |
+| `Raw/incoming/_processed/` | Исходники после успешного `incoming-convert` |
+| `Raw/.incoming_pdf_images/` | Опциональный дамп картинок страниц PDF |
+| `Raw/_machine/` | Состояние пайплайнов, логи, distilled, VLM inbox, hybrid-сессии |
+| `Raw/_machine/distilled/` | Knowledge cards после chat-distill |
+| `Raw/_machine/vlm-inbox/` | Черновики VLM на файловой системе |
+| `Raw/_machine/log/current/` | Текущие jsonl-трейсы (hybrid planner/research и т.п.) |
+| `Wiki/` | Общий wiki-корпус |
+| `Wiki/_machine/` | PID-локи wiki, метрики записи |
+| `{Family}/` | Курируемые семейные заметки (напр. `Homelab/`, `Work-Dev/`) |
+| `{Family}/_HOME.md` | Хаб семейства |
+| `Promotion/` | Явная цель promote (никогда не `Важно/`) |
+| `Экспорты чатов/` | Архив экспортов чатов (источник правды для дампов) |
 
-Agents write note bodies through Obsidian REST when possible. Machine JSON/locks stay on the filesystem under `_machine`.
+Агенты пишут тела заметок через Obsidian REST, когда это возможно. Machine JSON, локи и сессии остаются на ФС под `_machine`.
+
+Индекс `vault_rag` покрывает семейства + Wiki + distilled Raw; путь SQLite задаётся `VAULT_RAG_DB`.

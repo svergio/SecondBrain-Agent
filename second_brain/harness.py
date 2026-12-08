@@ -4,6 +4,7 @@ import json
 from typing import Any, Callable
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from . import config
@@ -19,6 +20,39 @@ from .skills import skills_catalog_block
 from .thinking import SequentialThinkingSession
 from .tools import build_tools, http_json, obsidian_request
 from .vault_grounding import prepend_grounding
+
+TOOL_BUDGET_LANDING_MSG = (
+    "Бюджет вызовов инструментов исчерпан. "
+    "На основе полученных выше результатов инструментов сформируй финальный ответ "
+    "прямо сейчас без вызова инструментов."
+)
+
+
+class ToolBudgetMiddleware(AgentMiddleware):
+    """Soft-land after max tool steps: keep ToolMessages, strip tools, force final answer."""
+
+    tools = ()
+
+    def __init__(self, *, max_tool_steps: int, counter: dict[str, int]) -> None:
+        self.max_tool_steps = max(0, int(max_tool_steps))
+        self.counter = counter
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        n = int(self.counter.get("n") or 0)
+        if n < self.max_tool_steps:
+            return handler(request)
+        msgs = list(request.messages or [])
+        if not (
+            msgs
+            and isinstance(msgs[-1], HumanMessage)
+            and TOOL_BUDGET_LANDING_MSG in str(getattr(msgs[-1], "content", "") or "")
+        ):
+            msgs = msgs + [HumanMessage(content=TOOL_BUDGET_LANDING_MSG)]
+        return handler(request.override(tools=[], messages=msgs, tool_choice="none"))
 
 
 def _default_system() -> str:
@@ -183,6 +217,11 @@ def run_agent_loop(
                 protect_recent=4,
             )
         )
+    # Soft landing: after max_steps tool calls, strip tools and force a final answer
+    # from already-received ToolMessages (Cursor/OpenCode style — no RecursionError).
+    middleware.append(
+        ToolBudgetMiddleware(max_tool_steps=max_steps, counter=tool_step)
+    )
 
     agent = create_agent(
         model=llm,

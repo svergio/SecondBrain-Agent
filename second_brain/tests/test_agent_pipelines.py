@@ -69,8 +69,11 @@ def test_decide_curation_plan_calls_agent_loop(tmp_path: Path) -> None:
     assert calls
     assert calls[0]["agent_name"] == "curate-decide"
     assert str(calls[0]["session_id"]).startswith("curate-decide-")
-    assert "vault_rag" in (calls[0]["include_tools"] or set())
-    assert int(calls[0]["max_steps"] or 0) <= 3
+    tools = calls[0]["include_tools"] or set()
+    assert "vault_rag" in tools
+    assert "web_search" in tools
+    assert "fetch_url" in tools
+    assert int(calls[0]["max_steps"] or 0) == 6
     assert plan["singles"][0]["family"] == "Homelab"
 
 

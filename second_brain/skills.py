@@ -18,8 +18,8 @@ def skills_root() -> Path:
     override = config.env("SECOND_BRAIN_SKILLS_ROOT", "")
     if override:
         return Path(override).expanduser().resolve()
-    # local-llm-agent/tools/second_brain -> BibLLMsteak/.agents/skills
-    return (config.TOOLS_ROOT.parent.parent / ".agents" / "skills").resolve()
+    # local-llm-agent/second_brain -> BibLLMsteak/.agents/skills
+    return (config.REPO_ROOT.parent / ".agents" / "skills").resolve()
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:

@@ -1,13 +1,13 @@
-# Configuration
+# Конфигурация
 
-Environment variables (also loadable from repo `.env` via CLI):
+Переменные окружения (CLI также подхватывает `.env` в корне репозитория). Стартовый набор — `.env.example`.
 
-## MainW / models
+## MainW / модели
 
-| Variable | Default / notes |
+| Переменная | По умолчанию / заметки |
 |---|---|
-| `OMLX_BASE_URL` | MainW OpenAI `/v1` base |
-| `OMLX_BASE_URL_FALLBACK` | Optional fallback URL |
+| `OMLX_BASE_URL` | База OpenAI `/v1` на MainW |
+| `OMLX_BASE_URL_FALLBACK` | Запасной URL (опционально) |
 | `LOCAL_DECISION_MODEL` | `qwen4-35b-iq2` |
 | `LOCAL_TOOLS_MODEL` | `inkling-2-mini` |
 | `LOCAL_VISION_MODEL` / `LOCAL_VLM_MODEL` | `qwen25-vl-7b` |
@@ -15,35 +15,41 @@ Environment variables (also loadable from repo `.env` via CLI):
 
 ## Vault / Obsidian
 
-| Variable | Notes |
+| Переменная | Заметки |
 |---|---|
-| `SECOND_BRAIN_VAULT_ROOT` | Absolute vault path |
-| `OBSIDIAN_API_URL` | Local REST base |
-| `OBSIDIAN_API_KEY` | Plugin key |
-| `VAULT_RAG_DB` | SQLite path for hybrid index |
+| `SECOND_BRAIN_VAULT_ROOT` | Абсолютный путь к vault |
+| `OBSIDIAN_API_URL` | База Local REST |
+| `OBSIDIAN_API_KEY` | Ключ плагина |
+| `VAULT_RAG_DB` | SQLite гибридного индекса |
 | `VAULT_RAG_EMBED_BACKEND` | `st` \| `omlx` \| `auto` |
-| `VAULT_RAG_EMBED_MODEL` | MiniLM by default |
+| `VAULT_RAG_EMBED_MODEL` | по умолчанию MiniLM |
+| `SEARXNG_URL` | SearXNG для `web_search` (если используется) |
 
-## Harness / hybrid
+## Харнес / Headroom / hybrid
 
-| Variable | Notes |
+| Переменная | Заметки |
 |---|---|
-| `HEADROOM_OFFLINE` | `1` disables Headroom compress |
-| `HYBRID_MAX_CYCLES` | Planner loop cap |
-| `HYBRID_MAX_FILES` / `HYBRID_MAX_ITEMS` | Batch sizes |
-| `HYBRID_PLANNER_AGENT_STEPS` | Planner agent-loop steps |
-| `SECOND_BRAIN_INCOMING_CONVERT` | `1` = auto convert at curate/hybrid start |
-| `JEV_ENABLED` | `1` enables TypeSafe JEV gate on wiki |
+| `SECOND_BRAIN_HEADROOM` | `1` — сжатие контекста Headroom (вкл. по умолчанию) |
+| `SECOND_BRAIN_HEADROOM_MODEL_LIMIT` | Лимит токенов для compress (~200000) |
+| `SECOND_BRAIN_HEADROOM_MODE` | `agent` \| `chat` |
+| `HEADROOM_OFFLINE` | `1` — офлайн Headroom без сетевых загрузок |
+| `HYBRID_MAX_CYCLES` | Потолок циклов планировщика |
+| `HYBRID_MAX_FILES` / `HYBRID_MAX_ITEMS` | Размеры батчей |
+| `HYBRID_PLANNER_AGENT_STEPS` | Бюджет шагов агента-планировщика |
+| `SECOND_BRAIN_INCOMING_CONVERT` | `1` — автоконверт в начале curate/hybrid |
+| `JEV_ENABLED` | `1` — TypeSafe JEV-гейт на wiki |
+| `JEV_BASE_URL` | API TypeSafe (по умолчанию systemone) |
+| `JEV_API_KEY` | Ключ JEV |
 
-## Incoming PDF/DOCX
+Бюджет тулов в агентном цикле задаётся параметром `max_steps` вызова `run_agent_loop` (не отдельной env). После исчерпания шагов харнес отключает `tools` и просит финальный ответ по уже полученным `ToolMessage` — см. [architecture.md](architecture.md).
 
-| Variable | Default | Notes |
+## Входящие PDF/DOCX
+
+| Переменная | По умолчанию | Заметки |
 |---|---|---|
-| `INCOMING_PDF_USE_VLM` | `1` | VLM fallback when text weak |
-| `INCOMING_PDF_FORCE_VLM` | `0` | Skip pymupdf4llm |
-| `INCOMING_PDF_VISION_MIN_CHARS` | `50` | Per-page strength threshold |
-| `INCOMING_PDF_VISION_MODEL` | MainW VL id | Override vision model |
-| `INCOMING_PDF_WRITE_IMAGES` | `0` | Dump page images under `Raw/.incoming_pdf_images/` |
-| `INCOMING_PDF_PAGE_CHUNKS` | `0` | pymupdf4llm page_chunks |
-
-See `.env.example` for a starter set.
+| `INCOMING_PDF_USE_VLM` | `1` | VLM-fallback при слабом тексте |
+| `INCOMING_PDF_FORCE_VLM` | `0` | Пропустить pymupdf4llm |
+| `INCOMING_PDF_VISION_MIN_CHARS` | `50` | Порог «силы» текста на страницу |
+| `INCOMING_PDF_VISION_MODEL` | id VL на MainW | Переопределение vision-модели |
+| `INCOMING_PDF_WRITE_IMAGES` | `0` | Дамп картинок страниц в `Raw/.incoming_pdf_images/` |
+| `INCOMING_PDF_PAGE_CHUNKS` | `0` | `page_chunks` для pymupdf4llm |

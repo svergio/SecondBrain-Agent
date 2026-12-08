@@ -185,6 +185,8 @@ CURATE_DECIDE_TOOLS = frozenset(
         "obsidian_list",
         "obsidian_get",
         "calendar_now",
+        "web_search",
+        "fetch_url",
     }
 )
 CURATE_WRITE_TOOLS = frozenset(
@@ -265,10 +267,10 @@ def decide_curation_plan(
     dmodel = (decision_model or config.decision_model()).strip()
     system = (
         "Ты главный архитектор и куратор второго мозга (модель принятия решений `qwen4-35b-iq2` с контекстом 200k).\n"
-        "Ты агент внутри vault: перед группировкой можешь проверить семьи через vault_rag / vault_grep / "
-        "obsidian_get на `{Family}/_HOME.md`, чтобы не плодить дубликаты существующих заметок.\n"
-        "Бюджет инструментов: максимум 2 tool call суммарно, затем сразу финальный JSON без tool call.\n"
-        "Не вызывай одни и те же tools повторно; после 1–2 проверок переходи к JSON.\n"
+        "Ты агент внутри vault: перед группировкой можешь свободно вызывать vault_rag, obsidian_search, "
+        "web_search / fetch_url (до 5–6 раз) для проверки дубликатов, семейств и непонятных тем/проектов, "
+        "затем вернуть JSON.\n"
+        "После получения результатов инструментов — финальный ответ только валидный JSON без tool call.\n"
         "Твоя задача — проанализировать пачку сырых файлов из `Raw/` и распределить КАЖДЫЙ файл ровно в одну из 3 категорий:\n"
         "1. `delete`: тестовые прогоны (`ce-test`, `runlist`, `smoke`, `ping`, `Reply_OK`, `Simple_acknowledgment`), "
         "пустые/однострочные обрывки без полезного знания или полные дубликаты другого файла из списка.\n"
@@ -317,7 +319,8 @@ def decide_curation_plan(
         f"Всего кандидатов: {len(compact_rows)}.\n"
         "Сгруппируй близкие по смыслу чаты в `groups` (N -> 1 заметка), тестовый шум отправь в `delete`, "
         "остальные ценные одиночные темы — в `singles`.\n"
-        "Максимум 2 tool call (vault_rag / obsidian_search), затем сразу JSON без tool call.\n\n"
+        "Можешь сделать до 5–6 поисков (vault_rag / obsidian_search / web_search / fetch_url), "
+        "затем сразу JSON без tool call.\n\n"
         f"CANDIDATES_JSON:\n{json.dumps(compact_rows, ensure_ascii=False, indent=2)}"
     )
     set_call_context(phase="curate-decide", command="curate-raw", decision_model=dmodel)
@@ -327,7 +330,7 @@ def decide_curation_plan(
         loop_res = run_agent_loop(
             user,
             model=dmodel,
-            max_steps=3,
+            max_steps=6,
             max_tokens=3200,
             system_prompt=system,
             include_tools=set(CURATE_DECIDE_TOOLS),

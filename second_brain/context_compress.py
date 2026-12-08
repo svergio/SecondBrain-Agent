@@ -28,6 +28,11 @@ def _ensure_offline() -> None:
         os.environ["HEADROOM_OFFLINE"] = "1"
 
 
+def _headroom_offline() -> bool:
+    raw = (os.environ.get("HEADROOM_OFFLINE") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 def _log_compress(tokens_before: int, tokens_after: int, *, model: str) -> None:
     try:
         from .mainw_forensics import log_event
@@ -82,7 +87,13 @@ def compress_openai_messages(
     after = int(getattr(result, "tokens_after", 0) or 0)
     out = list(result.messages or messages)
     # mode=agent is lossless densify; fat logs/JSON often do not shrink. Fall back to chat crush.
-    if use_mode == "agent" and before >= 2500 and after >= int(before * 0.98):
+    # Skip double compress when offline: second pass re-triggers Kompress/ModernBERT download attempts.
+    if (
+        use_mode == "agent"
+        and before >= 2500
+        and after >= int(before * 0.98)
+        and not _headroom_offline()
+    ):
         crush = compress(
             messages,
             model=mid,
