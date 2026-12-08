@@ -1,12 +1,12 @@
-"""200k Curation & Decision Pipeline: qwen4-35b-iq2 (Decision & Synthesis) -> inkling-2-mini (Stage/Tool Executor).
+"""Curation & Decision Pipeline: decision model (synthesis) -> tools model (stage/executor).
 
 1. Scans Raw/ candidates in a single large context window (up to 200k tokens).
-2. qwen4-35b-iq2 decides:
+2. Decision model decides:
    - which Raw files are noise/test-pings/duplicates -> DELETE from Raw/ (archive remains in Экспорты чатов/)
    - which Raw files belong to the same topic/project -> GROUP & MERGE (N -> 1 Obsidian note)
    - which Raw files are standalone deep topics -> WRITE SINGLE (1 -> 1 Obsidian note)
-3. Hands off execution tasks to inkling-2-mini (deletes junk, gathers vault RAG / Wiki links).
-4. qwen4-35b-iq2 synthesizes the final Obsidian Flavored Markdown notes (with YAML Properties, Callouts, Wikilinks)
+3. Hands off execution tasks to the tools model (deletes junk, gathers vault RAG / Wiki links).
+4. Decision model synthesizes the final Obsidian Flavored Markdown notes (with YAML Properties, Callouts, Wikilinks)
    and drains the consumed Raw files.
 """
 
@@ -41,7 +41,7 @@ from ..thought_schema import verify_thought_markdown
 from ..tools import tool_obsidian_put, tool_vault_delete_safe
 from ..wiki_junk import filter_required_links
 from .incoming_convert import maybe_convert_incoming
-from .intake import FAMILIES, slugify_title
+from .intake import slugify_title
 from .thought import (
     _drop_disallowed_urls,
     _inject_required_links,
@@ -177,35 +177,21 @@ def summarize_raw_candidate(vault: Path, path: Path) -> dict[str, Any]:
     }
 
 
-CURATE_DECIDE_TOOLS = frozenset(
-    {
-        "vault_rag",
-        "vault_grep",
-        "obsidian_search",
-        "obsidian_list",
-        "obsidian_get",
-        "calendar_now",
-        "web_search",
-        "fetch_url",
-    }
-)
-CURATE_WRITE_TOOLS = frozenset(
-    {
-        "vault_rag",
-        "vault_grep",
-        "obsidian_get",
-        "obsidian_search",
-        "obsidian_list",
-        "list_skills",
-        "load_skill",
-        "calendar_now",
-        "web_search",
-        "fetch_url",
-        "scrape_site",
-        "vision_peek",
-        "delegate_to_inkling",
-    }
-)
+def _curate_decide_tools() -> frozenset[str]:
+    return config.pipeline_tools("curate_decide")
+
+
+def _curate_write_tools() -> frozenset[str]:
+    return config.pipeline_tools("curate_write")
+
+
+def _curate_stage_tools() -> frozenset[str]:
+    return config.pipeline_tools("curate_stage")
+
+
+# Backward-compatible aliases (resolved at import from YAML/code defaults).
+CURATE_DECIDE_TOOLS = _curate_decide_tools()
+CURATE_WRITE_TOOLS = _curate_write_tools()
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:
@@ -231,8 +217,7 @@ def _strip_md_fences(text: str) -> str:
 
 
 def _curate_allow_delegate() -> bool:
-    raw = (config.env("SECOND_BRAIN_CURATE_ALLOW_DELEGATE", "1") or "1").strip().lower()
-    return raw in {"1", "true", "yes"}
+    return config.allow_delegate_default()
 
 
 def _oneshot_text(
@@ -263,10 +248,11 @@ def decide_curation_plan(
     *,
     decision_model: str = "",
 ) -> dict[str, Any]:
-    """Stage 1: qwen4-35b-iq2 analyzes the batch and decides delete vs group-merge vs single."""
+    """Stage 1: decision model analyzes the batch and decides delete vs group-merge vs single."""
     dmodel = (decision_model or config.decision_model()).strip()
+    families = config.vault_families()
     system = (
-        "Ты главный архитектор и куратор второго мозга (модель принятия решений `qwen4-35b-iq2` с контекстом 200k).\n"
+        f"Ты главный архитектор и куратор второго мозга (модель принятия решений `{dmodel}` с большим контекстом).\n"
         "Ты агент внутри vault: перед группировкой можешь свободно вызывать vault_rag, obsidian_search, "
         "web_search / fetch_url (до 5–6 раз) для проверки дубликатов, семейств и непонятных тем/проектов, "
         "затем вернуть JSON.\n"
@@ -278,7 +264,7 @@ def decide_curation_plan(
         "(например, несколько чатов про запуск/маркетинг Chat Export и MCP; или несколько чатов про настройку Superset/Spark/HDFS; "
         "или несколько чатов про Power BI / DAX / коннекторы), в ОДНУ глубокую каноническую заметку!\n"
         "3. `singles`: самостоятельные ценные чаты (по уникальной теме), из которых нужно написать 1 отдельную заметку.\n\n"
-        f"Допустимые семейства (`family`): {', '.join(FAMILIES)}.\n"
+        f"Допустимые семейства (`family`): {', '.join(families)}.\n"
         "Заголовки (`title`) пиши на русском языке, конкретные и смысловые (без дат и префиксов ботов).\n"
         "Когда закончишь — финальный ответ ТОЛЬКО валидный JSON строго по схеме (без tool call):\n"
         "{\n"
@@ -330,10 +316,10 @@ def decide_curation_plan(
         loop_res = run_agent_loop(
             user,
             model=dmodel,
-            max_steps=6,
-            max_tokens=3200,
+            max_steps=config.pipeline_max_steps("curate_decide", default=6),
+            max_tokens=config.pipeline_max_tokens("curate_decide", default=3200),
             system_prompt=system,
-            include_tools=set(CURATE_DECIDE_TOOLS),
+            include_tools=set(_curate_decide_tools()),
             agent_name="curate-decide",
             session_id=sid,
             enable_history=True,
@@ -351,7 +337,7 @@ def decide_curation_plan(
             model=dmodel,
             system=system,
             user=user,
-            max_tokens=3200,
+            max_tokens=config.pipeline_max_tokens("curate_decide", default=3200),
             phase="curate-decide",
         )
     try:
@@ -362,7 +348,7 @@ def decide_curation_plan(
             model=dmodel,
             system=system,
             user=user + "\n\nВерни ТОЛЬКО JSON, без пояснений.",
-            max_tokens=3200,
+            max_tokens=config.pipeline_max_tokens("curate_decide", default=3200),
             phase="curate-decide",
         )
         plan = _parse_json_object(text)
@@ -431,7 +417,7 @@ def execute_inkling_stage_prep(
     for task in write_tasks:
         title = str(task.get("title") or "").strip()
         family = str(task.get("family") or "Ideas").strip()
-        if family not in FAMILIES:
+        if family not in config.vault_families():
             family = "Ideas"
         rels = [str(r).strip().lstrip("/") for r in (task.get("rels") or []) if str(r).strip()]
         if not rels and task.get("rel"):
@@ -492,8 +478,9 @@ def execute_inkling_stage_prep(
             }
             for t in enriched_tasks[:6]
         ]
+        dmodel = config.decision_model()
         agent_prompt = (
-            "Ты исполнительный агент `inkling-2-mini`. Куратор `qwen4-35b-iq2` передал тебе план группировки и записи заметок:\n"
+            f"Ты исполнительный агент `{emodel}`. Куратор `{dmodel}` передал тебе план группировки и записи заметок:\n"
             f"{json.dumps(task_list_preview, ensure_ascii=False, indent=2)}\n\n"
             "Выполни 1 быстрый поиск `vault_rag` по главным темам плана, чтобы проверить пересечения с уже существующими заметками, "
             'и верни краткий JSON отчёт: {"status": "ready", "existing_overlaps": [...]}.'
@@ -505,16 +492,9 @@ def execute_inkling_stage_prep(
             loop_res = run_agent_loop(
                 agent_prompt,
                 model=emodel,
-                max_steps=3,
-                max_tokens=400,
-                include_tools={
-                    "vault_rag",
-                    "vault_grep",
-                    "obsidian_search",
-                    "list_skills",
-                    "load_skill",
-                    "calendar_now",
-                },
+                max_steps=config.pipeline_max_steps("curate_stage", default=3),
+                max_tokens=config.pipeline_max_tokens("curate_stage", default=400),
+                include_tools=set(_curate_stage_tools()),
                 agent_name="inkling-stage-executor",
                 session_id=curate_sid,
                 enable_history=True,
@@ -556,7 +536,7 @@ def repair_missing_sections(
     all_urls: list[str] | None = None,
     broker: ModelBroker | None = None,
 ) -> str:
-    """Ask qwen4-35b-iq2 to append only missing final sections (Ход / Источники)."""
+    """Ask decision model to append only missing final sections (Ход / Источники)."""
     missing = [p for p in (problems or []) if p.startswith("missing:## ") or p.startswith("thin:## ")]
     if not missing:
         return draft
@@ -582,7 +562,7 @@ def repair_missing_sections(
     )
     set_call_context(phase="curate-repair", command="curate-raw", title=title)
     want_delegate = _curate_allow_delegate() and broker is not None
-    tools = set(CURATE_WRITE_TOOLS)
+    tools = set(_curate_write_tools())
     if not want_delegate:
         tools.discard("delegate_to_inkling")
     sid = f"curate-write-{(family or 'vault').lower()}-{dt.date.today().isoformat()}"
@@ -591,7 +571,7 @@ def repair_missing_sections(
         loop_res = run_agent_loop(
             user,
             model=wmodel,
-            max_steps=4,
+            max_steps=min(4, config.pipeline_max_steps("curate_write", default=8)),
             max_tokens=1800,
             system_prompt=system,
             include_tools=tools,
@@ -633,7 +613,7 @@ def synthesize_curated_note(
     max_tokens: int = 0,
     broker: ModelBroker | None = None,
 ) -> dict[str, Any]:
-    """Stage 3: qwen4-35b-iq2 synthesizes 1 rich Obsidian note from 1..N grouped Raw files and drains Raw."""
+    """Stage 3: decision model synthesizes 1 rich Obsidian note from 1..N grouped Raw files and drains Raw."""
     wmodel = (writer_model or config.decision_model()).strip()
     title = str(task["title"])
     family = str(task["family"])
@@ -740,7 +720,7 @@ RELATED_VAULT_NOTES:
         max_tokens=budget,
     )
     want_delegate = _curate_allow_delegate() and broker is not None
-    tools = set(CURATE_WRITE_TOOLS)
+    tools = set(_curate_write_tools())
     if not want_delegate:
         tools.discard("delegate_to_inkling")
     sid = f"curate-write-{family.lower()}-{dt.date.today().isoformat()}"
@@ -749,7 +729,7 @@ RELATED_VAULT_NOTES:
         loop_res = run_agent_loop(
             user,
             model=wmodel,
-            max_steps=8,
+            max_steps=config.pipeline_max_steps("curate_write", default=8),
             max_tokens=budget,
             system_prompt=system,
             include_tools=tools,

@@ -10,14 +10,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# Standalone repo: ./second_brain. BibLLMsteak embed: local-llm-agent root on PYTHONPATH.
 for _p in (ROOT, ROOT / "tools"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 
 def _load_dotenv() -> None:
-    """Pull OMLX_*/LOCAL_* from repo .env if not already set (wiki → MainW)."""
+    """Pull LLM_*/OMLX_*/LOCAL_* from repo .env if not already set."""
     import os
 
     path = ROOT / ".env"

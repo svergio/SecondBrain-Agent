@@ -24,19 +24,8 @@ from . import config
 
 log = logging.getLogger(__name__)
 
-# Keep in sync with pipelines/intake.py — avoid importing intake (pulls LangGraph harness).
-FAMILIES = (
-    "Ideas",
-    "Creative",
-    "Startups",
-    "AI",
-    "Work-Dev",
-    "Pet-Projects",
-    "Homelab",
-    "Roleplay",
-    "Life",
-    "Entertainment",
-)
+# Keep in sync with config.vault_families() / intake — avoid importing intake (pulls LangGraph).
+FAMILIES = tuple(config.DEFAULT_VAULT_FAMILIES)
 
 SCHEMA_VERSION = 1
 DEFAULT_CHUNK_CHARS = 3200
@@ -70,12 +59,15 @@ def embed_url() -> str:
 
 
 def embed_model_name() -> str:
-    return _env("VAULT_RAG_EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    return config.embeddings_model()
 
 
 def embed_backend() -> str:
-    """st | omlx | auto (try omlx then st)."""
-    return (_env("VAULT_RAG_EMBED_BACKEND", "auto") or "auto").lower()
+    """st | omlx | openai | auto (try remote then st)."""
+    raw = _env("VAULT_RAG_EMBED_BACKEND")
+    if raw:
+        return raw.lower()
+    return config.embeddings_backend() or "st"
 
 
 def _mac_omlx_key() -> str:

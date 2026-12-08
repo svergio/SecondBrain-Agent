@@ -33,9 +33,13 @@ GITHUB = "Raw/Homelab/Infra-Network/grok-GitHub_MCP_Server_Setup_for_Releases-20
 
 
 def test_parse_github_export() -> None:
+    import pytest
+
     target = VAULT / GITHUB
     if not target.exists():
         target = VAULT.parent / "Экспорты чатов" / "grok-GitHub_MCP_Server_Setup_for_Releases-2026-11-02.md"
+    if not target.exists():
+        pytest.skip(f"optional fixture missing: {GITHUB}")
     raw_text = target.read_text(encoding="utf-8")
     parsed = parse_export(raw_text)
     roles = [turn["role"] for turn in parsed["turns"]]
@@ -270,7 +274,7 @@ def test_parse_wikilink_table_escape_and_sanitize() -> None:
 
     dirty = (
         "# Note\n\n"
-        "Path /Users/svergio_mel/Desktop/NodeRed/BibLLMsteak/Библиотека/Homelab/X.md\n"
+        "Path /tmp/SecondBrainVault/Homelab/X.md\n"
         "Typo Bibloiteka vault\n"
         "- https://claude.ai/chat/abc-123\n"
         "- [empty]()\n"
@@ -280,7 +284,7 @@ def test_parse_wikilink_table_escape_and_sanitize() -> None:
     clean = sanitize_obsidian_note(
         dirty,
         note_rel="Homelab/Self.md",
-        vault_root="/Users/svergio_mel/Desktop/NodeRed/BibLLMsteak/Библиотека",
+        vault_root="/tmp/SecondBrainVault",
     )
     assert "Bibloiteka" not in clean
     assert "Библиотека" in clean or "vault" in clean

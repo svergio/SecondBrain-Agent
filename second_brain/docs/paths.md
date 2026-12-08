@@ -1,6 +1,6 @@
 # Пути хранилища
 
-Предполагается, что `SECOND_BRAIN_VAULT_ROOT` указывает на корень Obsidian vault.
+`SECOND_BRAIN_VAULT` указывает на корень Obsidian vault. Список семейств и защищённых папок задаётся в `config/second_brain.yaml` (`vault.families`, `vault.protected_folders`).
 
 | Путь | Роль |
 |---|---|
@@ -14,11 +14,11 @@
 | `Raw/_machine/log/current/` | Текущие jsonl-трейсы (hybrid planner/research и т.п.) |
 | `Wiki/` | Общий wiki-корпус |
 | `Wiki/_machine/` | PID-локи wiki, метрики записи |
-| `{Family}/` | Курируемые семейные заметки (напр. `Homelab/`, `Work-Dev/`) |
+| `{Family}/` | Курируемые семейные заметки (имена из `vault.families`) |
 | `{Family}/_HOME.md` | Хаб семейства |
-| `Promotion/` | Явная цель promote (никогда не `Важно/`) |
+| `Promotion/` | Явная цель promote (не пересекается с `protected_folders`) |
 | `Экспорты чатов/` | Архив экспортов чатов (источник правды для дампов) |
 
 Агенты пишут тела заметок через Obsidian REST, когда это возможно. Machine JSON, локи и сессии остаются на ФС под `_machine`.
 
-Индекс `vault_rag` покрывает семейства + Wiki + distilled Raw; путь SQLite задаётся `VAULT_RAG_DB`.
+Индекс `vault_rag` покрывает семейства + Wiki + distilled Raw; путь SQLite задаётся `VAULT_RAG_DB` (или дефолт рядом с данными агента).

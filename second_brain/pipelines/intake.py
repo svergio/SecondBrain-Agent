@@ -14,18 +14,8 @@ from ..harness import run_agent_loop
 from ..jev_judge import judge_intake_route
 from ..tools import tool_obsidian_get
 
-FAMILIES = [
-    "Ideas",
-    "Creative",
-    "Startups",
-    "AI",
-    "Work-Dev",
-    "Pet-Projects",
-    "Homelab",
-    "Roleplay",
-    "Life",
-    "Entertainment",
-]
+# Module-level snapshot; prefer config.vault_families() for live YAML values.
+FAMILIES = list(config.DEFAULT_VAULT_FAMILIES)
 
 
 def now_utc() -> str:

@@ -1,0 +1,132 @@
+# Second Brain Agent — declarative config (copy to second_brain.yaml and edit).
+# Priority: environment variables override this file; missing keys fall back to code defaults.
+# Secrets / URLs / vault path stay in .env (LLM_BASE_URL, LLM_API_KEY, SECOND_BRAIN_VAULT, …).
+
+provider:
+  # OpenAI-compatible chat timeouts (seconds)
+  timeout_sec: 300
+  probe_timeout_sec: 8
+  probe_ttl_sec: 300
+  # true = rotate one model into VRAM at a time (llama-swap / Ollama); false = cloud/stateless
+  swap_manage_vram: true
+
+models:
+  decision: your-decision-model
+  tools: your-tools-model
+  vision: your-vision-model
+  coder: your-coder-model
+  embeddings:
+    backend: st
+    model: sentence-transformers/all-MiniLM-L6-v2
+  # Optional aliases tried when resolving hybrid planner (first match wins after preferred)
+  planner_candidates: []
+  # Models that trigger longer VRAM swap cooldown when rotating between them
+  heavy: []
+
+harness:
+  headroom_enabled: true
+  headroom_mode: agent
+  headroom_model_limit: 200000
+  history_enabled: true
+  allow_delegate: true
+
+pipelines:
+  curate_decide:
+    max_steps: 6
+    max_tokens: 3200
+    tools:
+      - vault_rag
+      - vault_grep
+      - obsidian_search
+      - obsidian_list
+      - obsidian_get
+      - calendar_now
+      - web_search
+      - fetch_url
+  curate_stage:
+    max_steps: 3
+    max_tokens: 400
+    tools:
+      - vault_rag
+      - vault_grep
+      - obsidian_search
+      - list_skills
+      - load_skill
+      - calendar_now
+  curate_write:
+    max_steps: 8
+    max_tokens: 8192
+    tools:
+      - vault_rag
+      - vault_grep
+      - obsidian_get
+      - obsidian_search
+      - obsidian_list
+      - list_skills
+      - load_skill
+      - calendar_now
+      - web_search
+      - fetch_url
+      - scrape_site
+      - vision_peek
+      - delegate_to_inkling
+  wiki_extract:
+    max_steps: 8
+    max_tokens: 1200
+    tools:
+      - vault_rag
+      - vault_grep
+      - obsidian_list
+      - obsidian_get
+      - obsidian_search
+  wiki_write:
+    max_steps: 8
+    max_tokens: 2000
+    tools:
+      - vault_rag
+      - vault_grep
+      - obsidian_get
+      - obsidian_search
+      - web_search
+      - fetch_url
+      - scrape_site
+      - list_skills
+      - load_skill
+  thought_write:
+    max_steps: 8
+    max_tokens: 4000
+    tools:
+      - vault_rag
+      - vault_grep
+      - obsidian_get
+      - obsidian_search
+      - obsidian_list
+      - web_search
+      - fetch_url
+      - scrape_site
+      - vision_peek
+      - list_skills
+      - load_skill
+      - calendar_now
+  hybrid_planner:
+    max_steps: 10
+    max_tokens: 1400
+    tools: []
+
+vault:
+  families:
+    - Ideas
+    - Creative
+    - Startups
+    - AI
+    - Work-Dev
+    - Pet-Projects
+    - Homelab
+    - Roleplay
+    - Life
+    - Entertainment
+  protected_folders:
+    - Важно
+  incoming_convert:
+    pdf_use_vlm: true
+    pdf_vision_min_chars: 50

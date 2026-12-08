@@ -334,10 +334,11 @@ def _post(path: str, timeout: float = 30.0) -> dict[str, Any]:
 
 def ensure_bonsai_only(
     *,
-    keep: str = "qwen4-35b-iq2",
+    keep: str = "",
     unload: tuple[str, ...] = DEFAULT_UNLOAD,
 ) -> dict[str, Any]:
     """Unload competing models and load primary text/decision model. Best-effort; never raises."""
+    keep = (keep or config.decision_model()).strip()
     result: dict[str, Any] = {"keep": keep, "unloaded": [], "load": None, "errors": []}
     if (
         config.env("SECOND_BRAIN_SKIP_OMLX_LOAD", "").lower() in {"1", "true", "yes"}

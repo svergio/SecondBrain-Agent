@@ -1,31 +1,30 @@
 # SecondBrain-Agent
 
-Obsidian-native ReAct-харнес для личного второго мозга. Генерация идёт через **MainW** llama-swap (`OMLX_BASE_URL`); на Mac живут хранилище, CLI и гибридный FTS+embedding `vault_rag`.
+Автономный агентный движок для [Obsidian](https://obsidian.md): LangGraph ReAct-харнес, гибридный локальный RAG (`vault_rag`: FTS5 + эмбеддинги) и сжатие контекста через Headroom.
 
-## Модели (ModelBroker)
+Работает с **любым OpenAI-совместимым API** — локальным (Ollama, LM Studio, vLLM, llama.cpp / llama-swap, oMLX) или облачным (OpenRouter, OpenAI, DeepSeek, Together). Можно назначить 2–3 модели по ролям (`decision` / `tools` / `vision`) или одну универсальную модель на все роли.
 
-| Роль | Id по умолчанию | Зачем |
-|---|---|---|
-| Решение / синтез | `qwen4-35b-iq2` | `curate-decide`, синтез заметок, черновики wiki |
-| Тулы / планировщик | `inkling-2-mini` | агентные циклы, hybrid-планировщик, mid-batch `delegate_to_inkling` |
-| Зрение | `qwen25-vl-7b` | `vlm-ingest`, OCR слабого текста PDF в `incoming-convert` |
+## Возможности
 
-Брокер сериализует GPU-работу, ротирует веса между фазами и умеет делегировать mid-batch, не сбрасывая очередь.
+- ReAct-цикл тулов: ответы инструментов возвращаются в контекст как `ToolMessage`; после `max_steps` — мягкое приземление (`tools=[]` + финальный ответ)
+- Пайплайны: курация Raw → семейные заметки, wiki, thought-заметки, VLM-ingest, конвертация PDF/DOCX, hybrid-оркестратор
+- Инструменты: `vault_rag` / grep / Obsidian Local REST / веб-поиск / scrape / vision / skills / делегирование на роль `tools`
+- Headroom-сжатие длинных диалогов без потери связки `tool_calls` ↔ `ToolMessage`
 
-## Что внутри
-
-- LangGraph `create_agent` харнес с **Headroom**-сжатием в процессе, JSONL-сессиями и vault grounding
-- Цикл тулов как в Cursor / OpenCode: ответы инструментов возвращаются в контекст как `ToolMessage`; после `max_steps` — мягкое приземление (`tools=[]` + финальный ответ по уже собранным результатам)
-- Пайплайны: `curate-raw`, `wiki-*`, `thought-*`, `vlm-ingest`, `incoming-convert`, hybrid-оркестратор, JEV-гейт
-- Инструменты: `vault_rag` / grep / Obsidian REST / web / scrape / vision / skills / `delegate_to_inkling`
-- Входящие PDF/DOCX → `Raw/*.md` (pymupdf4llm, VLM-fallback через MainW)
-
-## Быстрый старт
+## Быстрый старт (≈5 минут)
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+git clone <url-репозитория> SecondBrain-Agent
+cd SecondBrain-Agent
+
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env   # OMLX_BASE_URL, OBSIDIAN_*, SECOND_BRAIN_VAULT_ROOT
+
+cp .env.example .env
+# В .env: URL провайдера, API-ключ, путь к Obsidian vault
+
+cp config/second_brain.example.yaml config/second_brain.yaml
+# В YAML: id моделей по ролям, тулы и max_steps пайплайнов, папки семейств
 
 python scripts/second_brainctl.py status
 python scripts/second_brainctl.py incoming-convert
@@ -33,15 +32,51 @@ python scripts/second_brainctl.py curate-raw --max-files 10 --max-items 3
 python scripts/second_brainctl.py orchestrate-hybrid --once
 ```
 
-Документация: [docs/getting-started.md](docs/getting-started.md) · [docs/architecture.md](docs/architecture.md) · [docs/configuration.md](docs/configuration.md) · [docs/paths.md](docs/paths.md) · [docs/obsidian.md](docs/obsidian.md) · [docs/installation.md](docs/installation.md)
+### Что куда писать
+
+| Файл | Содержимое |
+|---|---|
+| `.env` | Секреты, URL провайдера (`LLM_BASE_URL` / `OMLX_BASE_URL`), ключи, путь к vault |
+| `config/second_brain.yaml` | Модели по ролям, списки тулов, `max_steps`, семейства vault |
+
+### Внешние зависимости
+
+1. **Обязательно для живой записи в Obsidian:** плагин [Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) — ключ и порт в `.env`.
+2. **Опционально:** [SearXNG](https://docs.searxng.org/) для `web_search` (или отключите веб-тулы в YAML).
+3. **Опционально:** Telegram-бот для голосовых/аудио-пайплайнов.
+
+Подробнее: [docs/getting-started.md](docs/getting-started.md) · [docs/installation.md](docs/installation.md) · [docs/configuration.md](docs/configuration.md)
+
+## Роли моделей
+
+Имена id задаёте вы в `config/second_brain.yaml` (или переопределяете через env). В коде и доках используются только роли:
+
+| Роль | Назначение |
+|---|---|
+| `decision` | Синтез, курация, черновики wiki |
+| `tools` | Агентные циклы с инструментами, hybrid-планировщик, mid-batch делегирование |
+| `vision` | Скриншоты, OCR слабого текста PDF |
+
+При `provider.swap_manage_vram: true` брокер сериализует GPU-фазы (удобно для llama-swap / Ollama). Для облачных API ставьте `false`.
+
+## Документация
+
+| Документ | Тема |
+|---|---|
+| [docs/getting-started.md](docs/getting-started.md) | Первый запуск и CLI |
+| [docs/installation.md](docs/installation.md) | Python, Obsidian REST, SearXNG |
+| [docs/configuration.md](docs/configuration.md) | `.env` vs YAML, профили провайдеров |
+| [docs/architecture.md](docs/architecture.md) | Харнес, брокер, пайплайны |
+| [docs/paths.md](docs/paths.md) | Структура vault |
+| [docs/obsidian.md](docs/obsidian.md) | Семейства, bases, защита папок |
 
 ## Структура репозитория
 
 ```
-second_brain/          # Python-пакет (источник правды также в BibLLMsteak)
+second_brain/                 # Python-пакет
+config/second_brain.example.yaml
 scripts/second_brainctl.py
 requirements.txt
+.env.example
 docs/
 ```
-
-Путь встраивания в BibLLMsteak: `local-llm-agent/second_brain` + `local-llm-agent/scripts/second_brainctl.py`.

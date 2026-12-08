@@ -12,7 +12,7 @@ Tools:
 - вложения/скрины: vision_peek
 - skills: list_skills, load_skill — перед OFM / .base / .canvas
 - sequentialthinking — для планов/анализа/ревизий
-- если ты qwen4 (decision): тяжёлый поиск/скрейп/обход тулов — через `delegate_to_inkling`; сам пиши и решай по заметкам
+- если ты decision-модель: тяжёлый поиск/скрейп/обход тулов — через `delegate_to_inkling`; сам пиши и решай по заметкам
 
 Правила:
 1) Prefer: vault_rag → obsidian_get / `{Family}/_HOME.md` / Wiki hubs → vault_grep. REST = локальные руки.

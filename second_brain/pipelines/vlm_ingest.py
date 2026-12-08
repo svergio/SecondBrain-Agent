@@ -1,4 +1,4 @@
-"""Ingest and validate screenshots via MainW qwen25-vl-7b (qwen-vl) + qwen4-35b-iq2 / inkling-2-mini vision validation.
+"""Ingest and validate screenshots via configured vision + decision/tools vision validation.
 
 Supports grouping related screenshots into a single Obsidian note with `![[Raw/скрины/...|600]]` embeds
 and filtering out accidental/blank/noise screenshots.
@@ -24,15 +24,13 @@ from ..omlx_models import fetch_running_models, model_is_ready
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
-DEFAULT_VISION_MODEL = "qwen25-vl-7b"
-
 
 def now_utc() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def vision_model() -> str:
-    return config.vision_model() or DEFAULT_VISION_MODEL
+    return config.vision_model()
 
 
 def vision_validator_model() -> str:

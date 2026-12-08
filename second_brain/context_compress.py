@@ -11,16 +11,15 @@ log = logging.getLogger(__name__)
 
 
 def headroom_enabled() -> bool:
-    raw = (os.environ.get("SECOND_BRAIN_HEADROOM", "1") or "1").strip().lower()
-    return raw not in {"0", "false", "off", "no"}
+    from . import config
+
+    return config.headroom_enabled_default()
 
 
 def headroom_model_limit() -> int:
-    raw = (os.environ.get("SECOND_BRAIN_HEADROOM_MODEL_LIMIT", "200000") or "200000").strip()
-    try:
-        return max(8_000, int(raw))
-    except ValueError:
-        return 200_000
+    from . import config
+
+    return config.headroom_model_limit_default()
 
 
 def _ensure_offline() -> None:
@@ -56,14 +55,15 @@ def _log_compress(tokens_before: int, tokens_after: int, *, model: str) -> None:
 
 
 def headroom_mode() -> str:
-    raw = (os.environ.get("SECOND_BRAIN_HEADROOM_MODE", "agent") or "agent").strip().lower()
-    return raw if raw in {"agent", "chat"} else "agent"
+    from . import config
+
+    return config.headroom_mode_default()
 
 
 def compress_openai_messages(
     messages: list[dict[str, Any]],
     *,
-    model: str = "qwen4-35b-iq2",
+    model: str = "",
     model_limit: int | None = None,
     protect_recent: int = 4,
     mode: str | None = None,
@@ -113,7 +113,7 @@ def compress_openai_messages(
 def compress_lc_messages(
     messages: list[Any],
     *,
-    model: str = "qwen4-35b-iq2",
+    model: str = "",
     model_limit: int | None = None,
     protect_recent: int = 4,
 ) -> tuple[list[Any], int, int]:
@@ -135,7 +135,7 @@ class HeadroomCompressMiddleware(AgentMiddleware):
     def __init__(
         self,
         *,
-        model_name: str = "qwen4-35b-iq2",
+        model_name: str = "",
         model_limit: int | None = None,
         protect_recent: int = 4,
         enabled: bool | None = None,

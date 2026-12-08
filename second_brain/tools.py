@@ -768,7 +768,7 @@ def build_tools(
 
         @tool
         def delegate_to_inkling(task: str) -> str:
-            """Ask inkling-2-mini to search/scrape/use tools, then return the result to qwen decision agent."""
+            """Ask tools-model to search/scrape/use tools, then return the result to the decision agent."""
             from .model_broker import run_inkling_delegate
 
             return _wrap(

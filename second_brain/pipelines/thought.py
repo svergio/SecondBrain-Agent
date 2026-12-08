@@ -28,22 +28,11 @@ from .intake import sha1_text, slugify_title
 
 WIKI_DIRS = ("Technologies", "Terms", "Concepts")
 
-THOUGHT_WRITE_TOOLS = frozenset(
-    {
-        "vault_rag",
-        "vault_grep",
-        "obsidian_get",
-        "obsidian_search",
-        "obsidian_list",
-        "web_search",
-        "fetch_url",
-        "scrape_site",
-        "vision_peek",
-        "list_skills",
-        "load_skill",
-        "calendar_now",
-    }
-)
+def _thought_write_tools() -> frozenset[str]:
+    return config.pipeline_tools("thought_write")
+
+
+THOUGHT_WRITE_TOOLS = _thought_write_tools()
 
 # Raw taxonomy folder (under Raw/) → family note root
 RAW_FOLDER_TO_FAMILY: dict[str, str] = {
@@ -697,10 +686,10 @@ RELATED_NOTES:
         loop_res = run_agent_loop(
             user,
             model=model,
-            max_steps=8,
+            max_steps=config.pipeline_max_steps("thought_write", default=8),
             max_tokens=max_tokens,
             system_prompt=system,
-            include_tools=set(THOUGHT_WRITE_TOOLS),
+            include_tools=set(_thought_write_tools()),
             agent_name="thought-write",
             session_id=sid,
             enable_history=True,

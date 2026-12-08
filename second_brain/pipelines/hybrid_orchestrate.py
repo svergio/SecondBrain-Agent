@@ -338,11 +338,13 @@ def _append_jsonl(vault: Path, name: str, record: dict[str, Any]) -> None:
 
 
 def _planner_agent_steps() -> int:
-    raw = config.env("HYBRID_PLANNER_AGENT_STEPS", "10")
-    try:
-        return max(0, min(24, int(raw)))
-    except ValueError:
-        return 10
+    raw = config.env("HYBRID_PLANNER_AGENT_STEPS", "")
+    if raw:
+        try:
+            return max(0, min(24, int(raw)))
+        except ValueError:
+            return 10
+    return max(0, min(24, config.pipeline_max_steps("hybrid_planner", default=10)))
 
 
 def _wait_before_plan(vault: Path) -> None:
