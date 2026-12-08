@@ -2,45 +2,27 @@ from __future__ import annotations
 
 import re
 
+from . import config
 from .obsidian_format import strip_frontmatter
 
+
+def required_headings(kind: str, lang: str | None = None) -> list[str]:
+    return config.required_wiki_headings(kind, lang)
+
+
+# Backward-compatible snapshot of default (ru) headings for importers/tests.
 REQUIRED_HEADINGS: dict[str, list[str]] = {
-    "technology": [
-        "## Что это",
-        "## Зачем встречается во втором мозге",
-        "## Как скачать / поставить",
-        "## Как использовать",
-        "## Ограничения и частые ловушки",
-        "## Связанные заметки",
-        "## Источники",
-    ],
-    "concept": [
-        "## Что это за класс/жанр/абстракция",
-        "## Признаки и границы",
-        "## Зачем встречается во втором мозге",
-        "## Типичные соседние понятия",
-        "## Связанные заметки",
-        "## Источники",
-    ],
-    "term": [
-        "## Определение",
-        "## Контекст во втором мозге",
-        "## Как отличить от соседних терминов",
-        "## Где применяется",
-        "## Связанные заметки",
-        "## Источники",
-    ],
+    "technology": required_headings("technology", "ru"),
+    "concept": required_headings("concept", "ru"),
+    "term": required_headings("term", "ru"),
 }
 
 
-def required_headings(kind: str) -> list[str]:
-    return list(REQUIRED_HEADINGS.get(kind, REQUIRED_HEADINGS["term"]))
-
-
-def verify_wiki_markdown(kind: str, name: str, content: str) -> list[str]:
+def verify_wiki_markdown(kind: str, name: str, content: str, *, lang: str | None = None) -> list[str]:
     """Return list of schema problems (empty = ok)."""
     problems: list[str] = []
     text = content or ""
+    labels = config.wiki_locale_labels(lang)
     # strip optional http=200 prefix from obsidian_get
     if text.startswith("http="):
         text = text.split("\n", 1)[-1]
@@ -52,13 +34,16 @@ def verify_wiki_markdown(kind: str, name: str, content: str) -> list[str]:
     elif name and name.casefold() not in body.splitlines()[0].casefold():
         # soft check — title may be slug-normalized
         pass
-    for heading in required_headings(kind):
+    for heading in required_headings(kind, lang):
         if not re.search(rf"^##\s+{re.escape(heading.lstrip('#').strip())}\s*$", text, re.MULTILINE):
             # also accept exact heading line
             if heading not in text:
                 problems.append(f"missing:{heading}")
-    if "## Источники" in text and "### Vault" not in text and "### Web" not in text:
-        problems.append("missing:Источники subsections")
+    sources_h2 = labels["sources_h2"]
+    vault_h3 = labels["sources_vault"]
+    web_h3 = labels["sources_web"]
+    if sources_h2 in text and vault_h3 not in text and web_h3 not in text:
+        problems.append("missing:sources subsections")
     # reject garbage like "## kind" / "## name" meta dumps
     bad_meta = ("## kind", "## name", "## aliases", "## domain_hint", "## why_seen")
     if any(b in text for b in bad_meta):

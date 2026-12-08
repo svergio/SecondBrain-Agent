@@ -274,11 +274,11 @@ def test_parse_wikilink_table_escape_and_sanitize() -> None:
 
     dirty = (
         "# Note\n\n"
-        "Path /tmp/SecondBrainVault/Homelab/X.md\n"
+        "Path /tmp/SecondBrainVault/Homelab/Node.md\n"
         "Typo Bibloiteka vault\n"
         "- https://claude.ai/chat/abc-123\n"
         "- [empty]()\n"
-        "| Col |\n| --- |\n| [[Homelab/X|Y]] |\n"
+        "| Col |\n| --- |\n| [[Homelab/Node|Y]] |\n"
         "See [[Homelab/Self]] and [[Homelab/Other]].\n"
     )
     clean = sanitize_obsidian_note(
@@ -290,10 +290,11 @@ def test_parse_wikilink_table_escape_and_sanitize() -> None:
     assert "Библиотека" in clean or "vault" in clean
     assert "claude.ai/chat" not in clean
     assert "[empty]()" not in clean
-    assert r"[[Homelab/X\|Y]]" in clean
+    # Leaf names with len<=2 are junk-stripped; use a real note leaf here.
+    assert r"[[Homelab/Node\|Y]]" in clean
     assert "[[Homelab/Self]]" not in clean
     assert "[[Homelab/Other]]" in clean
-    assert "Homelab/X.md" in clean
+    assert "Homelab/Node.md" in clean
     assert "/Users/" not in clean
 
 

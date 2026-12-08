@@ -22,14 +22,13 @@ from .tools import build_tools, http_json, obsidian_request
 from .vault_grounding import prepend_grounding
 
 TOOL_BUDGET_LANDING_MSG = (
-    "Бюджет вызовов инструментов исчерпан. "
-    "На основе полученных выше результатов инструментов сформируй финальный ответ "
-    "прямо сейчас без вызова инструментов."
+    "Tool call budget reached. Using the tool results gathered above, "
+    "produce your final response now without calling any further tools."
 )
 
 
 class ToolBudgetMiddleware(AgentMiddleware):
-    """Soft-land after max tool steps: keep ToolMessages, strip tools, force final answer."""
+    """Soft-land after max tool steps: keep ToolMessages, preserve tool schemas when needed, force final answer."""
 
     tools = ()
 
@@ -42,16 +41,35 @@ class ToolBudgetMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse:
+        raw_msgs = list(request.messages or [])
+        msgs: list[Any] = []
+        sanitized = False
+        for m in raw_msgs:
+            if isinstance(m, AIMessage) and getattr(m, "name", None):
+                m = m.model_copy(update={"name": None})
+                sanitized = True
+            msgs.append(m)
+        if sanitized:
+            request = request.override(messages=msgs)
+
         n = int(self.counter.get("n") or 0)
         if n < self.max_tool_steps:
             return handler(request)
-        msgs = list(request.messages or [])
+
         if not (
             msgs
             and isinstance(msgs[-1], HumanMessage)
             and TOOL_BUDGET_LANDING_MSG in str(getattr(msgs[-1], "content", "") or "")
         ):
             msgs = msgs + [HumanMessage(content=TOOL_BUDGET_LANDING_MSG)]
+
+        has_tool_history = any(
+            isinstance(m, ToolMessage)
+            or (isinstance(m, AIMessage) and bool(getattr(m, "tool_calls", None)))
+            for m in msgs
+        )
+        if has_tool_history:
+            return handler(request.override(messages=msgs, tool_choice="none"))
         return handler(request.override(tools=[], messages=msgs, tool_choice="none"))
 
 
@@ -176,8 +194,9 @@ def run_agent_loop(
             resolved_system = resolved_system + "\n\n" + catalog
     if want_delegate and "delegate_to_inkling" not in resolved_system:
         resolved_system += (
-            "\n\nТяжёлый поиск/скрейп/обход тулов — через `delegate_to_inkling`; "
-            "сам пиши и решай по заметкам."
+            "\n\nHeavy search/scrape/tool tours go through `delegate_to_inkling`; "
+            "you write and decide from notes. "
+            + config.note_language_instruction()
         )
 
     if (base_url or "").strip():
@@ -227,7 +246,6 @@ def run_agent_loop(
         model=llm,
         tools=tools,
         system_prompt=resolved_system,
-        name=agent_name,
         middleware=middleware,
     )
 
@@ -238,10 +256,10 @@ def run_agent_loop(
     invoke_messages: list[Any] = list(prior) + [HumanMessage(content=grounded_task)]
 
     try:
-        # LangGraph counts model+tool nodes per hop; *4 was too tight (10 steps → 40 → RecursionError).
+        # LangGraph counts model+tool nodes per hop; scale recursion limit with max_steps.
         result = agent.invoke(
             {"messages": invoke_messages},
-            config={"recursion_limit": max(48, max_steps * 12)},
+            config={"recursion_limit": max(64, max_steps * 12)},
         )
     except Exception as exc:  # noqa: BLE001
         return {

@@ -24,7 +24,7 @@ MAINW_LOCKS: frozenset[str] = frozenset(
         "wiki-link",
         "thought-write",
         "chat-distill",
-        "tg-audio",
+        "audio-stt",
         "query",
         "hubs-update",
         "promote",

@@ -526,34 +526,43 @@ def validate_canvas_json(data: dict[str, Any]) -> list[str]:
 
 
 def write_vault_bases_and_canvas(vault: Path, families: list[str]) -> dict[str, Any]:
-    written: list[str] = []
-    problems: list[str] = []
-    sb_yaml = build_second_brain_base_yaml()
-    problems.extend(f"sb:{p}" for p in validate_base_yaml(sb_yaml))
-    sb_base = vault / "_Second_Brain.base"
-    sb_base.write_text(sb_yaml, encoding="utf-8")
-    written.append("_Second_Brain.base")
+    import os
 
-    wiki_dir = vault / "Wiki"
-    if wiki_dir.is_dir():
-        w_yaml = build_wiki_base_yaml()
-        problems.extend(f"wiki:{p}" for p in validate_base_yaml(w_yaml))
-        w_base = wiki_dir / "_Wiki.base"
-        w_base.write_text(w_yaml, encoding="utf-8")
-        written.append("Wiki/_Wiki.base")
+    from .tools import tool_obsidian_put
 
-    canvas_data = build_second_brain_canvas(vault, families)
-    problems.extend(validate_canvas_json(canvas_data))
-    canvas_path = vault / "_Second_Brain_Map.canvas"
-    canvas_path.write_text(
-        json.dumps(canvas_data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    written.append("_Second_Brain_Map.canvas")
-    return {
-        "ok": not problems,
-        "written": written,
-        "canvas_nodes": len(canvas_data["nodes"]),
-        "canvas_edges": len(canvas_data["edges"]),
-        "problems": problems,
-    }
+    prev = os.environ.get("SECOND_BRAIN_VAULT")
+    os.environ["SECOND_BRAIN_VAULT"] = str(vault)
+    try:
+        written: list[str] = []
+        problems: list[str] = []
+        sb_yaml = build_second_brain_base_yaml()
+        problems.extend(f"sb:{p}" for p in validate_base_yaml(sb_yaml))
+        tool_obsidian_put("_Second_Brain.base", sb_yaml)
+        written.append("_Second_Brain.base")
+
+        wiki_dir = vault / "Wiki"
+        if wiki_dir.is_dir():
+            w_yaml = build_wiki_base_yaml()
+            problems.extend(f"wiki:{p}" for p in validate_base_yaml(w_yaml))
+            tool_obsidian_put("Wiki/_Wiki.base", w_yaml)
+            written.append("Wiki/_Wiki.base")
+
+        canvas_data = build_second_brain_canvas(vault, families)
+        problems.extend(validate_canvas_json(canvas_data))
+        tool_obsidian_put(
+            "_Second_Brain_Map.canvas",
+            json.dumps(canvas_data, ensure_ascii=False, indent=2) + "\n",
+        )
+        written.append("_Second_Brain_Map.canvas")
+        return {
+            "ok": not problems,
+            "written": written,
+            "canvas_nodes": len(canvas_data["nodes"]),
+            "canvas_edges": len(canvas_data["edges"]),
+            "problems": problems,
+        }
+    finally:
+        if prev is not None:
+            os.environ["SECOND_BRAIN_VAULT"] = prev
+        else:
+            os.environ.pop("SECOND_BRAIN_VAULT", None)

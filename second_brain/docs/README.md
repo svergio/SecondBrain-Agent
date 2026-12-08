@@ -9,6 +9,6 @@
 | [configuration.md](configuration.md) | `.env` vs `config/second_brain.yaml`, профили провайдеров |
 | [architecture.md](architecture.md) | Пайплайны, ReAct-харнес, ToolMessage, ModelBroker, Headroom |
 | [paths.md](paths.md) | Структура папок хранилища |
-| [obsidian.md](obsidian.md) | Семейства, `_HOME`, bases, canvases, защищённые папки |
+| [obsidian.md](obsidian.md) | Тематические разделы, `_HOME` (MOC), bases, canvases, защищённые папки |
 
 Корневой обзор пакета: [../README.md](../README.md).

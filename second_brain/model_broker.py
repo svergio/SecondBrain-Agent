@@ -733,15 +733,28 @@ def decide_token_budget_with_inkling(
 
 DELEGATE_INKLING_TOOLS = frozenset(
     {
+        "sequentialthinking",
         "web_search",
         "fetch_url",
         "scrape_site",
+        "calendar_now",
+    }
+)
+
+VAULT_HANDS_INKLING_TOOLS = frozenset(
+    {
+        "sequentialthinking",
         "vault_rag",
         "vault_grep",
-        "obsidian_search",
         "obsidian_get",
-        "list_skills",
+        "obsidian_search",
+        "obsidian_list",
+        "obsidian_put",
+        "obsidian_patch",
+        "obsidian_append",
+        "vault_delete_safe",
         "load_skill",
+        "list_skills",
         "calendar_now",
     }
 )
@@ -753,12 +766,12 @@ def run_inkling_delegate(
     *,
     return_model: str = "",
     inkling_model: str = "",
-    max_steps: int = 6,
-    max_answer_chars: int = 6000,
-    max_tokens: int = 900,
+    max_steps: int = 24,
+    max_answer_chars: int = 8000,
+    max_tokens: int = 2000,
     allow_mid_batch_delegate: bool = True,
 ) -> str:
-    """Rotate to inkling, run a short tool loop, rotate back, return compressed answer.
+    """Rotate to inkling, run a DeepSearch tool loop, rotate back, return dossier.
 
     allow_mid_batch_delegate: skip queue-clear refusal so qwen can hand off mid
     synthesize-note batch (pending jobs stay queued).
@@ -781,10 +794,12 @@ def run_inkling_delegate(
     rotate_out: dict[str, Any] = {}
     rotate_back: dict[str, Any] = {}
     try:
+        # Parent job already holds wiki-write/curate-raw GPU lock — do not re-acquire.
         rotate_out = broker.rotate_to(
             inkling,
             lock_name="delegate-inkling",
             allow_mid_batch=allow_mid_batch_delegate,
+            skip_lock=True,
         )
         log_event(
             "delegate_inkling",
@@ -797,34 +812,63 @@ def run_inkling_delegate(
         result = run_agent_loop(
             task_s,
             model=inkling,
-            max_steps=max(1, min(int(max_steps), 8)),
+            max_steps=max(1, min(int(max_steps), 40)),
             max_tokens=max_tokens,
+            system_prompt=config.load_prompt("inkling_deep_search.md"),
             include_tools=set(DELEGATE_INKLING_TOOLS),
             agent_name="delegate-inkling",
             session_id="",
             enable_history=False,
-            enable_grounding=True,
+            enable_grounding=False,
             enable_delegate=False,
             broker=None,
         )
-        answer = str(result.get("answer") or "")[: max(500, int(max_answer_chars))]
+        answer = str(result.get("answer") or "").strip()
+        answer = answer[: max(500, int(max_answer_chars))]
         trace = result.get("trace") or []
+        tools_used = [t.get("tool") for t in trace if isinstance(t, dict) and t.get("tool")]
+        loop_ok = bool(result.get("ok"))
+        # Empty final answer = failed research even if the loop "ok" or tools ran.
+        # (Previously a header-only payload ~36 chars was logged as inkling research ok.)
+        min_answer = 80
+        research_ok = loop_ok and len(answer) >= min_answer
         summary = {
-            "ok": bool(result.get("ok")),
+            "ok": research_ok,
+            "loop_ok": loop_ok,
             "steps": result.get("steps"),
-            "tools": [t.get("tool") for t in trace[:8] if isinstance(t, dict)],
+            "tools": tools_used,
             "error": result.get("error"),
+            "answer_chars": len(answer),
         }
+        if not research_ok:
+            err = summary.get("error") or (
+                f"empty_or_short_answer chars={len(answer)} tools={tools_used}"
+            )
+            log_event(
+                "delegate_inkling",
+                phase="done",
+                ok=False,
+                steps=summary["steps"],
+                answer_chars=len(answer),
+                tools=tools_used,
+                error=str(err)[:400],
+            )
+            return (
+                f"TOOL_ERROR delegate_to_inkling: weak_research "
+                f"loop_ok={loop_ok} answer_chars={len(answer)} tools={tools_used} "
+                f"error={err}"
+            )[:1200]
         payload = (
-            f"inkling_ok={summary['ok']} steps={summary['steps']} tools={summary['tools']}\n"
+            f"inkling_ok=True steps={summary['steps']} tools={tools_used}\n"
             f"{answer}"
         )
         log_event(
             "delegate_inkling",
             phase="done",
-            ok=summary["ok"],
+            ok=True,
             steps=summary["steps"],
             answer_chars=len(answer),
+            tools=tools_used,
         )
         return payload[: max(500, int(max_answer_chars)) + 400]
     except Exception as exc:  # noqa: BLE001
@@ -836,6 +880,7 @@ def run_inkling_delegate(
                 parent,
                 lock_name="delegate-inkling-return",
                 allow_mid_batch=allow_mid_batch_delegate,
+                skip_lock=True,
             )
             log_event(
                 "delegate_inkling",

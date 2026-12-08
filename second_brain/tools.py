@@ -7,6 +7,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 from langchain.tools import tool
@@ -41,15 +42,21 @@ def obsidian_request(
     content_type: str | None = None,
     accept: str = "application/json",
     timeout: int = 30,
+    headers: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     key = config.obsidian_api_key()
     if not key:
         raise RuntimeError("OBSIDIAN_API_KEY missing (and plugin data.json unavailable)")
     url = f"{config.obsidian_base()}{path}"
-    headers = {"Authorization": f"Bearer {key}", "Accept": accept}
+    req_headers: dict[str, str] = {"Authorization": f"Bearer {key}", "Accept": accept}
     if body is not None:
-        headers["Content-Type"] = content_type or "text/markdown"
-    req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
+        req_headers["Content-Type"] = content_type or "text/markdown"
+    if headers:
+        req_headers.update(headers)
+    if extra_headers:
+        req_headers.update(extra_headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method.upper())
     try:
         with urllib.request.urlopen(req, context=_SSL_INSECURE, timeout=timeout) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
@@ -82,9 +89,25 @@ def tool_read_file(path: str, offset: int | None = None, limit: int | None = Non
     return "\n".join(numbered) if numbered else "(empty)"
 
 
+def _vault_rel_if_non_machine(p: Path) -> str | None:
+    try:
+        vault = config.vault_root().resolve()
+        if p == vault or vault not in p.parents:
+            return None
+        rel = p.relative_to(vault).as_posix()
+        if "/_machine/" in f"/{rel}/" or rel.startswith("_machine/"):
+            return None
+        return rel
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def tool_write_file(path: str, content: str) -> str:
     p = resolve_path(path)
     assert_writable(p)
+    rel = _vault_rel_if_non_machine(p)
+    if rel is not None:
+        return tool_obsidian_put(rel, content)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     return f"wrote {p} ({len(content)} chars)"
@@ -100,6 +123,9 @@ def tool_edit_file(path: str, old_string: str, new_string: str, replace_all: boo
     if not replace_all and count > 1:
         raise ValueError(f"old_string found {count} times; set replace_all=true or make it unique")
     new_text = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
+    rel = _vault_rel_if_non_machine(p)
+    if rel is not None:
+        return tool_obsidian_put(rel, new_text)
     p.write_text(new_text, encoding="utf-8")
     return f"edited {p} replacements={count if replace_all else 1}"
 
@@ -387,6 +413,41 @@ def tool_vision_peek(image_rel: str = "", prompt: str = "") -> str:
     return f"image={res.get('image')} model={res.get('model')}\n{text}"
 
 
+def tool_transcribe_audio(path: str) -> str:
+    """Transcribe an audio file via local STT (OpenAI-compatible /audio/transcriptions)."""
+    from .gpu_lock import acquire_gpu
+    from .pipelines.audio_stt import AUDIO_EXTS, stt_model, transcribe_audio
+
+    raw = (path or "").strip()
+    if not raw:
+        return "transcribe_audio error: empty path"
+    vault = config.vault_root().resolve()
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        under_vault = (vault / candidate).resolve()
+        if under_vault.is_file():
+            candidate = under_vault
+        else:
+            candidate = resolve_path(raw)
+    else:
+        candidate = resolve_path(raw)
+    if candidate.suffix.lower() not in AUDIO_EXTS:
+        return f"transcribe_audio error: unsupported_ext:{candidate.suffix} allowed={sorted(AUDIO_EXTS)}"
+    if not candidate.is_file():
+        return f"transcribe_audio error: not a file: {candidate}"
+    lock = acquire_gpu(vault, "audio-stt")
+    try:
+        text = transcribe_audio(candidate)
+    except Exception as exc:  # noqa: BLE001
+        return f"transcribe_audio error: {exc}"
+    finally:
+        lock.release()
+    text = (text or "").strip()
+    if not text:
+        return f"transcribe_audio error: stt_empty path={candidate.name} model={stt_model()}"
+    return f"path={candidate}\nmodel={stt_model()}\n{text[:8000]}"
+
+
 def tool_scrape_site(url: str, css_selector: str = "", max_chars: int = 8000) -> str:
     """Fetch a page via Scrapling MCP when live, else urllib+selector fallback."""
     url = (url or "").strip()
@@ -516,6 +577,65 @@ def _scrapling_mcp_fetch(url: str, *, selector: str = "", max_chars: int = 8000)
     return (out or "")[:max_chars] or None
 
 
+def _best_effort_snapshot(rel: str, *, op: str, command: str) -> None:
+    try:
+        from . import revisions
+
+        revisions.snapshot_before_write(config.vault_root(), rel, op=op, command=command)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _best_effort_vault_rag_upsert(rel: str) -> None:
+    try:
+        from . import vault_rag
+
+        vault = config.vault_root()
+        local = vault / rel
+        if local.is_file():
+            vault_rag.upsert_path(vault, local, force=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _apply_heading_patch_fs(existing: str, operation: str, target_type: str, target: str, content: str) -> str:
+    op = (operation or "append").strip().lower()
+    ttype = (target_type or "heading").strip().lower()
+    tgt = (target or "").strip()
+    if ttype == "heading" and tgt:
+        heading_leaf = tgt.split("::")[-1].strip().lstrip("#").strip()
+        lines = existing.splitlines(keepends=True)
+        match_idx = -1
+        match_level = 0
+        for idx, line in enumerate(lines):
+            m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line.rstrip("\r\n"))
+            if m and m.group(2).strip().casefold() == heading_leaf.casefold():
+                match_idx = idx
+                match_level = len(m.group(1))
+                break
+        if match_idx >= 0:
+            end_idx = len(lines)
+            for idx in range(match_idx + 1, len(lines)):
+                m = re.match(r"^(#{1,6})\s+", lines[idx])
+                if m and len(m.group(1)) <= match_level:
+                    end_idx = idx
+                    break
+            patch_body = content if content.endswith("\n") else content + "\n"
+            if op == "replace":
+                new_lines = lines[: match_idx + 1] + ["\n", patch_body] + lines[end_idx:]
+            elif op == "prepend":
+                new_lines = lines[: match_idx + 1] + ["\n", patch_body] + lines[match_idx + 1 :]
+            else:
+                new_lines = lines[:end_idx] + (["\n"] if end_idx > match_idx + 1 else []) + [patch_body] + lines[end_idx:]
+            return "".join(new_lines)
+    if op == "prepend":
+        return content + ("\n" if not content.endswith("\n") else "") + existing
+    if op == "replace":
+        return content if content.endswith("\n") else content + "\n"
+    sep = "" if (not existing or existing.endswith("\n")) else "\n"
+    return existing + sep + content
+
+
 def tool_obsidian_append(path: str, content: str) -> str:
     rel = path.strip().lstrip("/")
     assert_obsidian_writable(rel)
@@ -528,13 +648,53 @@ def tool_obsidian_append(path: str, content: str) -> str:
             accept="application/json",
             timeout=6,
         )
+        _best_effort_vault_rag_upsert(rel)
         return f"appended http={status} path={rel} chars={len(content)} {body[:200]}"
     except Exception:  # noqa: BLE001
         _vault, target = _vault_fs_path(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         existing = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
         target.write_text(existing + content, encoding="utf-8")
+        _best_effort_vault_rag_upsert(rel)
         return f"appended http=200 path={rel} chars={len(content)} fs-fallback"
+
+
+def tool_obsidian_patch(
+    path: str,
+    operation: str = "append",
+    target_type: str = "heading",
+    target: str = "",
+    content: str = "",
+) -> str:
+    rel = path.strip().lstrip("/")
+    assert_obsidian_writable(rel)
+    _best_effort_snapshot(rel, op="patch", command="obsidian_patch")
+    op_norm = (operation or "append").strip().lower()
+    ttype_norm = (target_type or "heading").strip().lower()
+    try:
+        status, body = obsidian_request(
+            "PATCH",
+            f"/vault/{vault_url_path(rel)}",
+            body=content.encode("utf-8"),
+            content_type="text/markdown",
+            accept="application/json",
+            timeout=6,
+            headers={
+                "Operation": op_norm,
+                "Target-Type": ttype_norm,
+                "Target": urllib.parse.quote(target or "", safe=""),
+            },
+        )
+    except Exception:  # noqa: BLE001
+        _vault, fs_target = _vault_fs_path(rel)
+        fs_target.parent.mkdir(parents=True, exist_ok=True)
+        existing = fs_target.read_text(encoding="utf-8", errors="replace") if fs_target.is_file() else ""
+        updated = _apply_heading_patch_fs(existing, op_norm, ttype_norm, target, content)
+        fs_target.write_text(updated, encoding="utf-8")
+        status, body = 200, "fs-fallback"
+    if 200 <= int(status) < 300:
+        _best_effort_vault_rag_upsert(rel)
+    return f"patched http={status} path={rel} op={op_norm} target={target} chars={len(content)} {body[:200]}"
 
 
 def tool_vault_delete_safe(path: str) -> str:
@@ -542,21 +702,28 @@ def tool_vault_delete_safe(path: str) -> str:
     rel = path.strip().lstrip("/")
     assert_planner_vault_delete(rel)
     assert_obsidian_writable(rel)
-    vault = config.vault_root()
-    local = (vault / rel).resolve()
-    if vault.resolve() not in local.parents and local != vault.resolve():
-        raise PermissionError(f"path outside vault: {rel}")
+    _vault, local = _vault_fs_path(rel)
     if local.is_dir():
         raise PermissionError("vault_delete_safe: directories not supported")
-    if not local.exists():
-        return f"deleted: already missing path={rel}"
-    local.unlink()
-    return f"deleted path={rel}"
+    _best_effort_snapshot(rel, op="delete", command="vault_delete_safe")
+    try:
+        status, _body = obsidian_request(
+            "DELETE",
+            f"/vault/{vault_url_path(rel)}",
+            timeout=6,
+        )
+        return f"deleted http={status} path={rel}"
+    except Exception:  # noqa: BLE001
+        if not local.exists():
+            return f"deleted: already missing path={rel}"
+        local.unlink()
+        return f"deleted path={rel} fs-fallback"
 
 
 def tool_obsidian_put(path: str, content: str) -> str:
     rel = path.strip().lstrip("/")
     assert_obsidian_writable(rel)
+    _best_effort_snapshot(rel, op="overwrite", command="obsidian_put")
     try:
         status, body = obsidian_request(
             "PUT",
@@ -571,17 +738,8 @@ def tool_obsidian_put(path: str, content: str) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         status, body = 204, "fs-fallback"
-    # Best-effort incremental vault-rag upsert for curated paths.
     if 200 <= int(status) < 300:
-        try:
-            from . import vault_rag
-
-            vault = config.vault_root()
-            local = vault / rel
-            if local.is_file():
-                vault_rag.upsert_path(vault, local, force=True)
-        except Exception:  # noqa: BLE001
-            pass
+        _best_effort_vault_rag_upsert(rel)
     return f"wrote http={status} path={rel} chars={len(content)} {body[:200]}"
 
 
@@ -684,6 +842,11 @@ def build_tools(
         return _wrap("vision_peek", lambda **_: tool_vision_peek(image_rel, prompt))()
 
     @tool
+    def transcribe_audio(path: str) -> str:
+        """Transcribe vault/local audio (.ogg/.mp3/.wav/…) via STT."""
+        return _wrap("transcribe_audio", lambda **_: tool_transcribe_audio(path))()
+
+    @tool
     def scrape_site(url: str, css_selector: str = "", max_chars: int = 8000) -> str:
         """Scrape a site (Scrapling MCP if up, else urllib+selector)."""
         return _wrap("scrape_site", lambda **_: tool_scrape_site(url, css_selector, max_chars))()
@@ -692,6 +855,20 @@ def build_tools(
     def obsidian_append(path: str, content: str) -> str:
         """Append markdown to a vault note. Forbidden for Важно/."""
         return _wrap("obsidian_append", lambda **_: tool_obsidian_append(path, content))()
+
+    @tool
+    def obsidian_patch(
+        path: str,
+        operation: str = "append",
+        target_type: str = "heading",
+        target: str = "",
+        content: str = "",
+    ) -> str:
+        """Patch a vault note under a heading/block/frontmatter via Obsidian MCP/REST (or FS fallback)."""
+        return _wrap(
+            "obsidian_patch",
+            lambda **_: tool_obsidian_patch(path, operation, target_type, target, content),
+        )()
 
     @tool
     def obsidian_put(path: str, content: str) -> str:
@@ -750,6 +927,7 @@ def build_tools(
         scrape_site,
         calendar_now,
         vision_peek,
+        transcribe_audio,
         obsidian_status,
         obsidian_list,
         obsidian_get,
@@ -757,6 +935,7 @@ def build_tools(
         vault_grep,
         obsidian_search,
         obsidian_append,
+        obsidian_patch,
         obsidian_put,
         vault_delete_safe,
         sequentialthinking,

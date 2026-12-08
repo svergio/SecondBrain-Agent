@@ -1,13 +1,18 @@
 mcp>=1.2,<2
-httpx>=0.27
-langgraph>=1.0,<2
+httpx>=0.29.0
+langgraph>=1.2.25,<2
 langchain>=1.0,<2
-langchain-core>=0.3,<2
+langchain-core>=1.9.1,<2
 langchain-openai>=0.3,<2
 sentence-transformers>=3.0
 numpy>=1.26
 headroom-ai>=0.45,<1
-python-docx>=1.1
-pymupdf>=1.24
+python-docx>=1.2.0
+pymupdf>=1.24,<2
 pymupdf4llm>=0.0.17
 PyYAML>=6.0
+# Optional: vault_rag vec_index=faiss_ivf (e-means centroids). Soft-import; not required for default bruteforce.
+# faiss-cpu>=1.12
+# Optional local GigaAM STT (https://github.com/salute-developers/GigaAM) — or use OpenAI-compatible wrapper:
+# pip install -e 'git+https://github.com/salute-developers/GigaAM.git#egg=gigaam[torch]'
+

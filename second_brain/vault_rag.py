@@ -382,6 +382,33 @@ def upsert_path(vault: Path, path: Path, *, force: bool = False, conn: sqlite3.C
             conn.close()
 
 
+def rebuild_vec_index(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    """Rebuild optional FAISS IVF (e-means) from SQLite embeddings."""
+    from . import vault_rag_faiss
+
+    if config.vault_rag_vec_index() != "faiss_ivf":
+        return {"ok": False, "reason": "vec_index_not_faiss_ivf", "vec_index": config.vault_rag_vec_index()}
+    own = conn is None
+    conn = conn or connect()
+    try:
+        rows = conn.execute("SELECT chunk_id, vector FROM embeddings").fetchall()
+        packed = [(int(r["chunk_id"]), r["vector"]) for r in rows]
+        _index, stats = vault_rag_faiss.rebuild_from_sqlite_rows(
+            packed,
+            unpack_vector=_unpack_vector,
+            nlist=config.vault_rag_faiss_nlist(),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('faiss_rebuilt_at', ?)",
+            (str(time.time()),),
+        )
+        conn.commit()
+        return stats
+    finally:
+        if own:
+            conn.close()
+
+
 def reindex(vault: Path, *, force: bool = False, limit: int = 0) -> dict[str, Any]:
     vault = vault.resolve()
     conn = connect()
@@ -422,9 +449,50 @@ def reindex(vault: Path, *, force: bool = False, limit: int = 0) -> dict[str, An
             (str(time.time()),),
         )
         conn.commit()
+        if config.vault_rag_vec_index() == "faiss_ivf":
+            stats["faiss"] = rebuild_vec_index(conn)
     finally:
         conn.close()
     return stats
+
+
+def _vec_search_bruteforce(conn: sqlite3.Connection, q_vec: list[float], limit: int) -> list[int]:
+    emb_rows = conn.execute("SELECT chunk_id, vector FROM embeddings").fetchall()
+    scored: list[tuple[float, int]] = []
+    for row in emb_rows:
+        vec = _unpack_vector(row["vector"])
+        scored.append((_cosine(q_vec, vec), int(row["chunk_id"])))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    return [cid for score, cid in scored[:limit] if score > 0.15]
+
+
+def _vec_search_ids(conn: sqlite3.Connection, q_vec: list[float], limit: int) -> list[int]:
+    if config.vault_rag_vec_index() != "faiss_ivf":
+        return _vec_search_bruteforce(conn, q_vec, limit)
+    from . import vault_rag_faiss
+
+    if not vault_rag_faiss.faiss_available():
+        log.warning("vault-rag faiss_ivf requested but faiss missing: %s", vault_rag_faiss.faiss_import_error())
+        return _vec_search_bruteforce(conn, q_vec, limit)
+    faiss_path, _meta = vault_rag_faiss.index_paths()
+    index = vault_rag_faiss.load_index(faiss_path)
+    if index is None or int(getattr(index, "ntotal", 0) or 0) <= 0:
+        # lazy rebuild if enough vectors
+        emb_n = conn.execute("SELECT COUNT(*) AS n FROM embeddings").fetchone()["n"]
+        if int(emb_n) >= config.vault_rag_faiss_min_vectors():
+            stats = rebuild_vec_index(conn)
+            if stats.get("ok"):
+                index = vault_rag_faiss.load_index(faiss_path)
+        if index is None or int(getattr(index, "ntotal", 0) or 0) <= 0:
+            return _vec_search_bruteforce(conn, q_vec, limit)
+    try:
+        import numpy as np
+
+        hits = vault_rag_faiss.search_index(index, np.asarray(q_vec, dtype=np.float32), limit)
+        return [cid for score, cid in hits if score > 0.15]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("vault-rag faiss search failed, brute-force fallback: %s", exc)
+        return _vec_search_bruteforce(conn, q_vec, limit)
 
 
 def _fts_query(query: str) -> str:
@@ -474,13 +542,7 @@ def search(vault: Path | None, query: str, *, k: int = DEFAULT_K) -> list[dict[s
             log.warning("vault-rag query embed failed: %s", exc)
 
         if q_vec is not None:
-            emb_rows = conn.execute("SELECT chunk_id, vector FROM embeddings").fetchall()
-            scored: list[tuple[float, int]] = []
-            for row in emb_rows:
-                vec = _unpack_vector(row["vector"])
-                scored.append((_cosine(q_vec, vec), int(row["chunk_id"])))
-            scored.sort(key=lambda t: t[0], reverse=True)
-            vec_ids = [cid for score, cid in scored[: k * 3] if score > 0.15]
+            vec_ids = _vec_search_ids(conn, q_vec, k * 3)
 
         fused = _rrf([fts_ids, vec_ids])
         # if only one channel populated, keep its order
@@ -521,13 +583,21 @@ def search(vault: Path | None, query: str, *, k: int = DEFAULT_K) -> list[dict[s
 
 
 def status() -> dict[str, Any]:
+    from . import vault_rag_faiss
+
     path = db_path()
+    faiss_path, _meta = vault_rag_faiss.index_paths(path)
     out: dict[str, Any] = {
         "db": str(path),
         "exists": path.exists(),
         "embed_backend": embed_backend(),
         "embed_model": embed_model_name(),
         "embed_url": embed_url(),
+        "vec_index": config.vault_rag_vec_index(),
+        "faiss_available": vault_rag_faiss.faiss_available(),
+        "faiss_import_error": vault_rag_faiss.faiss_import_error(),
+        "faiss_index_path": str(faiss_path),
+        "faiss_index_exists": faiss_path.is_file(),
     }
     if not path.exists():
         return out
@@ -545,6 +615,12 @@ def status() -> dict[str, Any]:
                 "last_reindex_at": float(last["value"]) if last else None,
             }
         )
+        if faiss_path.is_file() and vault_rag_faiss.faiss_available():
+            try:
+                idx = vault_rag_faiss.load_index(faiss_path)
+                out["faiss_ntotal"] = int(getattr(idx, "ntotal", 0) or 0) if idx is not None else 0
+            except Exception as exc:  # noqa: BLE001
+                out["faiss_ntotal_error"] = str(exc)
     finally:
         conn.close()
     return out

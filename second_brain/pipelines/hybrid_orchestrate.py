@@ -18,12 +18,10 @@ from ..harness import run_agent_loop
 from ..llm import make_planner_chat_openai
 from ..model_broker import ModelBroker
 from ..omlx_models import fetch_running_models, list_available_models
+from ..provider_health import wait_provider_or_stop
 from ..stop_flag import install_stop_handlers, request_stop, stop_requested
 from ..tools import tool_vault_rag
 
-NGROK_FAIL_STREAK_STOP = 2
-NGROK_PROBE_ROUNDS = 4
-NGROK_PROBE_SLEEP_SEC = 20.0
 from .planner_context import build_planner_context, slim_metrics
 from .planner_vision import run_planner_vision_peek
 from .query import run_query
@@ -81,6 +79,7 @@ HYBRID_COMMANDS = HYBRID_PIPELINE_COMMANDS | HYBRID_LIGHT_COMMANDS
 
 PLANNER_AGENT_TOOLS = frozenset(
     {
+        "sequentialthinking",
         "vault_rag",
         "vault_grep",
         "calendar_now",
@@ -89,6 +88,7 @@ PLANNER_AGENT_TOOLS = frozenset(
         "obsidian_get",
         "obsidian_search",
         "obsidian_append",
+        "obsidian_patch",
         "obsidian_put",
         "vault_delete_safe",
         "web_search",
@@ -98,6 +98,8 @@ PLANNER_AGENT_TOOLS = frozenset(
         "load_skill",
     }
 )
+
+SELF_BROKERED_COMMANDS = frozenset({"curate-raw", "wiki-write"})
 
 BUSY_LOCKS = (
     "intake",
@@ -128,24 +130,9 @@ def _is_mainw_blip_text(err: str) -> bool:
     )
 
 
-def _probe_mainw_recover(broker: ModelBroker) -> bool:
-    """Retry /models for ~NGROK_PROBE_ROUNDS. True if MainW comes back."""
-    for i in range(NGROK_PROBE_ROUNDS):
-        models = list_available_models(retries=2, retry_sleep_sec=1.0)
-        running = fetch_running_models()
-        if models.get("ok") and running.get("ok"):
-            broker.note_blip(hit=False)
-            logging.info("[hybrid] MainW recovered after probe round %s", i + 1)
-            return True
-        logging.warning(
-            "[hybrid] MainW still down probe=%s/%s models=%s running=%s",
-            i + 1,
-            NGROK_PROBE_ROUNDS,
-            models.get("error") or "ok",
-            (running.get("error") if not running.get("ok") else "ok"),
-        )
-        time.sleep(NGROK_PROBE_SLEEP_SEC)
-    return False
+def _enter_provider_dormant(broker: ModelBroker) -> bool:
+    """Burst then dormant rare pings. True = resume hybrid; False = stop requested."""
+    return wait_provider_or_stop(note_blip=lambda hit: broker.note_blip(hit=bool(hit)))
 
 
 @dataclass
@@ -557,7 +544,14 @@ def _agent_plan_loop(
 ) -> HybridPlan:
     mini = slim_metrics(snapshot)
     bundle = build_planner_context(vault, metrics=mini)
-    system = config.load_prompt("orchestrate_plan.md", "Output JSON only.")
+    tools_id = (config.agent_model() or "").strip().lower()
+    is_inkling = "inkling" in (model or "").lower() or bool(tools_id and tools_id in (model or "").lower())
+    base_plan_prompt = config.load_prompt("orchestrate_plan.md", "Output JSON only.")
+    system = (
+        config.load_prompt("inkling_orchestrator.md", base_plan_prompt)
+        if is_inkling
+        else base_plan_prompt
+    )
     task = (
         f"## Metrics\n{json.dumps(mini, ensure_ascii=False, indent=2)}\n\n"
         f"## Vault context\n{bundle}\n\n"
@@ -697,7 +691,7 @@ def _run_step(
         return run_chat_distill(vault, model=model, max_files=mf, max_tokens=1600)
     if cmd == "intake":
         return run_intake(
-            vault, model=model, max_files=mf, max_steps=8, max_tokens=1400, pause_ms=400, loop=False
+            vault, model=model, max_files=mf, max_steps=12, max_tokens=1600, pause_ms=400, loop=False
         )
     if cmd == "thought-batch":
         return run_thought_batch(vault, model=model, max_items=mi, max_tokens=1800, pause_ms=200)
@@ -755,7 +749,7 @@ def _run_step(
         if not plan.q:
             return {"ok": False, "error": "query requires field q"}
         q_model = config.agent_model()
-        return run_query(vault, plan.q, model=q_model, max_steps=8, web=plan.web)
+        return run_query(vault, plan.q, model=q_model, max_steps=16, web=plan.web)
     return {"ok": False, "error": f"unknown command {cmd}"}
 
 
@@ -823,18 +817,20 @@ def run_hybrid_orchestrate(
             logging.error("[hybrid] plan rotate failed: %s", exc)
             if _is_mainw_blip_text(str(exc)):
                 streak = broker.note_blip(hit=True)
-                if streak >= NGROK_FAIL_STREAK_STOP or not _probe_mainw_recover(broker):
-                    request_stop()
+                if streak >= config.outage_fail_streak_to_dormant():
+                    logging.error("[hybrid] provider outage after plan_rotate — dormant")
                     cycles.append(
                         {
                             "cycle": n,
                             "error": f"plan_rotate: {exc}",
-                            "stopped": True,
-                            "reason": "ngrok_long_fail",
+                            "dormant": True,
+                            "reason": "provider_outage",
                             "blip_streak": streak,
                         }
                     )
-                    break
+                    if not _enter_provider_dormant(broker):
+                        cycles[-1]["stopped"] = True
+                        break
                 continue
             cycles.append({"cycle": n, "error": f"plan_rotate: {exc}", "stopped": True})
             break
@@ -902,8 +898,15 @@ def run_hybrid_orchestrate(
             continue
 
         exec_model = config.model_for_command(plan.command)
-        # PHASE execute: one rotate to worker model, then run the chosen command
-        if (exec_model or "").strip() and exec_model.strip() != resolved_model.strip():
+        # PHASE execute: one rotate to worker model, unless command manages its own ModelBroker phases
+        if plan.command in SELF_BROKERED_COMMANDS:
+            handoff = {
+                "ok": True,
+                "switched": False,
+                "model": exec_model or resolved_model,
+                "via": "managed_by_pipeline_broker",
+            }
+        elif (exec_model or "").strip() and exec_model.strip() != resolved_model.strip():
             try:
                 handoff = broker.rotate_to(exec_model, skip_lock=True)
             except Exception as exc:  # noqa: BLE001
@@ -911,11 +914,15 @@ def run_hybrid_orchestrate(
                 cycles.append(cycle_rec)
                 if _is_mainw_blip_text(str(exc)):
                     streak = broker.note_blip(hit=True)
-                    if streak >= NGROK_FAIL_STREAK_STOP or not _probe_mainw_recover(broker):
-                        request_stop()
-                        cycle_rec["stopped"] = True
-                        cycle_rec["reason"] = "ngrok_long_fail"
-                        break
+                    if streak >= config.outage_fail_streak_to_dormant():
+                        logging.error("[hybrid] provider outage after exec_rotate — dormant")
+                        cycle_rec["dormant"] = True
+                        cycle_rec["reason"] = "provider_outage"
+                        cycle_rec["blip_streak"] = streak
+                        if not _enter_provider_dormant(broker):
+                            cycle_rec["stopped"] = True
+                            break
+                        continue
                     continue
                 break
         else:
@@ -944,16 +951,18 @@ def run_hybrid_orchestrate(
         if err_txt and _is_mainw_blip_text(err_txt):
             streak = broker.note_blip(hit=True)
             logging.warning(
-                "[hybrid] MainW blip after %s streak=%s — probe recover",
+                "[hybrid] MainW blip after %s streak=%s — burst/dormant",
                 plan.command,
                 streak,
             )
-            if streak >= NGROK_FAIL_STREAK_STOP or not _probe_mainw_recover(broker):
-                logging.error("[hybrid] ngrok/MainW long fail — stopping overnight")
-                request_stop()
-                cycle_rec["stopped"] = True
-                cycle_rec["reason"] = "ngrok_long_fail"
-                break
+            if streak >= config.outage_fail_streak_to_dormant():
+                logging.error("[hybrid] provider outage after %s — dormant", plan.command)
+                cycle_rec["dormant"] = True
+                cycle_rec["reason"] = "provider_outage"
+                cycle_rec["blip_streak"] = streak
+                if not _enter_provider_dormant(broker):
+                    cycle_rec["stopped"] = True
+                    break
         elif (cycle_rec.get("result") or {}).get("ok"):
             broker.note_blip(hit=False)
         _wait_before_plan(vault)

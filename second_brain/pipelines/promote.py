@@ -172,16 +172,20 @@ def _read_queue(vault: Path) -> str:
 
 
 def _write_queue(vault: Path, body: str) -> None:
+    import os
+
     rel = "Promotion/_queue.md"
     text = body if body.endswith("\n") else body + "\n"
+    assert_obsidian_writable(rel)
+    prev = os.environ.get("SECOND_BRAIN_VAULT")
+    os.environ["SECOND_BRAIN_VAULT"] = str(vault)
     try:
-        assert_obsidian_writable(rel)
         tool_obsidian_put(rel, text)
-    except Exception as exc:  # noqa: BLE001
-        logging.warning("obsidian put queue failed (%s); FS fallback", exc)
-        path = queue_path(vault)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+    finally:
+        if prev is not None:
+            os.environ["SECOND_BRAIN_VAULT"] = prev
+        else:
+            os.environ.pop("SECOND_BRAIN_VAULT", None)
 
 
 def _ensure_queue_skeleton(vault: Path) -> str:

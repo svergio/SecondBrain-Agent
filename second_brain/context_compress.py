@@ -5,7 +5,7 @@ import os
 from typing import Any, Callable
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
-from langchain_core.messages import convert_to_messages, convert_to_openai_messages
+from langchain_core.messages import AIMessage, convert_to_messages, convert_to_openai_messages
 
 log = logging.getLogger(__name__)
 
@@ -86,9 +86,43 @@ def compress_openai_messages(
     before = int(getattr(result, "tokens_before", 0) or 0)
     after = int(getattr(result, "tokens_after", 0) or 0)
     out = list(result.messages or messages)
-    # mode=agent is lossless densify; fat logs/JSON often do not shrink. Fall back to chat crush.
-    # Skip double compress when offline: second pass re-triggers Kompress/ModernBERT download attempts.
-    if (
+
+    has_tool_history = any(
+        isinstance(m, dict) and (m.get("role") == "tool" or bool(m.get("tool_calls")))
+        for m in messages
+    )
+    saved_pct = ((before - after) / float(before) * 100.0) if before > 0 else 0.0
+    before_chars = sum(
+        len(str(m.get("content") or "")) for m in out if isinstance(m, dict)
+    )
+
+    if has_tool_history:
+        if saved_pct < 5.0 and before_chars > int(limit * 4 * 0.45):
+            cutoff = max(0, len(out) - protect)
+            chars_saved = 0
+            compacted_out: list[dict[str, Any]] = []
+            for idx, m in enumerate(out):
+                if (
+                    idx < cutoff
+                    and isinstance(m, dict)
+                    and m.get("role") == "tool"
+                    and isinstance(m.get("content"), str)
+                    and len(m["content"]) > 2400
+                ):
+                    raw_c = m["content"]
+                    new_c = (
+                        raw_c[:1400]
+                        + "\n...[tool output compacted]...\n"
+                        + raw_c[-600:]
+                    )
+                    chars_saved += max(0, len(raw_c) - len(new_c))
+                    compacted_out.append({**m, "content": new_c})
+                else:
+                    compacted_out.append(m)
+            out = compacted_out
+            if chars_saved > 0 and after > 0:
+                after = max(1, after - (chars_saved // 4))
+    elif (
         use_mode == "agent"
         and before >= 2500
         and after >= int(before * 0.98)
@@ -118,13 +152,19 @@ def compress_lc_messages(
     protect_recent: int = 4,
 ) -> tuple[list[Any], int, int]:
     openai_msgs = convert_to_openai_messages(messages)
-    compressed, before, after = compress_openai_messages(
+    comp_oa, before, after = compress_openai_messages(
         openai_msgs,
         model=model,
         model_limit=model_limit,
         protect_recent=protect_recent,
     )
-    return convert_to_messages(compressed), before, after
+    lc_msgs = convert_to_messages(comp_oa)
+    cleaned: list[Any] = []
+    for m in lc_msgs:
+        if isinstance(m, AIMessage) and getattr(m, "name", None):
+            m = m.model_copy(update={"name": None})
+        cleaned.append(m)
+    return cleaned, before, after
 
 
 class HeadroomCompressMiddleware(AgentMiddleware):
@@ -139,7 +179,7 @@ class HeadroomCompressMiddleware(AgentMiddleware):
         model_limit: int | None = None,
         protect_recent: int = 4,
         enabled: bool | None = None,
-        min_messages: int = 6,
+        min_messages: int = 4,
     ) -> None:
         self.model_name = model_name
         self.model_limit = model_limit if model_limit is not None else headroom_model_limit()

@@ -21,13 +21,11 @@ def test_mid_batch_delegate_allows_queued_jobs(tmp_path: Path) -> None:
     except RuntimeError as exc:
         assert "still queued" in str(exc)
 
-    # Mid-batch delegate must not refuse (swap itself may fail offline — only queue gate matters)
     try:
         broker.rotate_to("inkling-2-mini", allow_mid_batch=True)
     except RuntimeError as exc:
         msg = str(exc).lower()
         assert "still queued" not in msg
-        # MainW unreachable / model not in list is OK offline
         assert "queued" not in msg or "refuse rotate" not in msg
 
 
@@ -71,10 +69,76 @@ def test_decide_curation_plan_calls_agent_loop(tmp_path: Path) -> None:
     assert str(calls[0]["session_id"]).startswith("curate-decide-")
     tools = calls[0]["include_tools"] or set()
     assert "vault_rag" in tools
-    assert "web_search" in tools
-    assert "fetch_url" in tools
+    # Qwen decide phase: vault recon only — no raw web search (Inkling owns web).
+    assert "web_search" not in tools
+    assert "fetch_url" not in tools
+    assert "scrape_site" not in tools
+    assert calls[0]["enable_delegate"] is False
     assert int(calls[0]["max_steps"] or 0) == 6
     assert plan["singles"][0]["family"] == "Homelab"
+
+
+def test_execute_inkling_stage_prep_tools(tmp_path: Path) -> None:
+    from second_brain.pipelines import curation as cur
+
+    vault = Path(tmp_path)
+    (vault / "Raw").mkdir(parents=True, exist_ok=True)
+    (vault / "Raw" / "a.md").write_text("user: redis\nassistant: cache\n", encoding="utf-8")
+    (vault / "Homelab").mkdir(parents=True, exist_ok=True)
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_loop(task: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append(
+            {
+                "agent_name": kwargs.get("agent_name"),
+                "include_tools": kwargs.get("include_tools"),
+                "max_steps": kwargs.get("max_steps"),
+                "model": kwargs.get("model"),
+            }
+        )
+        return {"ok": True, "answer": "dossier: redis streams verified", "steps": 2, "trace": []}
+
+    def fake_research_related(*_a, **_k):
+        return [], []
+
+    def fake_budget(metrics, **_k):
+        return {"recommended_max_tokens": 4096, "reason": "test", "source": "fake"}
+
+    orig = cur.run_agent_loop
+    orig_rr = cur.research_related
+    orig_budget = cur.decide_token_budget_with_inkling
+    cur.run_agent_loop = fake_loop  # type: ignore[assignment]
+    cur.research_related = fake_research_related  # type: ignore[assignment]
+    cur.decide_token_budget_with_inkling = fake_budget  # type: ignore[assignment]
+    try:
+        out = cur.execute_inkling_stage_prep(
+            vault,
+            delete_items=[],
+            write_tasks=[
+                {
+                    "title": "Redis",
+                    "family": "Homelab",
+                    "rel": "Raw/a.md",
+                    "tags": [],
+                    "reason": "x",
+                }
+            ],
+            executor_model="inkling-2-mini",
+            use_agent_loop=True,
+        )
+    finally:
+        cur.run_agent_loop = orig  # type: ignore[assignment]
+        cur.research_related = orig_rr  # type: ignore[assignment]
+        cur.decide_token_budget_with_inkling = orig_budget  # type: ignore[assignment]
+
+    assert calls
+    assert calls[0]["agent_name"] == "inkling-stage-executor"
+    tools = calls[0]["include_tools"] or set()
+    assert "web_search" in tools
+    assert "vault_rag" in tools
+    assert int(calls[0]["max_steps"] or 0) >= 16
+    assert out.get("enriched_tasks") or out.get("tasks") or out
 
 
 def test_draft_wiki_page_calls_agent_loop() -> None:
@@ -82,16 +146,28 @@ def test_draft_wiki_page_calls_agent_loop() -> None:
 
     calls: list[dict[str, Any]] = []
 
+    class FakeBroker:
+        pass
+
     def fake_loop(task: str, **kwargs: Any) -> dict[str, Any]:
-        calls.append({"agent_name": kwargs.get("agent_name"), "session_id": kwargs.get("session_id"),
-                      "include_tools": kwargs.get("include_tools")})
+        calls.append(
+            {
+                "agent_name": kwargs.get("agent_name"),
+                "session_id": kwargs.get("session_id"),
+                "include_tools": kwargs.get("include_tools"),
+                "enable_delegate": kwargs.get("enable_delegate"),
+                "broker": kwargs.get("broker"),
+            }
+        )
         return {
             "ok": True,
             "answer": "# Redis\n\n## Определение\nx\n## Зачем важно\ny\n## Как устроено\nz\n## Связи\n-\n## Источники\n### Vault\n-\n### Web\n-",
         }
 
     orig = w.run_agent_loop
+    orig_allow = w._wiki_allow_delegate
     w.run_agent_loop = fake_loop  # type: ignore[assignment]
+    w._wiki_allow_delegate = lambda: True  # type: ignore[assignment]
     try:
         md = w.draft_wiki_page(
             {"name": "Redis", "kind": "term", "aliases": [], "source_paths": ["Homelab/x.md"]},
@@ -99,14 +175,20 @@ def test_draft_wiki_page_calls_agent_loop() -> None:
             800,
             web="- redis.io",
             vault_ctx="VAULT: empty",
+            broker=FakeBroker(),  # type: ignore[arg-type]
         )
     finally:
         w.run_agent_loop = orig  # type: ignore[assignment]
+        w._wiki_allow_delegate = orig_allow  # type: ignore[assignment]
 
     assert calls
     assert calls[0]["agent_name"] == "wiki-write"
-    assert str(calls[0]["session_id"]).startswith("wiki-write-")
-    assert "web_search" in (calls[0]["include_tools"] or set())
+    assert str(calls[0]["session_id"]).startswith("wiki-write-deleg-")
+    tools = calls[0]["include_tools"] or set()
+    assert "delegate_to_inkling" in tools
+    assert "web_search" not in tools
+    assert calls[0]["enable_delegate"] is True
+    assert calls[0]["broker"] is not None
     assert "# Redis" in md or "title: Redis" in md
 
 
@@ -151,7 +233,11 @@ def test_draft_thought_llm_calls_agent_loop(tmp_path: Path) -> None:
     assert calls
     assert calls[0]["agent_name"] == "thought-write"
     assert "homelab" in str(calls[0]["session_id"])
-    assert "vault_grep" in (calls[0]["include_tools"] or set())
+    tools = calls[0]["include_tools"] or set()
+    assert "vault_grep" in tools
+    assert "web_search" not in tools
+    assert "fetch_url" not in tools
+    assert "scrape_site" not in tools
     assert "## Задача" in md
 
 
@@ -188,7 +274,6 @@ def test_synthesize_passes_broker_and_tools(tmp_path: Path) -> None:
             ),
         }
 
-    # Avoid real Obsidian REST / verify failures: stub put + verify soft path
     orig_loop = cur.run_agent_loop
     orig_put = cur.tool_obsidian_put
     orig_verify = cur.verify_thought_markdown
@@ -220,7 +305,9 @@ def test_synthesize_passes_broker_and_tools(tmp_path: Path) -> None:
     assert calls[0]["agent_name"] == "curate-write"
     assert calls[0]["enable_delegate"] is True
     assert calls[0]["broker"] is not None
-    assert "delegate_to_inkling" in (calls[0]["include_tools"] or set())
+    tools = calls[0]["include_tools"] or set()
+    assert "delegate_to_inkling" in tools
+    assert "web_search" not in tools
     assert res.get("ok") is True
 
 
@@ -231,6 +318,8 @@ if __name__ == "__main__":
         test_mid_batch_delegate_allows_queued_jobs(Path(td))
     with tempfile.TemporaryDirectory() as td:
         test_decide_curation_plan_calls_agent_loop(Path(td))
+    with tempfile.TemporaryDirectory() as td:
+        test_execute_inkling_stage_prep_tools(Path(td))
     test_draft_wiki_page_calls_agent_loop()
     with tempfile.TemporaryDirectory() as td:
         test_draft_thought_llm_calls_agent_loop(Path(td))
