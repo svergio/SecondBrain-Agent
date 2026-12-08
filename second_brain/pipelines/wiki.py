@@ -31,28 +31,16 @@ from ..tools import (
     tool_web_search,
 )
 
-WIKI_EXTRACT_TOOLS = frozenset(
-    {
-        "vault_rag",
-        "vault_grep",
-        "obsidian_list",
-        "obsidian_get",
-        "obsidian_search",
-    }
-)
-WIKI_WRITE_TOOLS = frozenset(
-    {
-        "vault_rag",
-        "vault_grep",
-        "obsidian_get",
-        "obsidian_search",
-        "web_search",
-        "fetch_url",
-        "scrape_site",
-        "list_skills",
-        "load_skill",
-    }
-)
+def _wiki_extract_tools() -> frozenset[str]:
+    return config.pipeline_tools("wiki_extract")
+
+
+def _wiki_write_tools() -> frozenset[str]:
+    return config.pipeline_tools("wiki_write")
+
+
+WIKI_EXTRACT_TOOLS = _wiki_extract_tools()
+WIKI_WRITE_TOOLS = _wiki_write_tools()
 from ..wiki_schema import required_headings, verify_wiki_markdown
 from ..wiki_triage import apply_kind, infer_kind, kind_after_schema_fail, local_skip_reason
 
@@ -367,7 +355,7 @@ def run_wiki_extract(
                 max_steps=max(2, min(int(max_steps), 10)),
                 max_tokens=max_tokens,
                 system_prompt=system,
-                include_tools=set(WIKI_EXTRACT_TOOLS),
+                include_tools=set(_wiki_extract_tools()),
                 agent_name="wiki-extract",
                 session_id=sid,
                 enable_history=True,
@@ -479,10 +467,10 @@ WEB RESULTS:
         loop_res = run_agent_loop(
             user,
             model=model,
-            max_steps=8,
+            max_steps=config.pipeline_max_steps("wiki_write", default=8),
             max_tokens=max_tokens,
             system_prompt=system,
-            include_tools=set(WIKI_WRITE_TOOLS),
+            include_tools=set(_wiki_write_tools()),
             agent_name="wiki-write",
             session_id=sid,
             enable_history=True,

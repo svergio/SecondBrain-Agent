@@ -1,8 +1,13 @@
 # Установка
 
-## Python
+## Требования
 
-Рекомендуется Python 3.11+.
+- ОС: macOS, Linux или Windows (WSL удобен для Docker/SearXNG)
+- Python **3.11+**
+- Obsidian с открытым vault (для живой синхронизации через Local REST API)
+- OpenAI-совместимый LLM-endpoint (локальный или облачный)
+
+## Python-пакеты
 
 ```bash
 python -m venv .venv
@@ -10,27 +15,55 @@ source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-Ключевые зависимости: LangGraph / LangChain OpenAI-клиент, httpx, sentence-transformers, headroom-ai, python-docx, pymupdf, pymupdf4llm.
+Ключевые зависимости из `requirements.txt`:
 
-## MainW / llama-swap
+| Пакет | Зачем |
+|---|---|
+| `langgraph`, `langchain`, `langchain-openai` | ReAct-харнес и OpenAI-клиент |
+| `httpx` | HTTP к REST и провайдеру |
+| `sentence-transformers`, `numpy` | Локальные эмбеддинги для `vault_rag` |
+| `headroom-ai` | Сжатие контекста в агентном цикле |
+| `python-docx` | Конвертация DOCX |
+| `pymupdf`, `pymupdf4llm` | Конвертация PDF → markdown |
+| `PyYAML` | Загрузка `config/second_brain.yaml` |
+| `mcp` | MCP-интеграции (если используете) |
 
-Укажите `OMLX_BASE_URL` на OpenAI-совместимый endpoint, который умеет грузить:
+## Конфиг после установки
 
-- `qwen4-35b-iq2` — decision / синтез
-- `inkling-2-mini` — тулы и hybrid-планировщик
-- `qwen25-vl-7b` — vision / VLM
+```bash
+cp .env.example .env
+cp config/second_brain.example.yaml config/second_brain.yaml
+```
 
-Опционально: `OMLX_BASE_URL_FALLBACK` (например ngrok) как запасной URL.
+В `.env` — URL провайдера, ключи, путь к vault. В YAML — id моделей и тулы. См. [configuration.md](configuration.md).
 
-ModelBroker сериализует swap весов между ролями; CLI и vault остаются на Mac.
+## Obsidian Local REST API
 
-## Obsidian
+1. В Obsidian: Community plugins → установите **Local REST API** ([репозиторий](https://github.com/coddingtonbear/obsidian-local-rest-api)).
+2. Включите плагин; выберите HTTPS (по умолчанию порт `27124`) или HTTP.
+3. Скопируйте API-ключ из настроек плагина в `OBSIDIAN_API_KEY` в `.env`.
+4. Укажите `OBSIDIAN_HOST` / `OBSIDIAN_PORT` / `OBSIDIAN_PROTOCOL` (или полный `OBSIDIAN_API_URL`).
+5. Откройте vault, путь которого совпадает с `SECOND_BRAIN_VAULT`.
 
-1. Установите плагин **Local REST API**; включите HTTPS или HTTP.
-2. Пропишите `OBSIDIAN_API_URL` и `OBSIDIAN_API_KEY` в `.env`.
-3. Откройте vault, путь которого совпадает с `SECOND_BRAIN_VAULT_ROOT`.
+Агенты пишут тела заметок через REST, когда это возможно; machine JSON и локи — на ФС под `_machine`.
 
-Агенты пишут тела заметок через REST, когда это возможно; machine JSON/локи — на ФС под `_machine`.
+## SearXNG (опционально)
+
+Нужен для тулов `web_search`. Минимальный Docker-запуск:
+
+```bash
+docker run -d --name searxng -p 4000:8080 \
+  -e SEARXNG_BASE_URL=http://127.0.0.1:4000/ \
+  searxng/searxng:latest
+```
+
+В `.env`:
+
+```bash
+SEARXNG_URL=http://127.0.0.1:4000
+```
+
+Если веб-поиск не нужен — не поднимайте SearXNG и уберите `web_search` / `fetch_url` из списков `tools` в `config/second_brain.yaml` для соответствующих пайплайнов.
 
 ## Headroom
 
@@ -40,7 +73,7 @@ ModelBroker сериализует swap весов между ролями; CLI 
 export HEADROOM_OFFLINE=1
 ```
 
-См. также `SECOND_BRAIN_HEADROOM` / `SECOND_BRAIN_HEADROOM_MODEL_LIMIT` в [configuration.md](configuration.md).
+Флаги `SECOND_BRAIN_HEADROOM*` и секция `harness` в YAML — см. [configuration.md](configuration.md).
 
 ## Проверка
 
@@ -49,10 +82,8 @@ python scripts/second_brainctl.py status
 PYTHONPATH=. python -c "from second_brain.pipelines.incoming_convert import convert_incoming; print('ok')"
 ```
 
-Юнит-тесты (из корня репо, с активированным venv):
+Юнит-тесты (из корня репозитория, с активированным venv):
 
 ```bash
-PYTHONPATH=. pytest second_brain/tests/test_incoming_convert.py second_brain/tests/test_agent_pipelines.py -q
+PYTHONPATH=. pytest second_brain/tests/ -q
 ```
-
-В BibLLMsteak тот же пакет живёт в `local-llm-agent/second_brain`; CLI — `local-llm-agent/scripts/second_brainctl.py`.

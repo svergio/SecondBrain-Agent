@@ -33,7 +33,8 @@ HEAVY_SWAP_COOLDOWN_MAX_SEC = 120.0
 ROTATE_WINDOW_SEC = 3600.0
 DEFAULT_BACKOFFS = (2.0, 4.0, 8.0, 15.0)
 DEFAULT_WARMUP_TOTAL_TIMEOUT_SEC = 90.0
-_HEAVY_MODELS = frozenset({"qwen4-35b-iq2", "qwen25-vl-7b", "inkling-2-mini"})
+def _heavy_models() -> frozenset[str]:
+    return config.heavy_models()
 
 
 def _looks_like_ngrok_offline(exc: Exception) -> bool:
@@ -359,7 +360,8 @@ class ModelBroker:
         try:
             if needs_swap:
                 from_id = others[0] if others else current
-                heavy = from_id in _HEAVY_MODELS and target in _HEAVY_MODELS
+                heavy_set = _heavy_models()
+                heavy = from_id in heavy_set and target in heavy_set
                 self.gc_queues()
                 gc = self.gc_vram(target)
                 cooldown = self.dynamic_cooldown_sec(heavy=heavy or bool(gc.get("unloaded")))
@@ -655,7 +657,7 @@ def decide_token_budget_with_inkling(
     model: str = "",
     broker: ModelBroker | None = None,
 ) -> dict[str, Any]:
-    """Ask inkling-2-mini to pick max_tokens in {4096..16384} for a write task."""
+    """Ask tools model to pick max_tokens in {4096..16384} for a write task."""
     emodel = (model or config.agent_model()).strip()
     fallback = heuristic_token_budget(
         source_count=int(metrics.get("source_count") or 1),
@@ -666,7 +668,7 @@ def decide_token_budget_with_inkling(
         rag_hits_count=int(metrics.get("rag_hits_count") or 0),
     )
     system = (
-        "Ты исполнительный агент `inkling-2-mini`. Выбери бюджет генерации `max_tokens` "
+        f"Ты исполнительный агент `{emodel}`. Выбери бюджет генерации `max_tokens` "
         "для одной заметки второго мозга.\n"
         f"Допустимые значения ТОЛЬКО: {list(TOKEN_BUDGETS)}.\n"
         "Правила:\n"

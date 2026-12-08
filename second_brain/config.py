@@ -6,26 +6,221 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_ROOT.parent
 TOOLS_ROOT = REPO_ROOT / "tools"
-DEFAULT_VAULT = Path("/Users/svergio_mel/Desktop/NodeRed/BibLLMsteak/Библиотека")
-DEFAULT_ROOTS = [
-    Path("/Users/svergio_mel/Desktop/NodeRed"),
-    Path("/Users/svergio_mel/Desktop"),
-    Path("/Users/svergio_mel/Documents"),
-    Path("/Users/svergio_mel/Downloads"),
-]
-OBSIDIAN_PLUGIN_DATA = DEFAULT_VAULT / ".obsidian/plugins/obsidian-local-rest-api/data.json"
 PROMPTS_DIR = PACKAGE_ROOT / "prompts"
+CONFIG_DIR = PACKAGE_ROOT / "config"
+
+# Neutral code fallbacks (ENV -> YAML -> these). BibLLMsteak keeps models in config/second_brain.yaml.
+DEFAULT_VAULT = Path.home() / "SecondBrainVault"
+DEFAULT_ROOTS = [Path.home()]
+DEFAULT_DECISION_MODEL = "decision-model"
+DEFAULT_TOOLS_MODEL = "tools-model"
+DEFAULT_VISION_MODEL = "vision-model"
+DEFAULT_CODER_MODEL = "coder-model"
+DEFAULT_EMBEDDINGS_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+DEFAULT_VAULT_FAMILIES = [
+    "Ideas",
+    "Creative",
+    "Startups",
+    "AI",
+    "Work-Dev",
+    "Pet-Projects",
+    "Homelab",
+    "Roleplay",
+    "Life",
+    "Entertainment",
+]
+DEFAULT_PROTECTED_FOLDERS = ["Важно"]
+
+_PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
+    "curate_decide": frozenset(
+        {
+            "vault_rag",
+            "vault_grep",
+            "obsidian_search",
+            "obsidian_list",
+            "obsidian_get",
+            "calendar_now",
+            "web_search",
+            "fetch_url",
+        }
+    ),
+    "curate_stage": frozenset(
+        {
+            "vault_rag",
+            "vault_grep",
+            "obsidian_search",
+            "list_skills",
+            "load_skill",
+            "calendar_now",
+        }
+    ),
+    "curate_write": frozenset(
+        {
+            "vault_rag",
+            "vault_grep",
+            "obsidian_get",
+            "obsidian_search",
+            "obsidian_list",
+            "list_skills",
+            "load_skill",
+            "calendar_now",
+            "web_search",
+            "fetch_url",
+            "scrape_site",
+            "vision_peek",
+            "delegate_to_inkling",
+        }
+    ),
+    "wiki_extract": frozenset(
+        {
+            "vault_rag",
+            "vault_grep",
+            "obsidian_list",
+            "obsidian_get",
+            "obsidian_search",
+        }
+    ),
+    "wiki_write": frozenset(
+        {
+            "vault_rag",
+            "vault_grep",
+            "obsidian_get",
+            "obsidian_search",
+            "web_search",
+            "fetch_url",
+            "scrape_site",
+            "list_skills",
+            "load_skill",
+        }
+    ),
+    "thought_write": frozenset(
+        {
+            "vault_rag",
+            "vault_grep",
+            "obsidian_get",
+            "obsidian_search",
+            "obsidian_list",
+            "web_search",
+            "fetch_url",
+            "scrape_site",
+            "vision_peek",
+            "list_skills",
+            "load_skill",
+            "calendar_now",
+        }
+    ),
+    "hybrid_planner": frozenset(),
+}
+
+_PIPELINE_STEP_DEFAULTS: dict[str, int] = {
+    "curate_decide": 6,
+    "curate_stage": 3,
+    "curate_write": 8,
+    "wiki_extract": 8,
+    "wiki_write": 8,
+    "thought_write": 8,
+    "hybrid_planner": 10,
+}
+
+_PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
+    "curate_decide": 3200,
+    "curate_stage": 400,
+    "curate_write": 8192,
+    "wiki_extract": 1200,
+    "wiki_write": 2000,
+    "thought_write": 4000,
+    "hybrid_planner": 1400,
+}
 
 
 def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+def env_first(*names: str, default: str = "") -> str:
+    for name in names:
+        if not name:
+            continue
+        val = env(name)
+        if val:
+            return val
+    return default
+
+
 _API_CACHE: dict[str, object] = {"base": "", "source": "", "ts": 0.0}
+_YAML_CACHE: dict[str, Any] = {"path": "", "data": None, "mtime": None}
+
+
+def config_path() -> Path:
+    """Resolve YAML config path. SECOND_BRAIN_CONFIG overrides search order."""
+    override = env("SECOND_BRAIN_CONFIG")
+    if override:
+        return Path(override).expanduser().resolve()
+    candidates = [
+        Path.cwd() / "config" / "second_brain.yaml",
+        PACKAGE_ROOT / "config" / "second_brain.yaml",
+        Path.cwd() / "second_brain.yaml",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path.resolve()
+    return (PACKAGE_ROOT / "config" / "second_brain.yaml").resolve()
+
+
+def invalidate_yaml_cache() -> None:
+    _YAML_CACHE["path"] = ""
+    _YAML_CACHE["data"] = None
+    _YAML_CACHE["mtime"] = None
+
+
+def load_yaml_config(*, force: bool = False) -> dict[str, Any]:
+    """Load declarative config. Missing/unreadable file → empty dict (code fallbacks apply)."""
+    path = config_path()
+    path_s = str(path)
+    mtime: float | None = None
+    if path.is_file():
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = None
+    if (
+        not force
+        and _YAML_CACHE.get("data") is not None
+        and _YAML_CACHE.get("path") == path_s
+        and _YAML_CACHE.get("mtime") == mtime
+    ):
+        data = _YAML_CACHE["data"]
+        return data if isinstance(data, dict) else {}
+    raw: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            import yaml
+
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        except Exception:  # noqa: BLE001
+            raw = {}
+    _YAML_CACHE["path"] = path_s
+    _YAML_CACHE["data"] = raw
+    _YAML_CACHE["mtime"] = mtime
+    return raw
+
+
+def yaml_get(*keys: str, default: Any = None) -> Any:
+    node: Any = load_yaml_config()
+    for key in keys:
+        if not isinstance(node, dict):
+            return default
+        node = node.get(key)
+        if node is None:
+            return default
+    return node
 
 
 def normalize_api_base(raw: str) -> str:
@@ -38,15 +233,23 @@ def normalize_api_base(raw: str) -> str:
 
 
 def api_base_primary() -> str:
-    return normalize_api_base(env("OMLX_BASE_URL", "http://127.0.0.1:8000/v1"))
+    return normalize_api_base(
+        env_first("LLM_BASE_URL", "OMLX_BASE_URL", default="http://127.0.0.1:8000/v1")
+    )
 
 
 def api_base_fallback() -> str:
-    return normalize_api_base(env("OMLX_BASE_URL_FALLBACK", ""))
+    return normalize_api_base(
+        env_first("LLM_BASE_URL_FALLBACK", "OMLX_BASE_URL_FALLBACK", default="")
+    )
 
 
 def api_base_probe_ttl_sec() -> int:
-    raw = env("OMLX_API_PROBE_TTL_SEC", "300")
+    raw = env_first(
+        "LLM_API_PROBE_TTL_SEC",
+        "OMLX_API_PROBE_TTL_SEC",
+        default=str(yaml_get("provider", "probe_ttl_sec", default=300)),
+    )
     try:
         return max(0, int(raw))
     except ValueError:
@@ -78,7 +281,10 @@ def probe_api_base(base: str, timeout: float | None = None) -> bool:
     norm = normalize_api_base(base)
     if not norm:
         return False
-    to = float(timeout if timeout is not None else env("OMLX_API_PROBE_TIMEOUT_SEC", "8") or "8")
+    default_to = str(yaml_get("provider", "probe_timeout_sec", default=8) or 8)
+    to = float(timeout if timeout is not None else env_first(
+        "LLM_API_PROBE_TIMEOUT_SEC", "OMLX_API_PROBE_TIMEOUT_SEC", default=default_to
+    ) or default_to)
     url = f"{norm.rstrip('/')}/models"
     req = urllib.request.Request(url, headers=_omlx_request_headers(norm), method="GET")
     try:
@@ -94,14 +300,13 @@ def probe_api_base(base: str, timeout: float | None = None) -> bool:
             raw = b""
         if _body_looks_like_ngrok_offline(raw):
             return False
-        # Auth errors still mean the tunnel/host is reachable.
         return exc.code in (401, 403) or (200 <= exc.code < 500 and exc.code != 404)
     except Exception:  # noqa: BLE001
         return False
 
 
 def _resolve_api_base_unlocked() -> tuple[str, str]:
-    force = env("OMLX_API_BASE_FORCE", "").lower()
+    force = env_first("LLM_API_BASE_FORCE", "OMLX_API_BASE_FORCE", default="").lower()
     primary = api_base_primary()
     fallback = api_base_fallback()
     if force in ("primary", "fallback"):
@@ -146,7 +351,7 @@ def api_base() -> str:
 
 
 def api_key() -> str:
-    key = env("OMLX_API_KEY")
+    key = env_first("LLM_API_KEY", "OMLX_API_KEY", default="")
     if key:
         return key
     for settings in (
@@ -164,17 +369,42 @@ def api_key() -> str:
     return ""
 
 
+def provider_timeout_sec() -> int:
+    raw = env("LLM_TIMEOUT_SEC", str(yaml_get("provider", "timeout_sec", default=300) or 300))
+    try:
+        return max(30, int(raw))
+    except ValueError:
+        return 300
+
+
+def swap_manage_vram() -> bool:
+    env_raw = env("SECOND_BRAIN_SWAP_MANAGE_VRAM")
+    if env_raw:
+        return env_raw.lower() in {"1", "true", "yes", "on"}
+    val = yaml_get("provider", "swap_manage_vram", default=True)
+    return bool(val) if not isinstance(val, str) else val.lower() in {"1", "true", "yes", "on"}
+
+
 def searx_url() -> str:
     return env("SEARXNG_URL", "http://127.0.0.1:4000").rstrip("/")
+
+
+def obsidian_plugin_data_path() -> Path:
+    return vault_root() / ".obsidian/plugins/obsidian-local-rest-api/data.json"
+
+
+# Backward-compatible name (resolved at call sites that still import the constant).
+OBSIDIAN_PLUGIN_DATA = DEFAULT_VAULT / ".obsidian/plugins/obsidian-local-rest-api/data.json"
 
 
 def obsidian_api_key() -> str:
     key = env("OBSIDIAN_API_KEY")
     if key:
         return key
-    if OBSIDIAN_PLUGIN_DATA.exists():
+    plugin = obsidian_plugin_data_path()
+    if plugin.exists():
         try:
-            data = json.loads(OBSIDIAN_PLUGIN_DATA.read_text(encoding="utf-8"))
+            data = json.loads(plugin.read_text(encoding="utf-8"))
             return str(data.get("apiKey") or "").strip()
         except Exception:  # noqa: BLE001
             return ""
@@ -188,16 +418,29 @@ def obsidian_base() -> str:
     return f"{protocol}://{host}:{port}".rstrip("/")
 
 
+def _yaml_model(role: str, default: str = "") -> str:
+    val = yaml_get("models", role, default="")
+    if isinstance(val, dict):
+        return str(val.get("model") or default).strip()
+    return str(val or default).strip()
+
+
 def default_model() -> str:
-    return env(
+    return env_first(
         "LOCAL_MINI_MODEL",
-        env("LOCAL_CURSOR_MODEL", env("OMLX_FAST_MODEL", "qwen4-35b-iq2")),
+        "LOCAL_CURSOR_MODEL",
+        "OMLX_FAST_MODEL",
+        default=_yaml_model("decision", DEFAULT_DECISION_MODEL) or DEFAULT_DECISION_MODEL,
     )
 
 
 def decision_model() -> str:
-    """200k+ strategic decision maker & curator (qwen4-35b-iq2 / qwen4-iq2)."""
-    return env("LOCAL_DECISION_MODEL", env("LOCAL_MINI_MODEL", "qwen4-35b-iq2"))
+    """Strategic decision maker & curator (YAML role: models.decision)."""
+    return env_first(
+        "LOCAL_DECISION_MODEL",
+        "LOCAL_MINI_MODEL",
+        default=_yaml_model("decision", DEFAULT_DECISION_MODEL) or DEFAULT_DECISION_MODEL,
+    )
 
 
 def text_model() -> str:
@@ -210,22 +453,27 @@ def extract_model() -> str:
 
 
 def agent_model() -> str:
-    """Agentic tool-calling & stage executor (inkling-2-mini)."""
-    return env("LOCAL_AGENT_MODEL", env("LOCAL_TOOLS_MODEL", "inkling-2-mini"))
+    """Agentic tool-calling & stage executor (YAML role: models.tools)."""
+    return env_first(
+        "LOCAL_AGENT_MODEL",
+        "LOCAL_TOOLS_MODEL",
+        default=_yaml_model("tools", DEFAULT_TOOLS_MODEL) or DEFAULT_TOOLS_MODEL,
+    )
 
 
 def vision_model() -> str:
-    """Primary VLM model on MainW swap (qwen25-vl-7b / qwen-vl)."""
+    """Primary VLM for screenshots / OCR PDF (YAML role: models.vision)."""
     return (
         env("LOCAL_VLM_MODEL")
         or env("OMLX_VISION_MODEL")
         or env("MLX_VISION_MODEL")
-        or "qwen25-vl-7b"
+        or _yaml_model("vision", DEFAULT_VISION_MODEL)
+        or DEFAULT_VISION_MODEL
     )
 
 
 def vision_validator_model() -> str:
-    """Multimodal validator (qwen4-35b-iq2 or inkling-2-mini, both support image input)."""
+    """Multimodal validator (defaults to decision model)."""
     return env("LOCAL_VISION_VALIDATOR_MODEL", decision_model())
 
 
@@ -233,7 +481,7 @@ _PLANNER_CACHE: dict[str, str] = {}
 
 
 def planner_model_preferred() -> str:
-    """Configured decision/planner id (defaults to qwen4-35b-iq2 for 200k decision making)."""
+    """Configured decision/planner id."""
     raw = env("LOCAL_PLANNER_MODEL", env("HYBRID_PLANNER_MODEL", ""))
     if raw:
         return raw.strip()
@@ -241,10 +489,7 @@ def planner_model_preferred() -> str:
 
 
 def planner_api_base() -> str:
-    """Optional separate OpenAI API for hybrid planner (Win vLLM / Colibri).
-
-    Default planner and vault text both use ``api_base()`` (MainW llama-swap).
-    """
+    """Optional separate OpenAI API for hybrid planner."""
     raw = env("LOCAL_PLANNER_BASE_URL", env("HYBRID_PLANNER_BASE_URL", ""))
     if not raw.strip():
         return ""
@@ -256,8 +501,8 @@ def planner_api_key() -> str:
     return k or api_key()
 
 
-def _planner_skip_inkling_on_mainw() -> bool:
-    """Block inkling on MainW swap when no dedicated planner URL (GGUF inkling2 needs Colibri/vLLM)."""
+def _planner_skip_tools_on_swap() -> bool:
+    """Block tools-model on shared swap when no dedicated planner URL."""
     if planner_api_base():
         return False
     return env("HYBRID_PLANNER_NO_INKLING", "0").strip().lower() in {"1", "true", "yes"}
@@ -288,6 +533,28 @@ def list_planner_model_ids(*, timeout: float = 12.0) -> list[str]:
     if pbase:
         return _models_on_base(pbase, api_key_override=planner_api_key(), timeout=timeout)
     return list_swap_model_ids(timeout=timeout)
+
+
+def planner_candidates() -> list[str]:
+    raw = yaml_get("models", "planner_candidates", default=None)
+    out: list[str] = []
+    if isinstance(raw, list):
+        out = [str(x).strip() for x in raw if str(x).strip()]
+    if out:
+        return out
+    for mid in (decision_model(), agent_model(), extract_model()):
+        if mid and mid not in out:
+            out.append(mid)
+    return out
+
+
+def heavy_models() -> frozenset[str]:
+    raw = yaml_get("models", "heavy", default=None)
+    if isinstance(raw, list) and raw:
+        return frozenset(str(x).strip() for x in raw if str(x).strip())
+    return frozenset(
+        m for m in (decision_model(), agent_model(), vision_model()) if m and not m.endswith("-model")
+    )
 
 
 def _probe_planner_chat(
@@ -329,7 +596,14 @@ def _probe_planner_chat(
                 return True
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace").lower()
-        if exc.code >= 500 or "inkling" in body or "load model" in body or "architecture" in body:
+        tools_id = (agent_model() or "").lower()
+        if (
+            exc.code >= 500
+            or (tools_id and tools_id in body)
+            or "inkling" in body
+            or "load model" in body
+            or "architecture" in body
+        ):
             return False
         return exc.code < 500
     except Exception:  # noqa: BLE001
@@ -348,22 +622,24 @@ def resolve_planner_model(*, force_refresh: bool = False) -> tuple[str, str, str
     pbase = planner_api_base()
     chat_base = pbase or api_base()
     pkey = planner_api_key() if pbase else ""
+    tools_id = (agent_model() or "").strip().lower()
 
     candidates: list[str] = []
     pref = planner_model_preferred()
     if pref:
         candidates.append(pref)
-    if pbase and extract_model() not in candidates:
+    for alias in planner_candidates():
+        if alias not in candidates:
+            candidates.append(alias)
+    if extract_model() not in candidates:
         candidates.append(extract_model())
-    elif not pbase:
-        if extract_model() not in candidates:
-            candidates.append(extract_model())
-        for alias in ("qwen4-35b-iq2", "qwen4-iq2", "inkling-2-mini", "inkling"):
-            if alias not in candidates:
-                candidates.append(alias)
 
-    if _planner_skip_inkling_on_mainw() and not pbase:
-        candidates = [c for c in candidates if "inkling" not in c.lower()]
+    if _planner_skip_tools_on_swap() and not pbase:
+        candidates = [
+            c
+            for c in candidates
+            if tools_id not in c.lower() and "inkling" not in c.lower()
+        ]
 
     available = set(list_planner_model_ids())
     if available:
@@ -371,17 +647,20 @@ def resolve_planner_model(*, force_refresh: bool = False) -> tuple[str, str, str
         ordered.extend(c for c in candidates if c not in available)
         candidates = ordered
 
-    inkling_pref = bool(
+    tools_pref = bool(
         pref
-        and "inkling" in pref.lower()
-        and not _planner_skip_inkling_on_mainw()
+        and (
+            (tools_id and tools_id in pref.lower())
+            or "inkling" in pref.lower()
+        )
+        and not _planner_skip_tools_on_swap()
     )
-    if inkling_pref and not pbase:
+    if tools_pref and not pbase:
         ink_id = pref
         if available:
             if pref not in available:
                 for c in candidates:
-                    if "inkling" in c.lower():
+                    if (tools_id and tools_id in c.lower()) or "inkling" in c.lower():
                         ink_id = c
                         break
             if ink_id not in available:
@@ -394,22 +673,22 @@ def resolve_planner_model(*, force_refresh: bool = False) -> tuple[str, str, str
         if not allow_brilliance:
             if _probe_planner_chat(ink_id, base=chat_base, api_key_override=pkey):
                 _PLANNER_CACHE["model"] = ink_id
-                _PLANNER_CACHE["source"] = "inkling_mainw_swap"
+                _PLANNER_CACHE["source"] = "tools_main_swap"
                 _PLANNER_CACHE["base"] = chat_base
-                return ink_id, "inkling_mainw_swap", chat_base
+                return ink_id, "tools_main_swap", chat_base
             _PLANNER_CACHE["model"] = ink_id
-            _PLANNER_CACHE["source"] = "inkling_mainw_swap_unprobed"
+            _PLANNER_CACHE["source"] = "tools_main_swap_unprobed"
             _PLANNER_CACHE["base"] = chat_base
-            return ink_id, "inkling_mainw_swap_unprobed", chat_base
+            return ink_id, "tools_main_swap_unprobed", chat_base
 
     for mid in candidates:
         if not mid:
             continue
         if _probe_planner_chat(mid, base=chat_base, api_key_override=pkey):
             _PLANNER_CACHE["model"] = mid
-            src = "planner_host" if pbase else "mainw_swap"
-            if "inkling" in mid.lower():
-                src = f"inkling_{src}"
+            src = "planner_host" if pbase else "main_swap"
+            if (tools_id and tools_id in mid.lower()) or "inkling" in mid.lower():
+                src = f"tools_{src}"
             elif mid != pref:
                 src = f"fallback_{src}"
             _PLANNER_CACHE["source"] = src
@@ -418,9 +697,9 @@ def resolve_planner_model(*, force_refresh: bool = False) -> tuple[str, str, str
 
     fallback = decision_model()
     _PLANNER_CACHE["model"] = fallback
-    _PLANNER_CACHE["source"] = "qwen4_decision_forced"
+    _PLANNER_CACHE["source"] = "decision_forced"
     _PLANNER_CACHE["base"] = api_base()
-    return fallback, "qwen4_decision_forced", api_base()
+    return fallback, "decision_forced", api_base()
 
 
 def invalidate_planner_cache() -> None:
@@ -428,11 +707,11 @@ def invalidate_planner_cache() -> None:
 
 
 def tools_model() -> str:
-    return env("LOCAL_TOOLS_MODEL", "inkling-2-mini")
+    return env("LOCAL_TOOLS_MODEL", _yaml_model("tools", DEFAULT_TOOLS_MODEL) or DEFAULT_TOOLS_MODEL)
 
 
 def coder_model() -> str:
-    return env("LOCAL_CODER_MODEL", "qwen38-neo-coder-iq2")
+    return env("LOCAL_CODER_MODEL", _yaml_model("coder", DEFAULT_CODER_MODEL) or DEFAULT_CODER_MODEL)
 
 
 def coder_audit_model() -> str:
@@ -445,6 +724,123 @@ def coder_fix_model() -> str:
 
 def cursor_model() -> str:
     return env("LOCAL_CURSOR_MODEL", default_model())
+
+
+def embeddings_backend() -> str:
+    env_b = env("VAULT_RAG_EMBED_BACKEND")
+    if env_b:
+        return env_b.strip().lower()
+    raw = yaml_get("models", "embeddings", "backend", default="st")
+    return str(raw or "st").strip().lower()
+
+
+def embeddings_model() -> str:
+    env_m = env("VAULT_RAG_EMBED_MODEL")
+    if env_m:
+        return env_m
+    raw = yaml_get("models", "embeddings", "model", default=DEFAULT_EMBEDDINGS_MODEL)
+    return str(raw or DEFAULT_EMBEDDINGS_MODEL).strip()
+
+
+def harness_flag(name: str, *, env_names: tuple[str, ...] = (), default: bool = True) -> bool:
+    for ename in env_names:
+        raw = env(ename)
+        if raw:
+            return raw.lower() not in {"0", "false", "off", "no"}
+    val = yaml_get("harness", name, default=None)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() not in {"0", "false", "off", "no"}
+
+
+def headroom_enabled_default() -> bool:
+    return harness_flag("headroom_enabled", env_names=("SECOND_BRAIN_HEADROOM",), default=True)
+
+
+def headroom_mode_default() -> str:
+    raw = env("SECOND_BRAIN_HEADROOM_MODE")
+    if raw:
+        mode = raw.lower()
+        return mode if mode in {"agent", "chat"} else "agent"
+    mode = str(yaml_get("harness", "headroom_mode", default="agent") or "agent").lower()
+    return mode if mode in {"agent", "chat"} else "agent"
+
+
+def headroom_model_limit_default() -> int:
+    raw = env("SECOND_BRAIN_HEADROOM_MODEL_LIMIT")
+    if not raw:
+        raw = str(yaml_get("harness", "headroom_model_limit", default=200000) or 200000)
+    try:
+        return max(8_000, int(raw))
+    except ValueError:
+        return 200_000
+
+
+def history_enabled_default() -> bool:
+    return harness_flag("history_enabled", env_names=("SECOND_BRAIN_AGENT_HISTORY",), default=True)
+
+
+def allow_delegate_default() -> bool:
+    return harness_flag(
+        "allow_delegate",
+        env_names=("SECOND_BRAIN_CURATE_ALLOW_DELEGATE",),
+        default=True,
+    )
+
+
+def pipeline_section(name: str) -> dict[str, Any]:
+    raw = yaml_get("pipelines", name, default=None)
+    return raw if isinstance(raw, dict) else {}
+
+
+def pipeline_tools(name: str, default: frozenset[str] | None = None) -> frozenset[str]:
+    sec = pipeline_section(name)
+    tools = sec.get("tools")
+    if isinstance(tools, list) and tools:
+        return frozenset(str(t).strip() for t in tools if str(t).strip())
+    if default is not None:
+        return frozenset(default)
+    return frozenset(_PIPELINE_TOOL_DEFAULTS.get(name, frozenset()))
+
+
+def pipeline_max_steps(name: str, default: int | None = None) -> int:
+    sec = pipeline_section(name)
+    raw = sec.get("max_steps")
+    fallback = _PIPELINE_STEP_DEFAULTS.get(name, 8) if default is None else default
+    try:
+        return max(1, int(raw if raw is not None else fallback))
+    except (TypeError, ValueError):
+        return max(1, int(fallback))
+
+
+def pipeline_max_tokens(name: str, default: int | None = None) -> int:
+    sec = pipeline_section(name)
+    raw = sec.get("max_tokens")
+    fallback = _PIPELINE_TOKEN_DEFAULTS.get(name, 1200) if default is None else default
+    try:
+        return max(64, int(raw if raw is not None else fallback))
+    except (TypeError, ValueError):
+        return max(64, int(fallback))
+
+
+def vault_families() -> list[str]:
+    raw = yaml_get("vault", "families", default=None)
+    if isinstance(raw, list) and raw:
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return list(DEFAULT_VAULT_FAMILIES)
+
+
+def protected_folders() -> list[str]:
+    raw = yaml_get("vault", "protected_folders", default=None)
+    if isinstance(raw, list) and raw:
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return list(DEFAULT_PROTECTED_FOLDERS)
+
+
+def incoming_convert_setting(key: str, default: Any = None) -> Any:
+    return yaml_get("vault", "incoming_convert", key, default=default)
 
 
 # second_brainctl default routing when --model is omitted
@@ -501,15 +897,40 @@ def allowed_roots() -> list[Path]:
     raw = env("LOCAL_MINI_ROOTS")
     if raw:
         return [Path(p).expanduser().resolve() for p in raw.split(":") if p.strip()]
+    yaml_roots = yaml_get("vault", "allowed_roots", default=None)
+    if isinstance(yaml_roots, list) and yaml_roots:
+        return [Path(str(p)).expanduser().resolve() for p in yaml_roots if str(p).strip()]
     return [p.resolve() for p in DEFAULT_ROOTS]
 
 
 def cwd() -> Path:
-    return Path(env("LOCAL_MINI_CWD", str(DEFAULT_ROOTS[0]))).resolve()
+    default_cwd = str(allowed_roots()[0]) if allowed_roots() else str(Path.home())
+    return Path(env("LOCAL_MINI_CWD", default_cwd)).expanduser().resolve()
+
+
+def prompt_template_vars() -> dict[str, str]:
+    return {
+        "decision_model": decision_model(),
+        "tools_model": agent_model(),
+        "agent_model": agent_model(),
+        "vision_model": vision_model(),
+        "coder_model": coder_model(),
+        "validator_model": vision_validator_model(),
+    }
+
+
+def format_prompt(text: str) -> str:
+    """Replace known `{decision_model}`-style placeholders without touching JSON braces."""
+    if not text or "{" not in text:
+        return text
+    out = text
+    for key, val in prompt_template_vars().items():
+        out = out.replace("{" + key + "}", val)
+    return out
 
 
 def load_prompt(name: str, fallback: str = "") -> str:
     path = PROMPTS_DIR / name
     if path.exists():
-        return path.read_text(encoding="utf-8").strip()
-    return fallback.strip()
+        return format_prompt(path.read_text(encoding="utf-8").strip())
+    return format_prompt(fallback.strip())

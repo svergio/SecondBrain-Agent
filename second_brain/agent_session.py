@@ -22,8 +22,7 @@ _SAFE_ID = re.compile(r"[^a-zA-Z0-9._-]+")
 
 
 def history_enabled() -> bool:
-    raw = (os.environ.get("SECOND_BRAIN_AGENT_HISTORY", "1") or "1").strip().lower()
-    return raw not in {"0", "false", "off", "no"}
+    return config.history_enabled_default()
 
 
 def history_max_chars() -> int:

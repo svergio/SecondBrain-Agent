@@ -68,7 +68,12 @@ def _pdf_page_chunks_enabled() -> bool:
 
 
 def _pdf_vision_min_chars() -> int:
-    return _env_int("INCOMING_PDF_VISION_MIN_CHARS", 50)
+    yaml_default = config.incoming_convert_setting("pdf_vision_min_chars", default=50)
+    try:
+        default = int(yaml_default)
+    except (TypeError, ValueError):
+        default = 50
+    return _env_int("INCOMING_PDF_VISION_MIN_CHARS", default)
 
 
 def _pdf_force_vlm() -> bool:
@@ -78,14 +83,21 @@ def _pdf_force_vlm() -> bool:
 def _pdf_vlm_enabled() -> bool:
     if _pdf_force_vlm():
         return True
-    return _env_bool("INCOMING_PDF_USE_VLM", True)
+    yaml_default = config.incoming_convert_setting("pdf_use_vlm", default=True)
+    default = bool(yaml_default) if not isinstance(yaml_default, str) else yaml_default.lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    return _env_bool("INCOMING_PDF_USE_VLM", default)
 
 
 def _vision_model_name() -> str:
     return (
         os.getenv("INCOMING_PDF_VISION_MODEL", "").strip()
         or config.vision_model()
-        or "qwen25-vl-7b"
+        or config.DEFAULT_VISION_MODEL
     )
 
 

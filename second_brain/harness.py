@@ -132,7 +132,7 @@ def _should_enable_delegate(model: str, enable_delegate: bool | None) -> bool:
         return True
     chosen = (model or "").strip().casefold()
     decision = (config.decision_model() or "").strip().casefold()
-    return bool(chosen and decision and (chosen == decision or "qwen4" in chosen))
+    return bool(chosen and decision and chosen == decision)
 
 
 def run_agent_loop(
@@ -213,7 +213,7 @@ def run_agent_loop(
     if headroom_enabled():
         middleware.append(
             HeadroomCompressMiddleware(
-                model_name=chosen or "qwen4-35b-iq2",
+                model_name=chosen or config.decision_model(),
                 protect_recent=4,
             )
         )

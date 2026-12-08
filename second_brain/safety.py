@@ -4,12 +4,6 @@ from pathlib import Path
 
 from . import config
 
-FORBIDDEN_WRITE_SUBSTRINGS = [
-    "/Bibloiteka/Библиотека/Важно/",
-    "/Bibloiteka/Библиотека/Важно",
-]
-
-
 def resolve_path(path_str: str) -> Path:
     path = Path(path_str).expanduser()
     if not path.is_absolute():
@@ -22,19 +16,25 @@ def resolve_path(path_str: str) -> Path:
     return path
 
 
+def _protected_folder_names() -> list[str]:
+    return config.protected_folders() or ["Важно"]
+
+
 def assert_writable(path: Path) -> None:
     posix = path.as_posix()
-    for bad in FORBIDDEN_WRITE_SUBSTRINGS:
-        if bad in posix or posix.endswith(bad.rstrip("/")):
-            raise PermissionError(f"Writes to Важно are forbidden: {path}")
+    for folder in _protected_folder_names():
+        marker = f"/{folder}/"
+        if marker in f"/{posix}/" or posix.endswith(f"/{folder}") or posix.endswith(folder):
+            raise PermissionError(f"Writes to {folder} are forbidden: {path}")
 
 
 def is_protected_vault_rel(rel_path: str) -> bool:
     norm = (rel_path or "").replace("\\", "/").lstrip("/")
     if not norm:
         return False
-    if norm == "Важно" or norm.startswith("Важно/") or "/Важно/" in f"/{norm}/":
-        return True
+    for folder in _protected_folder_names():
+        if norm == folder or norm.startswith(f"{folder}/") or f"/{folder}/" in f"/{norm}/":
+            return True
     if norm.startswith("Экспорты"):
         return True
     if norm.startswith("Raw/скрины/"):
@@ -74,8 +74,13 @@ def assert_planner_vault_delete(rel_path: str) -> None:
     norm = rel_path.replace("\\", "/").lstrip("/")
     if not norm or norm.endswith("/"):
         raise PermissionError("delete requires a file path")
-    if norm == "Важно" or norm.startswith("Важно/") or "/Важно/" in f"/{norm}/":
-        raise PermissionError(f"delete forbidden in Важно: {rel_path}")
+    if is_protected_vault_rel(norm) and (
+        any(
+            norm == f or norm.startswith(f"{f}/") or f"/{f}/" in f"/{norm}/"
+            for f in _protected_folder_names()
+        )
+    ):
+        raise PermissionError(f"delete forbidden in protected folder: {rel_path}")
     if norm.startswith("Экспорты"):
         raise PermissionError(f"delete forbidden in Экспорты чатов: {rel_path}")
     if norm.startswith("Raw/_") and not norm.startswith("Raw/_machine/"):
