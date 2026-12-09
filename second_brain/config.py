@@ -953,6 +953,44 @@ def headroom_model_limit_default() -> int:
         return 200_000
 
 
+def context_summarize_enabled_default() -> bool:
+    return harness_flag(
+        "context_summarize_enabled",
+        env_names=("SECOND_BRAIN_CONTEXT_SUMMARIZE",),
+        default=True,
+    )
+
+
+def context_summarize_ratio_default() -> float:
+    raw = env("SECOND_BRAIN_CONTEXT_SUMMARIZE_RATIO")
+    if not raw:
+        raw = str(yaml_get("harness", "context_summarize_ratio", default=0.85) or 0.85)
+    try:
+        return min(0.98, max(0.50, float(raw)))
+    except ValueError:
+        return 0.85
+
+
+def context_summarize_protect_default() -> int:
+    raw = env("SECOND_BRAIN_CONTEXT_SUMMARIZE_PROTECT")
+    if not raw:
+        raw = str(yaml_get("harness", "context_summarize_protect_recent", default=6) or 6)
+    try:
+        return max(2, int(raw))
+    except ValueError:
+        return 6
+
+
+def context_summarize_max_tokens_default() -> int:
+    raw = env("SECOND_BRAIN_CONTEXT_SUMMARIZE_MAX_TOKENS")
+    if not raw:
+        raw = str(yaml_get("harness", "context_summarize_max_tokens", default=900) or 900)
+    try:
+        return max(256, min(4096, int(raw)))
+    except ValueError:
+        return 900
+
+
 def history_enabled_default() -> bool:
     return harness_flag("history_enabled", env_names=("SECOND_BRAIN_AGENT_HISTORY",), default=True)
 

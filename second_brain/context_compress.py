@@ -132,6 +132,180 @@ def headroom_mode() -> str:
     return config.headroom_mode_default()
 
 
+CONTEXT_SUMMARY_MARKER = "[Context summary]"
+_SUMMARIZE_SYSTEM = (
+    "You compress agent conversation history for a later model turn. "
+    "Output a dense bullet summary in the same language as the transcript. "
+    "Keep: goals, decisions, tool findings, file/note paths, errors, open TODOs. "
+    "Drop: raw dumps, repeated searches, boilerplate. "
+    "No preamble. Max ~40 bullets."
+)
+
+
+def _estimate_tokens(messages: list[dict[str, Any]]) -> int:
+    chars = 0
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            chars += len(c)
+        elif isinstance(c, list):
+            chars += sum(len(str(x)) for x in c)
+        tcs = m.get("tool_calls")
+        if tcs:
+            chars += len(str(tcs))
+    return max(1, chars // 4)
+
+
+def _format_openai_msg_for_summary(m: dict[str, Any], *, max_chars: int = 1200) -> str:
+    role = str(m.get("role") or "?")
+    content = m.get("content")
+    if not isinstance(content, str):
+        content = str(content or "")
+    content = content.strip()
+    if len(content) > max_chars:
+        content = content[: max_chars // 2] + "\n...\n" + content[-(max_chars // 2) :]
+    bits = [f"{role.upper()}: {content}" if content else f"{role.upper()}:"]
+    tcs = m.get("tool_calls")
+    if tcs:
+        names = []
+        for tc in tcs if isinstance(tcs, list) else []:
+            if isinstance(tc, dict):
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                names.append(str(tc.get("name") or fn.get("name") or "tool"))
+        if names:
+            bits.append("tools=" + ",".join(names[:8]))
+    return " | ".join(bits)
+
+
+def summarize_openai_prefix(
+    messages: list[dict[str, Any]],
+    *,
+    protect_recent: int | None = None,
+    model_limit: int | None = None,
+    summarize_model: str = "",
+    force: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Replace old turns with one summary message when context pressure is high.
+
+    OpenCode-style emergency summarization for overnight multi-step runs.
+    Intentionally busts KV prefix once — cheaper than context overflow death.
+    """
+    from . import config
+
+    if not messages:
+        return messages, False
+    if not force and not config.context_summarize_enabled_default():
+        return messages, False
+
+    limit = int(model_limit if model_limit is not None else headroom_model_limit())
+    ratio = config.context_summarize_ratio_default()
+    protect = max(
+        2,
+        int(
+            protect_recent
+            if protect_recent is not None
+            else config.context_summarize_protect_default()
+        ),
+    )
+    tokens = _estimate_tokens(messages)
+    if not force and tokens < int(limit * ratio):
+        return messages, False
+    if len(messages) <= protect + 1:
+        return messages, False
+
+    cutoff = max(0, len(messages) - protect)
+    old = messages[:cutoff]
+    recent = messages[cutoff:]
+    if len(old) < 2:
+        return messages, False
+
+    # Cap transcript fed to summarizer (~24k chars).
+    lines: list[str] = []
+    budget = 24_000
+    used = 0
+    for m in old:
+        if not isinstance(m, dict):
+            continue
+        line = _format_openai_msg_for_summary(m)
+        if used + len(line) > budget:
+            lines.append("...[earlier turns truncated for summarizer]...")
+            break
+        lines.append(line)
+        used += len(line) + 1
+    transcript = "\n".join(lines).strip()
+    if len(transcript) < 400:
+        return messages, False
+
+    mid = (summarize_model or config.decision_model() or config.default_model() or "").strip()
+    if not mid:
+        return messages, False
+
+    max_tok = config.context_summarize_max_tokens_default()
+    try:
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        from .llm import extract_message_text, make_chat_openai
+
+        llm = make_chat_openai(
+            mid,
+            thinking=False,
+            temperature=0.1,
+            max_tokens=max_tok,
+            timeout=min(180, config.provider_timeout_sec()),
+            max_retries=0,
+        )
+        resp = llm.invoke(
+            [
+                SystemMessage(content=_SUMMARIZE_SYSTEM),
+                HumanMessage(
+                    content=(
+                        f"Transcript ({len(old)} messages, ~{tokens} est. tokens, "
+                        f"limit={limit}):\n\n{transcript}"
+                    )
+                ),
+            ]
+        )
+        summary = (extract_message_text(resp, model=mid, phase="context-summarize", record_usage=True) or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[context-summarize] failed: %s", exc)
+        return messages, False
+
+    if len(summary) < 40:
+        log.warning("[context-summarize] empty/short summary — keep original")
+        return messages, False
+
+    body = (
+        f"{CONTEXT_SUMMARY_MARKER}\n"
+        f"Compressed {len(old)} earlier messages (~{tokens} tok est.) for context room.\n\n"
+        f"{summary}"
+    )
+    out = [{"role": "user", "content": body}, *recent]
+    log.info(
+        "[context-summarize] old=%s recent=%s est_tok=%s -> summary_chars=%s model=%s",
+        len(old),
+        len(recent),
+        tokens,
+        len(summary),
+        mid,
+    )
+    try:
+        from .mainw_forensics import log_event
+
+        log_event(
+            "context_summarize",
+            old=len(old),
+            recent=len(recent),
+            tokens_est=tokens,
+            summary_chars=len(summary),
+            model=mid,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return out, True
+
+
 def compress_openai_messages(
     messages: list[dict[str, Any]],
     *,
@@ -202,6 +376,28 @@ def compress_openai_messages(
             out = list(crush.messages or out)
             before = c_before or before
             after = c_after
+
+    # OpenCode-style LLM summary when still above pressure threshold (overnight saver).
+    pressure_tok = after if after > 0 else _estimate_tokens(out)
+    try:
+        from . import config as _cfg
+
+        ratio = _cfg.context_summarize_ratio_default()
+        sum_protect = max(protect, _cfg.context_summarize_protect_default())
+    except Exception:  # noqa: BLE001
+        ratio = 0.85
+        sum_protect = max(protect, 6)
+    if pressure_tok >= int(limit * ratio):
+        summarized, did = summarize_openai_prefix(
+            out,
+            protect_recent=sum_protect,
+            model_limit=limit,
+            summarize_model=mid if "inkling" not in mid.casefold() else "",
+        )
+        if did:
+            out = summarized
+            after = _estimate_tokens(out)
+            log.info("[context-summarize] post-compress est_tok=%s", after)
     return out, before, after
 
 
