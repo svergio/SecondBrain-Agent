@@ -25,13 +25,6 @@ python scripts/second_brainctl.py incoming-convert
 python scripts/second_brainctl.py audio-ingest
 ```
 
-Telegram-бот (черновики + голос через STT + `/ask`):
-
-```bash
-./scripts/telegram_bot_agent.sh
-# или: python scripts/second_brainctl.py telegram-loop
-```
-
 6. Небольшой батч курации Raw:
 
 ```bash
@@ -53,7 +46,6 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 | `status` / `monitor` | Локи, очереди, зонд LLM-endpoint |
 | `incoming-convert` | PDF/DOCX → markdown в Raw |
 | `audio-ingest` / `audio-loop` | Аудио из `Raw/incoming/` → STT → `Raw/inbox/` |
-| `telegram` / `telegram-loop` | Telegram: inbox + голос (STT) + `/ask` |
 | `curate-raw` | Decide + синтез заметок тематических разделов |
 | `vlm-ingest --path …` | Скриншот / картинка → Raw inbox |
 | `thought-batch` / `thought-write` | Глубокие заметки из Raw |

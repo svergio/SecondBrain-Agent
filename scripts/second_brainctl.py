@@ -69,7 +69,6 @@ from second_brain.pipelines.thought import (  # noqa: E402
     run_thought_write,
 )
 from second_brain.pipelines.audio_stt import run_audio_ingest, run_audio_loop  # noqa: E402
-from second_brain.pipelines.telegram_bot import run_telegram_loop, run_telegram_once  # noqa: E402
 from second_brain.pipelines.vlm_ingest import run_vlm_ingest  # noqa: E402
 from second_brain.pipelines.incoming_convert import convert_incoming  # noqa: E402
 from second_brain.pipelines.wiki import load_state as load_wiki_state  # noqa: E402
@@ -255,8 +254,6 @@ def main() -> int:
             "incoming-convert",
             "audio-ingest",
             "audio-loop",
-            "telegram",
-            "telegram-loop",
             "raw-drain",
             "vault-rag-reindex",
             "vault-rag-rebuild-vec",
@@ -882,31 +879,6 @@ def main() -> int:
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 2
-    if args.command == "telegram":
-        try:
-            result = run_telegram_once(
-                vault,
-                model=args.model if args.model != config.default_model() else "",
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(str(exc))
-            return 2
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0 if result.get("ok") else 2
-    if args.command == "telegram-loop":
-        try:
-            run_telegram_loop(
-                vault,
-                model=args.model if args.model != config.default_model() else "",
-                sleep_seconds=max(1, int(args.sleep_seconds or 2)),
-            )
-        except KeyboardInterrupt:
-            print(json.dumps({"ok": True, "stopped": True}))
-            return 0
-        except Exception as exc:  # noqa: BLE001
-            print(str(exc))
-            return 2
-        return 0
     import os
 
     full = bool(args.full) or os.environ.get("SECOND_BRAIN_FULL", "").strip().lower() in {

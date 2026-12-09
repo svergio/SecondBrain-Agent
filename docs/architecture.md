@@ -30,6 +30,10 @@ flowchart TB
 
 Конфиг загружается из `.env` + `config/second_brain.yaml` → `second_brain/config.py` → брокер, харнес и пайплайны.
 
+## Boundary
+
+Telegram принадлежит внешнему оркестратору (Clendarbot / reminders-bot): голос и reminders — на его стороне. SecondBrain — knowledge harness без long-poll бота; принимает уже текст или файлы через `query`, запись в `Raw/inbox/`, либо `audio-ingest`.
+
 ## Слои
 
 1. **CLI** — `scripts/second_brainctl.py`: белый список команд пайплайнов.
