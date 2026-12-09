@@ -131,6 +131,7 @@ pipelines:
       - obsidian_search
       - list_skills
       - load_skill
+      - transcribe_audio
   wiki_write:
     max_steps: 4
     max_tokens: 12288

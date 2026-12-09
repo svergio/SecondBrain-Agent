@@ -35,7 +35,8 @@ flowchart TB
 3. **ModelBroker** — маршрутизация по ролям `decision` / `tools` / `vision`; при `swap_manage_vram: true` — сериализация GPU-фаз и ротация весов.
 4. **Пайплайны** — curation, wiki, thought, VLM, incoming convert, hybrid-планировщик, promote/graph/hubs.
 5. **Vault I/O** — Obsidian Local REST для заметок; файловая система для `Raw/_machine` и `Wiki/_machine`.
-6. **Поиск** — `vault_rag`: гибридный индекс по тематическим разделам + Wiki + distilled Raw.
+6. **Поиск** — `vault_rag`: FTS5 + эмбеддинги (default brute-force cosine; опционально FAISS IVF с центроидами **e-means**).
+7. **Provider health** — при outage hybrid: burst-ретраи → dormant с редкими ping; классификация `internet_down` vs `models_unreachable` через 5 публичных хостов.
 
 ## ReAct-цикл тулов
 
