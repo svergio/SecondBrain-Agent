@@ -53,8 +53,9 @@ def judge_wiki_draft(
         "template_quality": {
             "type": "score",
             "instructions": (
-                f"How well does DRAFT match a Russian second-brain wiki page for kind={kind} "
-                f"named {name}, with the required headings?"
+                f"How well does DRAFT match a second-brain wiki page for kind={kind} "
+                f"named {name}, with the required headings "
+                f"(note language from locale pack)?"
             ),
             "criteria": TEMPLATE_LEVELS,
         },

@@ -143,13 +143,15 @@ platform: {platform}
 chat_id: {chat_id or "(none)"}
 chunk: {chunk_i + 1}/{chunk_n}
 
+Identify the exact technical domain, stack, and architectural concepts in CLEANED_CHAT first to prime domain experts, then distill standalone knowledge cards.
+
 CLEANED_CHAT:
 {chunk}
 """
     llm = make_chat_openai(
         model,
         temperature=0.2,
-        max_tokens=max_tokens,
+        max_tokens=config.pipeline_max_tokens("chat_distill", default=max_tokens or 1600),
         timeout=300,
         max_retries=1,
     )

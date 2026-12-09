@@ -27,8 +27,8 @@ models:
   tools: your-tools-model
   vision: your-vision-model
   coder: your-coder-model
-  # Speech-to-text via OpenAI-compatible /audio/transcriptions (Qwen-ASR, Whisper, …)
-  stt: Qwen3-ASR-1.7B-8bit
+  # Speech-to-text: GigaAM (https://github.com/salute-developers/GigaAM) or Whisper/Qwen via /audio/transcriptions
+  stt: v4_rnnt
   embeddings:
     backend: st
     model: sentence-transformers/all-MiniLM-L6-v2
@@ -39,9 +39,19 @@ models:
 
 # Optional: dedicated STT endpoint / language (secrets & vault stay in .env)
 audio:
-  # base_url: http://127.0.0.1:8000/v1
+  # openai | gigaam | auto — gigaam uses local salute-developers/GigaAM if installed
+  backend: auto
+  # base_url: http://127.0.0.1:8000/v1  # OpenAI-compatible GigaAM/Whisper server
   language: Russian
   # prompt: ""
+
+# Vault note / wiki body language (prompts stay English). Override: SECOND_BRAIN_NOTE_LANGUAGE=ru|en
+locale:
+  note_language: ru
+  keep_product_names_original: true
+
+maintain:
+  max_delete_batch: 50
 
 harness:
   headroom_enabled: true
@@ -52,89 +62,170 @@ harness:
 
 pipelines:
   curate_decide:
-    max_steps: 6
-    max_tokens: 3200
-    tools:
-      - vault_rag
-      - vault_grep
-      - obsidian_search
-      - obsidian_list
-      - obsidian_get
-      - calendar_now
-      - web_search
-      - fetch_url
-  curate_stage:
-    max_steps: 3
-    max_tokens: 400
-    tools:
-      - vault_rag
-      - vault_grep
-      - obsidian_search
-      - list_skills
-      - load_skill
-      - calendar_now
-  curate_write:
-    max_steps: 8
+    max_steps: 16
     max_tokens: 8192
     tools:
+      - sequentialthinking
       - vault_rag
       - vault_grep
-      - obsidian_get
       - obsidian_search
       - obsidian_list
+      - obsidian_get
       - list_skills
       - load_skill
       - calendar_now
+      - todowrite
+      - todoread
+  curate_stage:
+    max_steps: 32
+    max_tokens: 12288
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_search
+      - obsidian_get
+      - obsidian_list
       - web_search
       - fetch_url
       - scrape_site
+      - list_skills
+      - load_skill
+      - calendar_now
+      - vault_delete_safe
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
+  curate_write:
+    max_steps: 3
+    max_tokens: 24576
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_get
+      - obsidian_search
+      - obsidian_list
+      - list_skills
+      - load_skill
+      - calendar_now
       - vision_peek
       - transcribe_audio
       - delegate_to_inkling
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
   wiki_extract:
     max_steps: 8
-    max_tokens: 1200
+    max_tokens: 4096
     tools:
+      - sequentialthinking
       - vault_rag
       - vault_grep
       - obsidian_list
       - obsidian_get
       - obsidian_search
-  wiki_write:
-    max_steps: 8
-    max_tokens: 2000
-    tools:
-      - vault_rag
-      - vault_grep
-      - obsidian_get
-      - obsidian_search
-      - web_search
-      - fetch_url
-      - scrape_site
       - list_skills
       - load_skill
       - transcribe_audio
-  thought_write:
-    max_steps: 8
-    max_tokens: 4000
+  wiki_write:
+    max_steps: 4
+    max_tokens: 12288
     tools:
+      - sequentialthinking
       - vault_rag
       - vault_grep
       - obsidian_get
       - obsidian_search
       - obsidian_list
-      - web_search
-      - fetch_url
-      - scrape_site
+      - list_skills
+      - load_skill
+      - transcribe_audio
+      - delegate_to_inkling
+  thought_write:
+    max_steps: 4
+    max_tokens: 16384
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_get
+      - obsidian_search
+      - obsidian_list
       - vision_peek
       - transcribe_audio
       - list_skills
       - load_skill
       - calendar_now
-  hybrid_planner:
+      - delegate_to_inkling
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+  intake:
     max_steps: 10
-    max_tokens: 1400
-    tools: []
+    max_tokens: 8192
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_get
+      - obsidian_search
+      - obsidian_list
+      - obsidian_put
+      - obsidian_patch
+      - obsidian_append
+      - list_skills
+      - load_skill
+      - delegate_to_inkling
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
+  query:
+    max_steps: 16
+    max_tokens: 8192
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_get
+      - obsidian_search
+      - obsidian_list
+      - web_search
+      - fetch_url
+      - scrape_site
+      - list_skills
+      - load_skill
+      - calendar_now
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
+  hybrid_planner:
+    max_steps: 24
+    max_tokens: 4096
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_status
+      - obsidian_list
+      - obsidian_get
+      - obsidian_search
+      - calendar_now
+      - list_skills
+      - load_skill
+      - todowrite
+      - todoread
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
 
 vault:
   rag:

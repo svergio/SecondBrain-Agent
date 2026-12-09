@@ -89,14 +89,22 @@ models:
   tools: your-fast-model      # может совпадать с decision
   vision: your-vlm-model
   coder: your-coder-model
-  stt: Qwen3-ASR-1.7B-8bit   # или whisper-large-v3 / другая ASR на /audio/transcriptions
+  stt: v4_rnnt   # GigaAM (https://github.com/salute-developers/GigaAM); или whisper-large-v3 / Qwen3-ASR-…
   embeddings:
     backend: st
     model: sentence-transformers/all-MiniLM-L6-v2
 
 audio:
-  # base_url: http://127.0.0.1:8000/v1   # опционально; иначе LLM/VLM base
-  language: Russian
+  backend: auto   # openai | gigaam | auto
+  # base_url: http://127.0.0.1:8000/v1   # OpenAI-compatible GigaAM/Whisper server
+  language: Russian   # STT only — not vault note language
+
+locale:
+  note_language: ru   # ru | en — body language for wiki/thought/family notes
+  keep_product_names_original: true
+
+maintain:
+  max_delete_batch: 50
 
 vault:
   rag:
@@ -152,6 +160,20 @@ vault:
 `vault.families` — список **тематических разделов** (корневых папок). В терминах PARA это ближе к Areas / Resources, не к «семьям». Ключ `families` в YAML сохранён для совместимости с полем frontmatter `family:`.
 
 Подстройте `tools` и `max_steps` под свою задачу: меньше шагов — быстрее и дешевле; больше — глубже обход vault/web.
+
+### Locale (язык тел заметок)
+
+Промпты агентов — на английском. Язык **тела** wiki/thought/family-заметок задаётся отдельно:
+
+| Ключ / env | Значение |
+|---|---|
+| `locale.note_language` | `ru` (по умолчанию) или `en` |
+| `SECOND_BRAIN_NOTE_LANGUAGE` | то же, перекрывает YAML |
+| `locale/ru.yaml`, `locale/en.yaml` | обязательные `##` заголовки и короткая `note_language_instruction` |
+
+`audio.language` относится только к STT, не к vault.
+
+Maintain CLI (`maintain-revisions` / `restore` / `rollback` / `mass-delete` / `quarantine`): лимит пачки удалений — `maintain.max_delete_batch` или `SECOND_BRAIN_MAINTAIN_MAX_DELETE_BATCH`.
 
 ---
 

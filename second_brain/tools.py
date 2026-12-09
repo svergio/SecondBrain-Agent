@@ -42,15 +42,21 @@ def obsidian_request(
     content_type: str | None = None,
     accept: str = "application/json",
     timeout: int = 30,
+    headers: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     key = config.obsidian_api_key()
     if not key:
         raise RuntimeError("OBSIDIAN_API_KEY missing (and plugin data.json unavailable)")
     url = f"{config.obsidian_base()}{path}"
-    headers = {"Authorization": f"Bearer {key}", "Accept": accept}
+    req_headers: dict[str, str] = {"Authorization": f"Bearer {key}", "Accept": accept}
     if body is not None:
-        headers["Content-Type"] = content_type or "text/markdown"
-    req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
+        req_headers["Content-Type"] = content_type or "text/markdown"
+    if headers:
+        req_headers.update(headers)
+    if extra_headers:
+        req_headers.update(extra_headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method.upper())
     try:
         with urllib.request.urlopen(req, context=_SSL_INSECURE, timeout=timeout) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
@@ -83,9 +89,25 @@ def tool_read_file(path: str, offset: int | None = None, limit: int | None = Non
     return "\n".join(numbered) if numbered else "(empty)"
 
 
+def _vault_rel_if_non_machine(p: Path) -> str | None:
+    try:
+        vault = config.vault_root().resolve()
+        if p == vault or vault not in p.parents:
+            return None
+        rel = p.relative_to(vault).as_posix()
+        if "/_machine/" in f"/{rel}/" or rel.startswith("_machine/"):
+            return None
+        return rel
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def tool_write_file(path: str, content: str) -> str:
     p = resolve_path(path)
     assert_writable(p)
+    rel = _vault_rel_if_non_machine(p)
+    if rel is not None:
+        return tool_obsidian_put(rel, content)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     return f"wrote {p} ({len(content)} chars)"
@@ -101,6 +123,9 @@ def tool_edit_file(path: str, old_string: str, new_string: str, replace_all: boo
     if not replace_all and count > 1:
         raise ValueError(f"old_string found {count} times; set replace_all=true or make it unique")
     new_text = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
+    rel = _vault_rel_if_non_machine(p)
+    if rel is not None:
+        return tool_obsidian_put(rel, new_text)
     p.write_text(new_text, encoding="utf-8")
     return f"edited {p} replacements={count if replace_all else 1}"
 
@@ -552,6 +577,65 @@ def _scrapling_mcp_fetch(url: str, *, selector: str = "", max_chars: int = 8000)
     return (out or "")[:max_chars] or None
 
 
+def _best_effort_snapshot(rel: str, *, op: str, command: str) -> None:
+    try:
+        from . import revisions
+
+        revisions.snapshot_before_write(config.vault_root(), rel, op=op, command=command)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _best_effort_vault_rag_upsert(rel: str) -> None:
+    try:
+        from . import vault_rag
+
+        vault = config.vault_root()
+        local = vault / rel
+        if local.is_file():
+            vault_rag.upsert_path(vault, local, force=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _apply_heading_patch_fs(existing: str, operation: str, target_type: str, target: str, content: str) -> str:
+    op = (operation or "append").strip().lower()
+    ttype = (target_type or "heading").strip().lower()
+    tgt = (target or "").strip()
+    if ttype == "heading" and tgt:
+        heading_leaf = tgt.split("::")[-1].strip().lstrip("#").strip()
+        lines = existing.splitlines(keepends=True)
+        match_idx = -1
+        match_level = 0
+        for idx, line in enumerate(lines):
+            m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line.rstrip("\r\n"))
+            if m and m.group(2).strip().casefold() == heading_leaf.casefold():
+                match_idx = idx
+                match_level = len(m.group(1))
+                break
+        if match_idx >= 0:
+            end_idx = len(lines)
+            for idx in range(match_idx + 1, len(lines)):
+                m = re.match(r"^(#{1,6})\s+", lines[idx])
+                if m and len(m.group(1)) <= match_level:
+                    end_idx = idx
+                    break
+            patch_body = content if content.endswith("\n") else content + "\n"
+            if op == "replace":
+                new_lines = lines[: match_idx + 1] + ["\n", patch_body] + lines[end_idx:]
+            elif op == "prepend":
+                new_lines = lines[: match_idx + 1] + ["\n", patch_body] + lines[match_idx + 1 :]
+            else:
+                new_lines = lines[:end_idx] + (["\n"] if end_idx > match_idx + 1 else []) + [patch_body] + lines[end_idx:]
+            return "".join(new_lines)
+    if op == "prepend":
+        return content + ("\n" if not content.endswith("\n") else "") + existing
+    if op == "replace":
+        return content if content.endswith("\n") else content + "\n"
+    sep = "" if (not existing or existing.endswith("\n")) else "\n"
+    return existing + sep + content
+
+
 def tool_obsidian_append(path: str, content: str) -> str:
     rel = path.strip().lstrip("/")
     assert_obsidian_writable(rel)
@@ -564,13 +648,53 @@ def tool_obsidian_append(path: str, content: str) -> str:
             accept="application/json",
             timeout=6,
         )
+        _best_effort_vault_rag_upsert(rel)
         return f"appended http={status} path={rel} chars={len(content)} {body[:200]}"
     except Exception:  # noqa: BLE001
         _vault, target = _vault_fs_path(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         existing = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
         target.write_text(existing + content, encoding="utf-8")
+        _best_effort_vault_rag_upsert(rel)
         return f"appended http=200 path={rel} chars={len(content)} fs-fallback"
+
+
+def tool_obsidian_patch(
+    path: str,
+    operation: str = "append",
+    target_type: str = "heading",
+    target: str = "",
+    content: str = "",
+) -> str:
+    rel = path.strip().lstrip("/")
+    assert_obsidian_writable(rel)
+    _best_effort_snapshot(rel, op="patch", command="obsidian_patch")
+    op_norm = (operation or "append").strip().lower()
+    ttype_norm = (target_type or "heading").strip().lower()
+    try:
+        status, body = obsidian_request(
+            "PATCH",
+            f"/vault/{vault_url_path(rel)}",
+            body=content.encode("utf-8"),
+            content_type="text/markdown",
+            accept="application/json",
+            timeout=6,
+            headers={
+                "Operation": op_norm,
+                "Target-Type": ttype_norm,
+                "Target": urllib.parse.quote(target or "", safe=""),
+            },
+        )
+    except Exception:  # noqa: BLE001
+        _vault, fs_target = _vault_fs_path(rel)
+        fs_target.parent.mkdir(parents=True, exist_ok=True)
+        existing = fs_target.read_text(encoding="utf-8", errors="replace") if fs_target.is_file() else ""
+        updated = _apply_heading_patch_fs(existing, op_norm, ttype_norm, target, content)
+        fs_target.write_text(updated, encoding="utf-8")
+        status, body = 200, "fs-fallback"
+    if 200 <= int(status) < 300:
+        _best_effort_vault_rag_upsert(rel)
+    return f"patched http={status} path={rel} op={op_norm} target={target} chars={len(content)} {body[:200]}"
 
 
 def tool_vault_delete_safe(path: str) -> str:
@@ -578,21 +702,28 @@ def tool_vault_delete_safe(path: str) -> str:
     rel = path.strip().lstrip("/")
     assert_planner_vault_delete(rel)
     assert_obsidian_writable(rel)
-    vault = config.vault_root()
-    local = (vault / rel).resolve()
-    if vault.resolve() not in local.parents and local != vault.resolve():
-        raise PermissionError(f"path outside vault: {rel}")
+    _vault, local = _vault_fs_path(rel)
     if local.is_dir():
         raise PermissionError("vault_delete_safe: directories not supported")
-    if not local.exists():
-        return f"deleted: already missing path={rel}"
-    local.unlink()
-    return f"deleted path={rel}"
+    _best_effort_snapshot(rel, op="delete", command="vault_delete_safe")
+    try:
+        status, _body = obsidian_request(
+            "DELETE",
+            f"/vault/{vault_url_path(rel)}",
+            timeout=6,
+        )
+        return f"deleted http={status} path={rel}"
+    except Exception:  # noqa: BLE001
+        if not local.exists():
+            return f"deleted: already missing path={rel}"
+        local.unlink()
+        return f"deleted path={rel} fs-fallback"
 
 
 def tool_obsidian_put(path: str, content: str) -> str:
     rel = path.strip().lstrip("/")
     assert_obsidian_writable(rel)
+    _best_effort_snapshot(rel, op="overwrite", command="obsidian_put")
     try:
         status, body = obsidian_request(
             "PUT",
@@ -607,18 +738,270 @@ def tool_obsidian_put(path: str, content: str) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         status, body = 204, "fs-fallback"
-    # Best-effort incremental vault-rag upsert for curated paths.
     if 200 <= int(status) < 300:
-        try:
-            from . import vault_rag
-
-            vault = config.vault_root()
-            local = vault / rel
-            if local.is_file():
-                vault_rag.upsert_path(vault, local, force=True)
-        except Exception:  # noqa: BLE001
-            pass
+        _best_effort_vault_rag_upsert(rel)
     return f"wrote http={status} path={rel} chars={len(content)} {body[:200]}"
+
+
+def _todos_dir(vault: Path | None = None) -> Path:
+    root = Path(vault) if vault is not None else config.vault_root()
+    return root / "Raw" / "_machine" / "agent_todos"
+
+
+def _todo_path(scope: str, vault: Path | None = None) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "-", (scope or "global-tandem").strip()).strip("-._") or "global-tandem"
+    return _todos_dir(vault) / f"{safe[:120]}.json"
+
+
+def tool_todoread(scope: str = "global-tandem") -> str:
+    """Read the persistent agent todo board for this session/pipeline scope."""
+    path = _todo_path(scope)
+    if not path.is_file():
+        return f"# Todos ({scope})\n\n(empty)\n"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return f"TOOL_ERROR todos: {exc}"
+    todos = list(data.get("todos") or [])
+    lines = [f"# Todos ({scope})", ""]
+    for t in todos:
+        st = str(t.get("status") or "pending")
+        mark = {"completed": "[x]", "cancelled": "[-]", "in_progress": "[~]"}.get(st, "[ ]")
+        owner = str(t.get("owner") or "")
+        oid = str(t.get("id") or "")
+        content = str(t.get("content") or "")
+        lines.append(f"- {mark} {oid}: {content}" + (f" ({owner})" if owner else ""))
+    return "\n".join(lines) + "\n"
+
+
+def tool_todowrite(todos_json: str, scope: str = "global-tandem") -> str:
+    """Replace/update the todo board. Pass a JSON list of {id,content,status,owner}."""
+    raw = (todos_json or "").strip()
+    try:
+        payload = json.loads(raw) if raw.startswith("[") or raw.startswith("{") else json.loads(f"[{raw}]")
+    except json.JSONDecodeError as exc:
+        return f"TOOL_ERROR todowrite: invalid JSON ({exc})"
+    if isinstance(payload, dict) and "todos" in payload:
+        items = list(payload.get("todos") or [])
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return "TOOL_ERROR todowrite: expected JSON list of todos"
+    cleaned: list[dict[str, Any]] = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        cleaned.append(
+            {
+                "id": str(item.get("id") or f"t{i+1}"),
+                "content": str(item.get("content") or "").strip(),
+                "status": str(item.get("status") or "pending").strip().lower(),
+                "owner": str(item.get("owner") or "").strip().lower(),
+            }
+        )
+    path = _todo_path(scope)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"scope": scope, "todos": cleaned}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return tool_todoread(scope)
+
+
+def gc_agent_todos(vault: Path | None = None) -> dict[str, Any]:
+    """Prune completed/cancelled todos; keep pending/in_progress."""
+    root = _todos_dir(vault)
+    if not root.is_dir():
+        return {"ok": True, "pruned": 0}
+    pruned = 0
+    for path in root.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            todos = list(data.get("todos") or [])
+            active = [t for t in todos if str(t.get("status") or "") in {"pending", "in_progress"}]
+            done_n = len(todos) - len(active)
+            if done_n <= 0:
+                continue
+            data["todos"] = active
+            data["completed_pruned"] = int(data.get("completed_pruned") or 0) + done_n
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            pruned += done_n
+        except Exception:  # noqa: BLE001
+            continue
+    return {"ok": True, "pruned": pruned}
+
+
+def _mcp_http_call(
+    base_url: str,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    timeout: int = 60,
+) -> str:
+    """Streamable-HTTP MCP tools/call with initialize handshake."""
+    base = (base_url or "").rstrip("/")
+    if not base:
+        raise RuntimeError("mcp base_url required")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    session_id = ""
+
+    def _post(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        nonlocal session_id
+        body = json.dumps(payload).encode("utf-8")
+        req_headers = dict(headers)
+        if session_id:
+            req_headers["Mcp-Session-Id"] = session_id
+        req = urllib.request.Request(base, data=body, headers=req_headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_INSECURE) as resp:
+            sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or ""
+            if sid:
+                session_id = sid
+            raw = resp.read().decode("utf-8", errors="replace")
+        text = raw
+        if "data:" in raw:
+            parts = [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")]
+            if parts:
+                text = parts[-1]
+        try:
+            data = json.loads(text) if text.strip() else {}
+        except json.JSONDecodeError:
+            data = {"raw": text}
+        return data if isinstance(data, dict) else {"result": data}, session_id
+
+    _post(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "second-brain", "version": "1.0"},
+            },
+        }
+    )
+    try:
+        _post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    except Exception:  # noqa: BLE001
+        pass
+    data, _ = _post(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments or {}},
+        }
+    )
+    if data.get("error"):
+        return f"TOOL_ERROR mcp:{tool_name}: {json.dumps(data['error'], ensure_ascii=False)[:800]}"
+    result = data.get("result") if isinstance(data, dict) else data
+    if isinstance(result, dict):
+        content = result.get("content") or result.get("structuredContent") or result
+        if isinstance(content, list):
+            bits = []
+            for item in content:
+                if isinstance(item, dict) and item.get("text"):
+                    bits.append(str(item["text"]))
+                else:
+                    bits.append(json.dumps(item, ensure_ascii=False) if not isinstance(item, str) else item)
+            return "\n".join(bits)[:50_000]
+        if isinstance(content, str):
+            return content[:50_000]
+        return json.dumps(content, ensure_ascii=False)[:50_000]
+    return str(result)[:50_000]
+
+
+def _duckdb_url() -> str:
+    return (config.env("DUCKDB_MCP_URL", "http://127.0.0.1:4041/mcp") or "http://127.0.0.1:4041/mcp").rstrip("/")
+
+
+def _jupyter_url() -> str:
+    return (config.env("JUPYTER_MCP_URL", "http://127.0.0.1:4040/mcp") or "http://127.0.0.1:4040/mcp").rstrip("/")
+
+
+def _duckdb_local_fallback(sql: str) -> str:
+    try:
+        import duckdb  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        return f"TOOL_ERROR duckdb unavailable: {exc}"
+    db_path = config.env("DUCKDB_PATH", "") or str(config.vault_root() / "Raw" / "_machine" / "analytics.duckdb")
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(db_path)
+    try:
+        cur = con.execute(sql)
+        cols = [d[0] for d in (cur.description or [])]
+        rows = cur.fetchmany(200)
+        if not cols:
+            return f"ok rows={cur.rowcount if cur.rowcount is not None else 0}"
+        lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join("---" for _ in cols) + " |"]
+        for row in rows:
+            lines.append("| " + " | ".join(str(x) for x in row) + " |")
+        return "\n".join(lines)
+    finally:
+        con.close()
+
+
+def tool_duckdb_query(sql: str) -> str:
+    """Execute analytical SQL via duckdb-mcp (Excel replacement). Falls back to local duckdb."""
+    sql_s = (sql or "").strip()
+    if not sql_s:
+        raise ValueError("sql required")
+    try:
+        return _mcp_http_call(_duckdb_url(), "execute_query", {"sql": sql_s}, timeout=90)
+    except Exception as exc:  # noqa: BLE001
+        fb = _duckdb_local_fallback(sql_s)
+        if fb.startswith("TOOL_ERROR"):
+            return f"TOOL_ERROR duckdb_query mcp={exc}; fallback={fb}"
+        return f"(duckdb local fallback after mcp error: {exc})\n{fb}"
+
+
+def tool_duckdb_schema(action: str = "list_tables", table: str = "") -> str:
+    """Inspect analytics.duckdb schema via duckdb-mcp (list_tables / list_columns)."""
+    act = (action or "list_tables").strip().lower()
+    try:
+        if act == "list_columns":
+            return _mcp_http_call(
+                _duckdb_url(),
+                "list_columns",
+                {"table_name": (table or "").strip() or "main"},
+                timeout=60,
+            )
+        return _mcp_http_call(_duckdb_url(), "list_tables", {}, timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        if act == "list_columns" and table:
+            return _duckdb_local_fallback(f"DESCRIBE {table}")
+        return _duckdb_local_fallback("SHOW TABLES")
+
+
+def tool_jupyter_exec(code: str, timeout_sec: int = 30) -> str:
+    """Execute Python in jupyter-mcp kernel; falls back to local python -c."""
+    code_s = (code or "").strip()
+    if not code_s:
+        raise ValueError("code required")
+    timeout = max(5, min(int(timeout_sec or 30), 180))
+    try:
+        return _mcp_http_call(
+            _jupyter_url(),
+            "execute_code",
+            {"code": code_s, "timeout": timeout},
+            timeout=timeout + 15,
+        )
+    except Exception as exc:  # noqa: BLE001
+        try:
+            proc = subprocess.run(
+                ["python3", "-c", code_s],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=str(config.REPO_ROOT),
+            )
+            out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+            return f"(jupyter local fallback after mcp error: {exc})\n{out[:20_000]}"
+        except Exception as exc2:  # noqa: BLE001
+            return f"TOOL_ERROR jupyter_exec mcp={exc}; local={exc2}"
 
 
 def build_tools(
@@ -630,6 +1013,7 @@ def build_tools(
     broker: Any | None = None,
     enable_delegate: bool = False,
     parent_model: str = "",
+    session_id: str = "",
 ) -> list[Any]:
     def _wrap(name: str, fn: Callable[..., str]) -> Callable[..., str]:
         def inner(**kwargs: Any) -> str:
@@ -735,6 +1119,20 @@ def build_tools(
         return _wrap("obsidian_append", lambda **_: tool_obsidian_append(path, content))()
 
     @tool
+    def obsidian_patch(
+        path: str,
+        operation: str = "append",
+        target_type: str = "heading",
+        target: str = "",
+        content: str = "",
+    ) -> str:
+        """Patch a vault note under a heading/block/frontmatter via Obsidian MCP/REST (or FS fallback)."""
+        return _wrap(
+            "obsidian_patch",
+            lambda **_: tool_obsidian_patch(path, operation, target_type, target, content),
+        )()
+
+    @tool
     def obsidian_put(path: str, content: str) -> str:
         """Create/overwrite a vault note. Forbidden for Важно/."""
         return _wrap("obsidian_put", lambda **_: tool_obsidian_put(path, content))()
@@ -780,6 +1178,33 @@ def build_tools(
         """Load an agent SKILL.md (or references/<ref>) by name. Use before OFM/bases/canvas writes."""
         return _wrap("load_skill", lambda **_: tool_load_skill(name, ref))()
 
+    todo_scope = (session_id or "global-tandem").strip() or "global-tandem"
+
+    @tool
+    def todoread(scope: str = "") -> str:
+        """Read the persistent agent todo board (working plan across model rotations)."""
+        return _wrap("todoread", lambda **_: tool_todoread(scope or todo_scope))()
+
+    @tool
+    def todowrite(todos_json: str, scope: str = "") -> str:
+        """Create/update the todo board. Pass JSON list of {id,content,status,owner}."""
+        return _wrap("todowrite", lambda **_: tool_todowrite(todos_json, scope or todo_scope))()
+
+    @tool
+    def duckdb_query(sql: str) -> str:
+        """Run analytical SQL on analytics.duckdb (replaces Excel). Prefer for tables/aggregations."""
+        return _wrap("duckdb_query", lambda **_: tool_duckdb_query(sql))()
+
+    @tool
+    def duckdb_schema(action: str = "list_tables", table: str = "") -> str:
+        """Inspect DuckDB tables/columns (list_tables or list_columns)."""
+        return _wrap("duckdb_schema", lambda **_: tool_duckdb_schema(action, table))()
+
+    @tool
+    def jupyter_exec(code: str, timeout_sec: int = 30) -> str:
+        """Execute Python in the Jupyter kernel for exact math/scripts."""
+        return _wrap("jupyter_exec", lambda **_: tool_jupyter_exec(code, timeout_sec))()
+
     tools = [
         read_file,
         write_file,
@@ -799,11 +1224,17 @@ def build_tools(
         vault_grep,
         obsidian_search,
         obsidian_append,
+        obsidian_patch,
         obsidian_put,
         vault_delete_safe,
         sequentialthinking,
         list_skills,
         load_skill,
+        todoread,
+        todowrite,
+        duckdb_query,
+        duckdb_schema,
+        jupyter_exec,
     ]
 
     if enable_delegate and broker is not None:

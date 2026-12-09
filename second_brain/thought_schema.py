@@ -5,13 +5,18 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from . import config
 from .obsidian_format import parse_wikilink, strip_frontmatter
 from .thought_parse import URL_RE
 from .wiki_junk import JUNK_WIKI_EXACT, JUNK_WIKI_LEAVES, is_junk_wiki_path
 
 
-REQUIRED_H2 = ("## Задача", "## Вывод", "## Разбор", "## Ход", "## Источники")
-REQUIRED_H3 = ("### Заметки", "### Web")
+def _thought_headings(lang: str | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    return config.required_thought_headings(lang)
+
+
+# Default ru snapshot for importers/tests.
+REQUIRED_H2, REQUIRED_H3 = _thought_headings("ru")
 
 # Prompt template lines that local models copy into the note body.
 PROMPT_LEAK_MARKERS: tuple[str, ...] = (
@@ -134,11 +139,14 @@ def verify_thought_markdown(
     allowed_urls: list[str],
     required_links: list[str],
     max_junk_wiki: int = MAX_JUNK_WIKI,
+    lang: str | None = None,
 ) -> list[str]:
     problems: list[str] = []
     body = strip_frontmatter((text or "").strip()).strip()
     if not body:
         return ["empty"]
+    h2, h3 = _thought_headings(lang)
+    labels = config.thought_locale_labels(lang)
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
     first = lines[0] if lines else ""
     if not re.match(r"^#\s+\S", first) or first.startswith("##"):
@@ -150,13 +158,13 @@ def verify_thought_markdown(
     if len(junk_links) > max_junk_wiki:
         sample = ", ".join(junk_links[:6])
         problems.append(f"junk_wiki:{len(junk_links)}>{max_junk_wiki}:{sample}")
-    for heading in REQUIRED_H2:
+    for heading in h2:
         if heading not in lines:
             problems.append(f"missing:{heading}")
         elif len(_section(body, heading)) < 40:
             problems.append(f"thin:{heading}")
-    sources = _section(body, "## Источники")
-    for heading in REQUIRED_H3:
+    sources = _section(body, labels["sources_h2"])
+    for heading in h3:
         if heading not in sources and heading not in body:
             problems.append(f"missing:{heading}")
     if re.search(r"<grok:render\b", body, re.IGNORECASE):
@@ -180,9 +188,13 @@ def verify_thought_markdown(
 
 
 def is_thin_intake(text: str) -> bool:
-    return "## Кратко" in (text or "") and "## Суть" in (text or "")
-
-
-def is_full_thought(text: str) -> bool:
     body = text or ""
-    return "## Задача" in body and "## Разбор" in body
+    return ("## Кратко" in body and "## Суть" in body) or (
+        "## Summary" in body and "## Substance" in body
+    )
+
+
+def is_full_thought(text: str, *, lang: str | None = None) -> bool:
+    body = text or ""
+    labels = config.thought_locale_labels(lang)
+    return labels["task_h2"] in body and labels["analysis_h2"] in body

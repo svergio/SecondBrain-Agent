@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
 from ..obsidian_format import sanitize_obsidian_note
+from ..tools import tool_obsidian_put
 
 DEFAULT_FAMILY_PREFIXES = ("Work-Dev/", "Startups/", "Homelab/", "AI/", "AI-Lab/")
 
@@ -46,7 +48,15 @@ def run_notes_sanitize(
             continue
         entry = {"rel": rel, "chars_before": len(original), "chars_after": len(cleaned)}
         if apply:
-            path.write_text(cleaned if cleaned.endswith("\n") else cleaned + "\n", encoding="utf-8")
+            prev = os.environ.get("SECOND_BRAIN_VAULT")
+            os.environ["SECOND_BRAIN_VAULT"] = str(vault)
+            try:
+                tool_obsidian_put(rel, cleaned if cleaned.endswith("\n") else cleaned + "\n")
+            finally:
+                if prev is not None:
+                    os.environ["SECOND_BRAIN_VAULT"] = prev
+                else:
+                    os.environ.pop("SECOND_BRAIN_VAULT", None)
             entry["wrote"] = True
         else:
             entry["wrote"] = False

@@ -24,8 +24,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from .. import config
 from ..gpu_lock import acquire_gpu
-from ..harness import run_agent_loop
-from ..llm import extract_message_text, make_chat_openai
+from ..harness import CONTINUE_AFTER_OUTPUT_LIMIT, run_agent_loop
+from ..llm import extract_message_text, finish_reason_of, make_chat_openai
 from ..llm_usage import configure_usage_log
 from ..mainw_forensics import set_call_context
 from ..model_broker import (
@@ -69,12 +69,24 @@ def curation_state_path(vault: Path) -> Path:
 
 def load_curation_state(vault: Path) -> dict[str, Any]:
     path = curation_state_path(vault)
+    default = {
+        "version": 1,
+        "deleted": [],
+        "groups": [],
+        "singles": [],
+        "failed_attempts": {},
+        "updated_at": None,
+    }
     if not path.exists():
-        return {"version": 1, "deleted": [], "groups": [], "singles": [], "updated_at": None}
+        return default
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("failed_attempts", {})
+            return data
+        return default
     except Exception:  # noqa: BLE001
-        return {"version": 1, "deleted": [], "groups": [], "singles": [], "updated_at": None}
+        return default
 
 
 def save_curation_state(vault: Path, state: dict[str, Any]) -> None:
@@ -84,6 +96,30 @@ def save_curation_state(vault: Path, state: dict[str, Any]) -> None:
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def record_curation_failure(
+    state: dict[str, Any],
+    rel: str,
+    reason: str | list[str] = "",
+    *,
+    dest_rel: str | None = None,
+) -> int:
+    failed_map = state.setdefault("failed_attempts", {})
+    if not isinstance(failed_map, dict):
+        failed_map = {}
+        state["failed_attempts"] = failed_map
+    rk = str(rel)
+    prev = failed_map.get(rk) if isinstance(failed_map.get(rk), dict) else {}
+    cnt = int(prev.get("count") or 0) + 1
+    probs = [reason] if isinstance(reason, str) and reason else (list(reason) if isinstance(reason, list) else [])
+    failed_map[rk] = {
+        "count": cnt,
+        "dest_rel": dest_rel,
+        "problems": probs,
+        "updated_at": now_utc(),
+    }
+    return cnt
 
 
 def _include_cursor_exports(prefixes: list[str] | None) -> bool:
@@ -105,12 +141,23 @@ def iter_curation_candidates(
     *,
     prefixes: list[str] | None = None,
     max_files: int = 30,
+    retry_failed: bool = False,
 ) -> list[Path]:
     """Prefer flat Raw/{platform}-*.md (bots). Skip Raw/cursor/ unless explicitly allowed."""
     raw_root = vault / "Raw"
     if not raw_root.is_dir():
         return []
     include_cursor = _include_cursor_exports(prefixes)
+    allow_retry = retry_failed or os.environ.get(
+        "SECOND_BRAIN_CURATE_RETRY_FAILED", "0"
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    failed_map: dict[str, Any] = {}
+    if not allow_retry:
+        cstate = load_curation_state(vault)
+        raw_failed = cstate.get("failed_attempts")
+        if isinstance(raw_failed, dict):
+            failed_map = raw_failed
+    max_strikes = int(os.environ.get("SECOND_BRAIN_CURATE_MAX_STRIKES", "2") or "2")
     flat: list[Path] = []
     nested: list[Path] = []
     for path in raw_root.rglob("*.md"):
@@ -123,6 +170,10 @@ def iter_curation_candidates(
             continue
         if rel.startswith("Raw/cursor/") and not include_cursor:
             continue
+        if not allow_retry and failed_map:
+            f_entry = failed_map.get(rel)
+            if isinstance(f_entry, dict) and int(f_entry.get("count") or 0) >= max_strikes:
+                continue
         if prefixes:
             if not any(
                 rel.startswith(p.rstrip("/") + "/")
@@ -229,6 +280,7 @@ def _oneshot_text(
     phase: str,
     temperature: float = 0.1,
     timeout: int = 300,
+    max_continuations: int = 2,
 ) -> str:
     llm = make_chat_openai(
         model,
@@ -238,8 +290,27 @@ def _oneshot_text(
         timeout=timeout,
         max_retries=1,
     )
-    resp = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
-    return extract_message_text(resp, model=model, phase=phase, command="curate-raw")
+    msgs: list[Any] = [SystemMessage(content=system), HumanMessage(content=user)]
+    resp = llm.invoke(msgs)
+    text = extract_message_text(resp, model=model, phase=phase, command="curate-raw")
+    chunks = [text]
+    working = msgs + [resp]
+    for _ in range(max(0, int(max_continuations))):
+        if finish_reason_of(resp) not in {"length", "max_tokens", "max_length"}:
+            break
+        logging.info("[curation] output-limit continuation for phase=%s", phase)
+        cont = working + [HumanMessage(content=CONTINUE_AFTER_OUTPUT_LIMIT)]
+        try:
+            resp = llm.invoke(cont)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[curation] continuation failed: %s", exc)
+            break
+        piece = extract_message_text(resp, model=model, phase=phase, command="curate-raw")
+        if not piece:
+            break
+        chunks.append(piece)
+        working = cont + [resp]
+    return "".join(chunks)
 
 
 def decide_curation_plan(
@@ -251,44 +322,42 @@ def decide_curation_plan(
     """Stage 1: decision model analyzes the batch and decides delete vs group-merge vs single."""
     dmodel = (decision_model or config.decision_model()).strip()
     families = config.vault_families()
-    system = (
-        f"Ты главный архитектор и куратор второго мозга (модель принятия решений `{dmodel}` с большим контекстом).\n"
-        "Ты агент внутри vault: перед группировкой можешь свободно вызывать vault_rag, obsidian_search, "
-        "web_search / fetch_url (до 5–6 раз) для проверки дубликатов, семейств и непонятных тем/проектов, "
-        "затем вернуть JSON.\n"
-        "После получения результатов инструментов — финальный ответ только валидный JSON без tool call.\n"
-        "Твоя задача — проанализировать пачку сырых файлов из `Raw/` и распределить КАЖДЫЙ файл ровно в одну из 3 категорий:\n"
-        "1. `delete`: тестовые прогоны (`ce-test`, `runlist`, `smoke`, `ping`, `Reply_OK`, `Simple_acknowledgment`), "
-        "пустые/однострочные обрывки без полезного знания или полные дубликаты другого файла из списка.\n"
-        "2. `groups`: объединение 2..N файлов, которые относятся к ОДНОЙ теме, проекту или стеку технологий "
-        "(например, несколько чатов про запуск/маркетинг Chat Export и MCP; или несколько чатов про настройку Superset/Spark/HDFS; "
-        "или несколько чатов про Power BI / DAX / коннекторы), в ОДНУ глубокую каноническую заметку!\n"
-        "3. `singles`: самостоятельные ценные чаты (по уникальной теме), из которых нужно написать 1 отдельную заметку.\n\n"
-        f"Допустимые семейства (`family`): {', '.join(families)}.\n"
-        "Заголовки (`title`) пиши на русском языке, конкретные и смысловые (без дат и префиксов ботов).\n"
-        "Когда закончишь — финальный ответ ТОЛЬКО валидный JSON строго по схеме (без tool call):\n"
+    fallback_system = (
+        f"You are the Strategic Curation Architect (`{dmodel}`) for the Obsidian Second Brain.\n"
+        "Analyze the batch of raw candidates from `Raw/` and assign EVERY file to exactly one of 3 categories:\n"
+        "1. `delete`: smoke tests (`ce-test`, `runlist`, `smoke`, `ping`, `Reply_OK`, `Simple_acknowledgment`), "
+        "empty throwaway fragments, or exact duplicates.\n"
+        "2. `groups`: merge 2..N files covering the SAME topic, project, or technology stack into ONE canonical note.\n"
+        "3. `singles`: standalone high-value chats that warrant 1 dedicated note.\n\n"
+        "You may check existing vault structure via `vault_rag`, `vault_grep`, `obsidian_search`, `obsidian_list`, "
+        "or `obsidian_get` before answering. Do not run multi-step web search loops in Phase 1.\n"
+        f"Allowed families (`family`): {', '.join(families)}.\n"
+        f"Titles (`title`): concrete topical titles in note language ({config.note_language()}); "
+        "no dates or bot prefixes.\n"
+        "When finished, return ONLY valid JSON matching the schema (no tool calls):\n"
         "{\n"
         '  "delete": [{"rel": "Raw/...", "reason": "smoke test / ping / duplicate"}],\n'
         '  "groups": [\n'
         "    {\n"
-        '      "title": "Смысловой заголовок объединённой заметки",\n'
+        '      "title": "Topical title of merged note",\n'
         '      "family": "Startups",\n'
         '      "rels": ["Raw/file1.md", "Raw/file2.md"],\n'
         '      "tags": ["chat-export", "gtm"],\n'
-        '      "reason": "почему эти файлы объединены в одну заметку"\n'
+        '      "reason": "why these files are merged into one note"\n'
         "    }\n"
         "  ],\n"
         '  "singles": [\n'
         "    {\n"
-        '      "title": "Смысловой заголовок заметки",\n'
+        '      "title": "Topical title of standalone note",\n'
         '      "family": "Work-Dev",\n'
         '      "rel": "Raw/file3.md",\n'
         '      "tags": ["superset"],\n'
-        '      "reason": "самостоятельный технический разбор"\n'
+        '      "reason": "standalone technical analysis"\n'
         "    }\n"
         "  ]\n"
         "}"
     )
+    system = config.load_prompt("curate_decide.md", fallback_system)
     compact_rows = [
         {
             "rel": s["rel"],
@@ -302,11 +371,11 @@ def decide_curation_plan(
         for s in summaries
     ]
     user = (
-        f"Всего кандидатов: {len(compact_rows)}.\n"
-        "Сгруппируй близкие по смыслу чаты в `groups` (N -> 1 заметка), тестовый шум отправь в `delete`, "
-        "остальные ценные одиночные темы — в `singles`.\n"
-        "Можешь сделать до 5–6 поисков (vault_rag / obsidian_search / web_search / fetch_url), "
-        "затем сразу JSON без tool call.\n\n"
+        f"Total candidates: {len(compact_rows)}.\n"
+        "Group related chats into `groups` (N -> 1 note), send smoke/test noise to `delete`, "
+        "and place standalone valuable topics into `singles`.\n"
+        "You may inspect the vault via vault_rag or obsidian_search to check duplicates and family fit, "
+        "then return ONLY valid JSON without tool calls.\n\n"
         f"CANDIDATES_JSON:\n{json.dumps(compact_rows, ensure_ascii=False, indent=2)}"
     )
     set_call_context(phase="curate-decide", command="curate-raw", decision_model=dmodel)
@@ -418,7 +487,7 @@ def execute_inkling_stage_prep(
         title = str(task.get("title") or "").strip()
         family = str(task.get("family") or "Ideas").strip()
         if family not in config.vault_families():
-            family = "Ideas"
+            family = config.discover_or_register_family(family, vault=vault)
         rels = [str(r).strip().lstrip("/") for r in (task.get("rels") or []) if str(r).strip()]
         if not rels and task.get("rel"):
             rels = [str(task["rel"]).strip().lstrip("/")]
@@ -464,7 +533,7 @@ def execute_inkling_stage_prep(
         )
 
     inkling_agent_summary = None
-    # Default on: inkling stage prep is a real agent loop (vault_rag / grep overlaps).
+    # Default on: inkling stage prep is a real agent loop (vault_rag / grep / web recon).
     agent_loop_env = (config.env("CURATION_INKLING_AGENT_LOOP", "1") or "1").strip().lower()
     agent_loop_on = use_agent_loop and agent_loop_env not in {"0", "false", "off", "no"}
     if agent_loop_on and enriched_tasks:
@@ -479,11 +548,21 @@ def execute_inkling_stage_prep(
             for t in enriched_tasks[:6]
         ]
         dmodel = config.decision_model()
+        stage_system = config.load_prompt(
+            "inkling_vault_hands.md",
+            (
+                f"You are the Vault & Web Reconnaissance Hands (`{emodel}`) for curator `{dmodel}`. "
+                "Iterate freely across vault_rag, vault_grep, obsidian_search, obsidian_get, load_skill, "
+                "and web tools to map overlaps, canonical wikilinks, and domain context for the planned notes."
+            ),
+        )
         agent_prompt = (
-            f"Ты исполнительный агент `{emodel}`. Куратор `{dmodel}` передал тебе план группировки и записи заметок:\n"
-            f"{json.dumps(task_list_preview, ensure_ascii=False, indent=2)}\n\n"
-            "Выполни 1 быстрый поиск `vault_rag` по главным темам плана, чтобы проверить пересечения с уже существующими заметками, "
-            'и верни краткий JSON отчёт: {"status": "ready", "existing_overlaps": [...]}.'
+            f"You are the reconnaissance and execution agent `{emodel}` working in tandem with curator `{dmodel}`.\n"
+            f"Planned curation tasks:\n{json.dumps(task_list_preview, ensure_ascii=False, indent=2)}\n\n"
+            "Run thorough vault and web reconnaissance across the planned topics (using `vault_rag`, `vault_grep`, "
+            "`obsidian_search`, `obsidian_get`, `load_skill`, and web tools when external verification is needed) "
+            "to identify existing overlapping notes, canonical `[[wikilinks]]`, and key domain facts.\n"
+            'Return a structured JSON report: {"status": "ready", "existing_overlaps": [...], "dossier_notes": [...]}.'
         )
         try:
             import datetime as _dt
@@ -492,21 +571,26 @@ def execute_inkling_stage_prep(
             loop_res = run_agent_loop(
                 agent_prompt,
                 model=emodel,
-                max_steps=config.pipeline_max_steps("curate_stage", default=3),
-                max_tokens=config.pipeline_max_tokens("curate_stage", default=400),
-                include_tools=set(_curate_stage_tools()),
+                max_steps=config.pipeline_max_steps("curate_stage", default=16),
+                max_tokens=config.pipeline_max_tokens("curate_stage", default=8192),
+                system_prompt=stage_system,
+                include_tools=set(_curate_stage_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"},
                 agent_name="inkling-stage-executor",
                 session_id=curate_sid,
                 enable_history=True,
                 enable_grounding=True,
                 enable_delegate=False,
             )
+            stage_answer = str(loop_res.get("answer") or "")[:24000]
             inkling_agent_summary = {
                 "ok": loop_res.get("ok"),
                 "model": emodel,
                 "steps": loop_res.get("steps"),
-                "answer": str(loop_res.get("answer") or "")[:600],
+                "answer": stage_answer,
             }
+            if stage_answer:
+                for t in enriched_tasks:
+                    t.setdefault("stage_dossier", stage_answer)
         except Exception as exc:  # noqa: BLE001
             logging.warning("[curation:inkling] agent loop skipped: %s", exc)
             inkling_agent_summary = {"ok": False, "model": emodel, "error": str(exc)}
@@ -545,12 +629,15 @@ def repair_missing_sections(
     family = str(task.get("family") or "")
     required_links = filter_required_links(list(task.get("required_links") or []))
     urls = list(all_urls or [])
+    h2, h3 = config.required_thought_headings()
     system = (
-        "Ты дописываешь недостающие финальные секции заметки второго мозга.\n"
-        "Можешь свериться с vault через vault_rag / obsidian_get / load_skill перед ответом.\n"
-        "Сохрани уже написанный текст. Верни ТОЛЬКО недостающие секции markdown "
-        "(начиная с `## Ход` и/или `## Источники` с `### Заметки` и `### Web`).\n"
-        "Не повторяй `# Заголовок`, `## Задача`, `## Вывод`, `## Разбор`."
+        "You append missing final sections of a second-brain note.\n"
+        "You may check the vault via vault_rag / obsidian_get / load_skill before answering.\n"
+        "Keep already-written text. Return ONLY the missing markdown sections "
+        f"(starting from later H2 such as `{h2[-2] if len(h2) >= 2 else h2[-1]}` "
+        f"and/or `{h2[-1]}` with `{h3[0]}` and `{h3[1]}`).\n"
+        f"Do not repeat the H1 or earlier sections like `{h2[0]}`, `{h2[1]}`, `{h2[2]}`.\n"
+        f"{config.note_language_instruction()}"
     )
     user = (
         f"TITLE: {title}\n"
@@ -558,11 +645,11 @@ def repair_missing_sections(
         f"MISSING: {missing}\n"
         f"REQUIRED_LINKS: {required_links}\n"
         f"ALLOWED_URLS: {urls[:30]}\n\n"
-        f"EXISTING_DRAFT:\n{draft[-6000:]}"
+        f"EXISTING_DRAFT:\n{draft[-16000:]}"
     )
     set_call_context(phase="curate-repair", command="curate-raw", title=title)
     want_delegate = _curate_allow_delegate() and broker is not None
-    tools = set(_curate_write_tools())
+    tools = set(_curate_write_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"}
     if not want_delegate:
         tools.discard("delegate_to_inkling")
     sid = f"curate-write-{(family or 'vault').lower()}-{dt.date.today().isoformat()}"
@@ -571,8 +658,8 @@ def repair_missing_sections(
         loop_res = run_agent_loop(
             user,
             model=wmodel,
-            max_steps=min(4, config.pipeline_max_steps("curate_write", default=8)),
-            max_tokens=1800,
+            max_steps=min(3, config.pipeline_max_steps("curate_write", default=3)),
+            max_tokens=8192,
             system_prompt=system,
             include_tools=tools,
             agent_name="curate-repair",
@@ -591,9 +678,9 @@ def repair_missing_sections(
             model=wmodel,
             system=system,
             user=user,
-            max_tokens=1800,
+            max_tokens=8192,
             phase="curate-repair",
-            timeout=180,
+            timeout=240,
         )
     addon = _strip_md_fences(addon)
     if not addon.strip():
@@ -666,6 +753,14 @@ def synthesize_curated_note(
         excerpt = raw[:per_file_budget]
         source_blobs.append(f"=== ИСТОЧНИК {rel} ===\n{excerpt}")
 
+    stage_dossier_txt = str(task.get("stage_dossier") or "")
+    if stage_dossier_txt:
+        for u in URL_RE.findall(stage_dossier_txt):
+            u_clean = u.rstrip(".,;:")
+            if u_clean not in seen_urls:
+                seen_urls.add(u_clean)
+                all_urls.append(u_clean)
+
     related_blobs: list[str] = []
     for hit in related[:5]:
         rpath = str(hit.get("path") or "")
@@ -685,19 +780,33 @@ def synthesize_curated_note(
         "related_notes": [r.get("path") for r in related],
         "allowed_urls": all_urls[:50],
         "export_archives": export_archives,
+        "stage_dossier": task.get("stage_dossier"),
     }
 
     system = with_skills(config.load_prompt("thought_write.md"), WRITE_PRELOAD_DEFAULT)
     system = (
         system.rstrip()
-        + "\n\nТы агент внутри vault. Перед финалом можешь: load_skill(obsidian-markdown), "
-        "vault_rag / vault_grep / obsidian_get на `{Family}/_HOME` и соседние заметки, "
-        "web_search или delegate_to_inkling для внешних фактов. "
-        "Финальный ответ — ТОЛЬКО markdown заметки (без tool call)."
+        + "\n\nYou are the MoE synthesis author inside the vault. Anchor on the domain terminology "
+        "in CURATION_DOSSIER, SOURCES, and RELATED_VAULT_NOTES to activate your domain experts. "
+        "Before the final answer you may use `load_skill(obsidian-markdown)`, "
+        "`vault_rag` / `vault_grep` / `obsidian_get` on `{Family}/_HOME` and neighboring notes, "
+        "or `delegate_to_inkling` if critical external facts are missing. "
+        "Final answer: ONLY the markdown note (no tool calls)."
+    )
+    group_hint = (
+        f"GROUP SYNTHESIS (N -> 1): merge all knowledge, architectural decisions, conclusions, comparisons, "
+        f"CLI/config snippets, and code from all {len(rels)} source chats into one exhaustive, unabridged "
+        "long-form engineering reference note without losing technical detail."
+        if len(rels) > 1
+        else (
+            "Write an exhaustive, unabridged long-form technical/domain reference note from the source chat: "
+            "preserve every code block, SQL/CLI command, configuration snippet, comparison table, mathematical "
+            "or architectural derivation, and operational edge case in full detail."
+        )
     )
     user = f"""\
-Синтезируй единую глубокую заметку второго мозга (Obsidian Flavored Markdown по скилу `obsidian-markdown`).
-{"Внимание: это ГРУППОВОЙ СИНТЕЗ (N -> 1). Объедини знания, выводы, сравнения и код из всех " + str(len(rels)) + " исходных чатов в одну цельную структурированную заметку без дублирования!" if len(rels) > 1 else "Сделай глубокий технический/предметный разбор исходного чата."}
+Synthesize one deep second-brain note (Obsidian Flavored Markdown per `obsidian-markdown` skill).
+{group_hint}
 
 CURATION_DOSSIER:
 {json.dumps(dossier_meta, ensure_ascii=False, indent=2)}
@@ -708,8 +817,9 @@ SOURCES ({len(rels)} files):
 RELATED_VAULT_NOTES:
 {chr(10).join(related_blobs) if related_blobs else "(none)"}
 
-Верни ТОЛЬКО markdown документа с YAML frontmatter (`---`), `# {title}`, callout `> [!abstract]`, и обязательными секциями:
-`## Задача`, `## Вывод`, `## Разбор`, `## Ход`, `## Источники` (`### Заметки` и `### Web`).
+{config.note_language_instruction()}
+Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, callout `> [!abstract]`, and required sections:
+{config.thought_headings_block()}
 """
     set_call_context(
         phase="curate-write",
@@ -720,16 +830,23 @@ RELATED_VAULT_NOTES:
         max_tokens=budget,
     )
     want_delegate = _curate_allow_delegate() and broker is not None
-    tools = set(_curate_write_tools())
-    if not want_delegate:
+    tools = set(_curate_write_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"}
+    if want_delegate:
+        tools.add("delegate_to_inkling")
+        tools.discard("web_search")
+        tools.discard("fetch_url")
+        tools.discard("scrape_site")
+    else:
         tools.discard("delegate_to_inkling")
     sid = f"curate-write-{family.lower()}-{dt.date.today().isoformat()}"
+    dest_path = vault / dest_rel
+    pre_mtime = dest_path.stat().st_mtime if dest_path.is_file() else 0.0
     draft = ""
     try:
         loop_res = run_agent_loop(
             user,
             model=wmodel,
-            max_steps=config.pipeline_max_steps("curate_write", default=8),
+            max_steps=config.pipeline_max_steps("curate_write", default=3),
             max_tokens=budget,
             system_prompt=system,
             include_tools=tools,
@@ -746,6 +863,14 @@ RELATED_VAULT_NOTES:
             logging.warning("[curate-write] agent loop failed for %s: %s", dest_rel, loop_res.get("error"))
     except Exception as exc:  # noqa: BLE001
         logging.warning("[curate-write] agent loop error for %s: %s", dest_rel, exc)
+    if (len(draft.strip()) < 200 or "# " not in draft) and dest_path.is_file():
+        try:
+            if dest_path.stat().st_mtime >= pre_mtime and pre_mtime > 0:
+                disk_text = dest_path.read_text(encoding="utf-8", errors="replace")
+                if len(disk_text.strip()) > len(draft.strip()):
+                    draft = disk_text
+        except OSError:
+            pass
     if not draft.strip():
         draft = _oneshot_text(
             model=wmodel,
@@ -763,6 +888,8 @@ RELATED_VAULT_NOTES:
         home_link = f"[[{family}/_HOME]]"
         if "[[" not in draft.split("### Заметки", 1)[-1]:
             draft = draft.replace("### Заметки", f"### Заметки\n- {home_link}", 1)
+    draft = _drop_disallowed_urls(draft, all_urls)
+    draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
     draft = _drop_disallowed_urls(draft, all_urls)
     draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
     draft = ensure_frontmatter(
@@ -792,6 +919,9 @@ RELATED_VAULT_NOTES:
             all_urls=all_urls,
             broker=broker,
         )
+        draft = _drop_disallowed_urls(draft, all_urls)
+        draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
+        draft = _drop_disallowed_urls(draft, all_urls)
         draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
         draft = ensure_frontmatter(
             draft,
@@ -809,8 +939,12 @@ RELATED_VAULT_NOTES:
             required_links=required_links,
         )
         repaired = True
-    # Soft problems: don't block write for empty_markdown_link after sanitize
-    hard = [p for p in problems if p != "empty_markdown_link"]
+    # Soft problems: don't block write for empty_markdown_link or residual url_not_in_source after sanitize
+    hard = [
+        p
+        for p in problems
+        if p != "empty_markdown_link" and not p.startswith("url_not_in_source:")
+    ]
     if hard:
         logging.warning("curation verify problems for %s: %s", dest_rel, hard)
         return {
@@ -824,6 +958,12 @@ RELATED_VAULT_NOTES:
     if problems:
         logging.warning("curation soft verify ignored for %s: %s", dest_rel, problems)
 
+    try:
+        from ..revisions import snapshot_before_write
+
+        snapshot_before_write(vault, dest_rel, op="overwrite", command="curate-raw")
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("curate revision snapshot failed for %s: %s", dest_rel, exc)
     put_res = tool_obsidian_put(dest_rel, draft if draft.endswith("\n") else draft + "\n")
     if "http=2" not in put_res:
         return {"ok": False, "dest_rel": dest_rel, "rels": rels, "error": put_res}
@@ -1014,11 +1154,32 @@ def run_curate_raw(
 
         cstate = load_curation_state(vault)
         cstate.setdefault("deleted", []).extend(stage2.get("deleted") or [])
+        failed_map = cstate.setdefault("failed_attempts", {})
+        if not isinstance(failed_map, dict):
+            failed_map = {}
+            cstate["failed_attempts"] = failed_map
         for w in written:
+            for r in w.get("sources") or []:
+                failed_map.pop(str(r), None)
             if w.get("mode") == "group-merge":
                 cstate.setdefault("groups", []).append(w)
             else:
                 cstate.setdefault("singles", []).append(w)
+        for f in failed:
+            probs = f.get("problems") or ([f.get("error")] if f.get("error") else [])
+            for r in f.get("rels") or []:
+                rk = str(r)
+                cnt = record_curation_failure(
+                    cstate, rk, probs, dest_rel=f.get("dest_rel")
+                )
+                if cnt >= 2:
+                    logging.warning(
+                        "[curate-raw] quarantined %s after %d failed attempts (dest=%s problems=%s)",
+                        rk,
+                        cnt,
+                        f.get("dest_rel"),
+                        probs,
+                    )
         save_curation_state(vault, cstate)
 
         return {

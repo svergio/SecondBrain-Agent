@@ -221,6 +221,7 @@ def test_obsidian_skills_frontmatter_and_roles() -> None:
         note_type="thought",
     )
     assert with_fm.startswith("---\n")
+    assert "evidence" in with_fm or "conclusion" in with_fm
     clean_body = strip_frontmatter(with_fm)
     assert clean_body.startswith("# Заголовок заметки")
     assert verify_thought_markdown(
@@ -247,6 +248,8 @@ def test_skills_loader_and_harness_tools() -> None:
     skills = discover_skills()
     names = {s["name"] for s in skills}
     assert "obsidian-markdown" in names
+    assert "duckdb-analytics" in names
+    assert "jupyter-python" in names
     assert "obsidian-bases" in names
     assert "json-canvas" in names
     body = load_skill("obsidian-markdown", max_chars=4000)
@@ -274,11 +277,14 @@ def test_parse_wikilink_table_escape_and_sanitize() -> None:
 
     dirty = (
         "# Note\n\n"
-        "Path /tmp/SecondBrainVault/Homelab/X.md\n"
+        "Path /tmp/SecondBrainVault/Homelab/Node.md\n"
+        "Local /Users/alice/secret/file.txt and /home/bob/data.json\n"
+        "URL https://docs.stackable.tech/home/stable/kubernetes/index.html\n"
+        "URL2 https://example.com/Users/guide/setup.html\n"
         "Typo Bibloiteka vault\n"
         "- https://claude.ai/chat/abc-123\n"
         "- [empty]()\n"
-        "| Col |\n| --- |\n| [[Homelab/X|Y]] |\n"
+        "| Col |\n| --- |\n| [[Homelab/Node|Y]] |\n"
         "See [[Homelab/Self]] and [[Homelab/Other]].\n"
     )
     clean = sanitize_obsidian_note(
@@ -290,11 +296,15 @@ def test_parse_wikilink_table_escape_and_sanitize() -> None:
     assert "Библиотека" in clean or "vault" in clean
     assert "claude.ai/chat" not in clean
     assert "[empty]()" not in clean
-    assert r"[[Homelab/X\|Y]]" in clean
+    # Leaf names with len<=2 are junk-stripped; use a real note leaf here.
+    assert r"[[Homelab/Node\|Y]]" in clean
     assert "[[Homelab/Self]]" not in clean
     assert "[[Homelab/Other]]" in clean
-    assert "Homelab/X.md" in clean
-    assert "/Users/" not in clean
+    assert "Homelab/Node.md" in clean
+    assert "/Users/alice" not in clean
+    assert "/home/bob" not in clean
+    assert "https://docs.stackable.tech/home/stable/kubernetes/index.html" in clean
+    assert "https://example.com/Users/guide/setup.html" in clean
 
 
 if __name__ == "__main__":

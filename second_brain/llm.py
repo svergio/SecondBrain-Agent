@@ -12,6 +12,7 @@ from .llm_usage import record_response_usage
 from .mainw_forensics import get_forensics_callbacks, set_call_context
 
 THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+THINK_CAPTURE_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 
 
 def openai_client_kwargs(
@@ -29,8 +30,10 @@ def openai_client_kwargs(
     }
     if "ngrok" in base.lower():
         kw["default_headers"] = {"ngrok-skip-browser-warning": "true"}
-    if not thinking and "extra_body" not in extra:
-        kw["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+    if "extra_body" not in extra:
+        kw["extra_body"] = {
+            "chat_template_kwargs": {"enable_thinking": bool(thinking)}
+        }
     # Always attach MainW crash forensics (fsync begin before HTTP returns)
     cbs = list(extra.pop("callbacks", None) or [])
     for cb in get_forensics_callbacks():
@@ -38,8 +41,46 @@ def openai_client_kwargs(
             cbs.append(cb)
     if cbs:
         kw["callbacks"] = cbs
+    if extra.get("max_tokens") is not None:
+        set_call_context(max_tokens=extra.get("max_tokens"))
     kw.update(extra)
     return kw
+
+
+def extract_reasoning_text(resp: Any) -> str:
+    """Pull interleaved thinking / reasoning separately from final content."""
+    ak = getattr(resp, "additional_kwargs", None) or {}
+    for key in ("reasoning_content", "reasoning"):
+        v = ak.get(key)
+        if v and str(v).strip():
+            return str(v).strip()
+    rm = getattr(resp, "response_metadata", None) or {}
+    body = rm.get("body") if isinstance(rm.get("body"), dict) else {}
+    msg = (body.get("choices") or [{}])[0].get("message") or {}
+    for key in ("reasoning_content", "reasoning"):
+        v = msg.get(key)
+        if v and str(v).strip():
+            return str(v).strip()
+    raw = resp.content if isinstance(getattr(resp, "content", None), str) else str(getattr(resp, "content", "") or "")
+    parts = [m.group(1).strip() for m in THINK_CAPTURE_RE.finditer(raw) if m.group(1).strip()]
+    if parts:
+        return "\n\n".join(parts)
+    return ""
+
+
+def finish_reason_of(resp: Any) -> str:
+    rm = getattr(resp, "response_metadata", None) or {}
+    for key in ("finish_reason", "stop_reason"):
+        v = rm.get(key)
+        if v:
+            return str(v).strip().lower()
+    body = rm.get("body") if isinstance(rm.get("body"), dict) else {}
+    choice = (body.get("choices") or [{}])[0]
+    for key in ("finish_reason", "stop_reason"):
+        v = choice.get(key)
+        if v:
+            return str(v).strip().lower()
+    return ""
 
 
 def make_chat_openai(model: str, *, thinking: bool = False, **extra: Any) -> ChatOpenAI:

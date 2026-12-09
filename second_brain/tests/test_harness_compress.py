@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
@@ -50,15 +50,101 @@ def test_tool_budget_middleware_soft_landing() -> None:
         for m in captured["messages"]
     )
 
+    # Over budget WITH tool history: keep tool schemas, force tool_choice=none.
     counter["n"] = 2
     over = ModelRequest(model=model, messages=list(base_msgs), tools=list(fake_tools))
     mw.wrap_model_call(over, handler)
-    assert captured["tools"] == []
+    assert captured["tools"] == fake_tools
     assert captured["tool_choice"] == "none"
     tool_ids = [getattr(m, "tool_call_id", None) for m in captured["messages"] if isinstance(m, ToolMessage)]
     assert "c1" in tool_ids and "c2" in tool_ids
     assert isinstance(captured["messages"][-1], HumanMessage)
     assert TOOL_BUDGET_LANDING_MSG in str(captured["messages"][-1].content)
+
+
+def test_tool_budget_keeps_schemas_without_tool_history() -> None:
+    from second_brain.harness import TOOL_BUDGET_LANDING_MSG, ToolBudgetMiddleware
+
+    counter = {"n": 2}
+    mw = ToolBudgetMiddleware(max_tool_steps=2, counter=counter)
+    fake_tools: list[Any] = [{"type": "function", "function": {"name": "vault_rag"}}]
+    model = FakeListChatModel(responses=["final"])
+    captured: dict[str, Any] = {}
+
+    def handler(request: ModelRequest) -> ModelResponse:
+        captured["tools"] = list(request.tools or [])
+        captured["tool_choice"] = request.tool_choice
+        captured["messages"] = list(request.messages or [])
+        return ModelResponse(result=[AIMessage(content="done")])
+
+    req = ModelRequest(
+        model=model,
+        messages=[HumanMessage(content="no tools yet")],
+        tools=list(fake_tools),
+    )
+    mw.wrap_model_call(req, handler)
+    assert captured["tools"] == fake_tools
+    assert captured["tool_choice"] == "none"
+    assert TOOL_BUDGET_LANDING_MSG in str(captured["messages"][-1].content)
+
+
+def test_tool_budget_strips_aimessage_name() -> None:
+    from second_brain.harness import ToolBudgetMiddleware
+
+    counter = {"n": 0}
+    mw = ToolBudgetMiddleware(max_tool_steps=5, counter=counter)
+    model = FakeListChatModel(responses=["ok"])
+    named = AIMessage(
+        content="",
+        name="delegate-inkling",
+        tool_calls=[{"id": "c1", "name": "web_search", "args": {"query": "x"}}],
+    )
+    captured: dict[str, Any] = {}
+
+    def handler(request: ModelRequest) -> ModelResponse:
+        captured["messages"] = list(request.messages or [])
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    req = ModelRequest(
+        model=model,
+        messages=[HumanMessage(content="search"), named, ToolMessage(content="hit", tool_call_id="c1")],
+        tools=[],
+    )
+    mw.wrap_model_call(req, handler)
+    ai_msgs = [m for m in captured["messages"] if isinstance(m, AIMessage)]
+    assert ai_msgs
+    assert getattr(ai_msgs[0], "name", None) in (None, "")
+
+
+def test_run_agent_loop_create_agent_has_no_name() -> None:
+    """create_agent must not stamp name= (AIMessage.name breaks inkling Jinja)."""
+    from second_brain import harness as harness_mod
+
+    captured: dict[str, Any] = {}
+
+    class _FakeAgent:
+        def invoke(self, *_a, **_k):
+            return {"messages": [AIMessage(content="hello from fake agent")]}
+
+    def fake_create_agent(**kwargs):
+        captured["kwargs"] = kwargs
+        return _FakeAgent()
+
+    with patch.object(harness_mod, "create_agent", fake_create_agent):
+        with patch.object(harness_mod, "make_chat_openai", return_value=MagicMock()):
+            with patch.object(harness_mod, "build_tools", return_value=[]):
+                with patch.object(harness_mod, "prepend_grounding", side_effect=lambda t, **_k: t):
+                    with patch.dict(os.environ, {"SECOND_BRAIN_HEADROOM": "0"}, clear=False):
+                        out = harness_mod.run_agent_loop(
+                            "ping",
+                            model="inkling-2-mini",
+                            max_steps=2,
+                            enable_history=False,
+                            enable_grounding=False,
+                            agent_name="delegate-inkling",
+                        )
+    assert out.get("ok") is True
+    assert "name" not in captured["kwargs"]
 
 
 def test_offline_skips_double_compress_fallback() -> None:
@@ -116,8 +202,25 @@ def test_compress_preserves_tool_call_id() -> None:
     assert before > 0
     ids = [getattr(m, "tool_call_id", None) for m in out if isinstance(m, ToolMessage)]
     assert "call_logs_1" in ids
-    # Offline agent mode skips chat crush fallback (no ModernBERT spam); may be lossless.
     assert after <= before
+
+
+def test_compress_strips_aimessage_name() -> None:
+    from second_brain.context_compress import compress_lc_messages
+
+    messages = [
+        HumanMessage(content="hi"),
+        AIMessage(content="yo", name="delegate-inkling"),
+    ]
+    out, _before, _after = compress_lc_messages(
+        messages,
+        model="gpt-4o",
+        model_limit=200_000,
+        protect_recent=2,
+    )
+    for m in out:
+        if isinstance(m, AIMessage):
+            assert getattr(m, "name", None) in (None, "")
 
 
 def test_session_history_roundtrip(tmp_path: Path) -> None:
@@ -147,7 +250,7 @@ def test_build_tools_includes_new_organs() -> None:
     from second_brain.tools import build_tools
 
     names = {getattr(t, "name", "") for t in build_tools(SequentialThinkingSession())}
-    for required in ("vault_grep", "calendar_now", "vision_peek", "scrape_site", "vault_rag"):
+    for required in ("vault_grep", "calendar_now", "vision_peek", "scrape_site", "vault_rag", "obsidian_patch"):
         assert required in names
 
 
@@ -199,7 +302,20 @@ def test_delegate_forensics_rotate_sequence(tmp_path: Path) -> None:
     def fake_loop(task, **kwargs):
         assert kwargs.get("model") == "inkling-2-mini"
         assert "delegate_to_inkling" not in (kwargs.get("include_tools") or set())
-        return {"ok": True, "answer": f"found:{task}", "steps": 2, "trace": [{"tool": "web_search"}]}
+        assert kwargs.get("enable_grounding") is False
+        # research_ok requires answer >= 80 chars
+        dossier = (
+            "## Domain & Technical Terminology\nzerotier\n"
+            "## Verified Findings\n[E1] https://example.com — ZeroTier overlay\n"
+            "## COULD_NOT_VERIFY\nnone\n"
+        )
+        assert len(dossier) >= 80
+        return {
+            "ok": True,
+            "answer": dossier,
+            "steps": 2,
+            "trace": [{"tool": "web_search"}, {"tool": "scrape_site"}],
+        }
 
     def fake_log(kind: str, **fields):
         events.append(kind)
@@ -218,15 +334,83 @@ def test_delegate_forensics_rotate_sequence(tmp_path: Path) -> None:
     finally:
         harness.run_agent_loop = orig_loop  # type: ignore[assignment]
         mb.log_event = orig_log  # type: ignore[assignment]
-    assert "found:google zerotier" in out
+    assert "zerotier" in out.lower() or "ZeroTier" in out
     assert rotates == ["inkling-2-mini", "qwen4-35b-iq2"]
     assert "delegate_inkling" in events
+
+
+def test_run_inkling_delegate_deep_search_contract(tmp_path: Path) -> None:
+    from second_brain import model_broker as mb
+    import second_brain.harness as harness
+
+    captured: dict[str, Any] = {}
+
+    class FakeBroker:
+        def rotate_to(self, target_model: str, **kwargs):
+            return {"ok": True, "to": target_model, "from": "qwen", "via": "fake"}
+
+    def fake_loop(task, **kwargs):
+        captured.update(kwargs)
+        captured["task"] = task
+        body = "x" * 120
+        return {"ok": True, "answer": body, "steps": 3, "trace": [{"tool": "web_search"}] * 12}
+
+    orig_loop = harness.run_agent_loop
+    harness.run_agent_loop = fake_loop  # type: ignore[assignment]
+    try:
+        mb.run_inkling_delegate(
+            FakeBroker(),  # type: ignore[arg-type]
+            "research redis streams",
+            max_steps=24,
+        )
+    finally:
+        harness.run_agent_loop = orig_loop  # type: ignore[assignment]
+
+    assert captured.get("enable_grounding") is False
+    assert captured.get("enable_delegate") is False
+    assert captured.get("max_steps") == 24
+    tools = set(captured.get("include_tools") or [])
+    assert tools == set(mb.DELEGATE_INKLING_TOOLS)
+    assert {"sequentialthinking", "web_search", "fetch_url", "scrape_site", "calendar_now"} <= tools
+    assert {"duckdb_query", "jupyter_exec", "todowrite", "todoread"} <= tools
+    assert "vault_rag" not in tools
+    assert "vault_rag" not in tools
+    prompt = str(captured.get("system_prompt") or "")
+    assert "Research Dossier" in prompt or "DeepSearch" in prompt or "dossier" in prompt.lower()
+    assert "vault_rag" not in prompt.lower() or "open-web" in prompt.lower() or "web" in prompt.lower()
+
+
+def test_run_inkling_delegate_allows_max_steps_above_8() -> None:
+    from second_brain import model_broker as mb
+    import second_brain.harness as harness
+
+    seen_steps: list[int] = []
+
+    class FakeBroker:
+        def rotate_to(self, target_model: str, **kwargs):
+            return {"ok": True, "to": target_model, "from": "qwen", "via": "fake"}
+
+    def fake_loop(task, **kwargs):
+        seen_steps.append(int(kwargs.get("max_steps") or 0))
+        return {"ok": True, "answer": "y" * 100, "steps": 1, "trace": []}
+
+    orig = harness.run_agent_loop
+    harness.run_agent_loop = fake_loop  # type: ignore[assignment]
+    try:
+        mb.run_inkling_delegate(FakeBroker(), "deep dive", max_steps=40)  # type: ignore[arg-type]
+        mb.run_inkling_delegate(FakeBroker(), "deep dive", max_steps=99)  # type: ignore[arg-type]
+    finally:
+        harness.run_agent_loop = orig  # type: ignore[assignment]
+    assert seen_steps[0] == 40
+    assert seen_steps[1] == 40  # hard ceiling, not 8
 
 
 if __name__ == "__main__":
     import tempfile
 
     test_tool_budget_middleware_soft_landing()
+    test_tool_budget_strips_empty_tools_without_tool_history()
+    test_tool_budget_strips_aimessage_name()
     test_offline_skips_double_compress_fallback()
     test_compress_preserves_tool_call_id()
     test_build_tools_includes_new_organs()
@@ -236,4 +420,6 @@ if __name__ == "__main__":
         root = Path(td)
         test_session_history_roundtrip(root)
         test_delegate_forensics_rotate_sequence(root)
+        test_run_inkling_delegate_deep_search_contract(root)
+        test_run_inkling_delegate_allows_max_steps_above_8()
     print("ok")

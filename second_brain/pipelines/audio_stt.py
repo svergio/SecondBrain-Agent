@@ -1,6 +1,9 @@
 """Audio STT + filesystem ingest into Raw/inbox.
 
-OpenAI-compatible POST /v1/audio/transcriptions (Qwen-ASR, Whisper, etc.).
+Backends:
+- openai: POST /v1/audio/transcriptions (GigaAM OpenAI wrapper, Whisper, Qwen-ASR, …)
+- gigaam: local https://github.com/salute-developers/GigaAM (`pip install` from that repo)
+
 Model/lang/base: YAML models.stt + audio.* (override via LOCAL_STT_* / LOCAL_AUDIO_*).
 """
 
@@ -16,12 +19,31 @@ from typing import Any
 
 from .. import config
 from ..gpu_lock import acquire_gpu
+from ..tools import tool_obsidian_put
 
 AUDIO_EXTS = {".ogg", ".oga", ".mp3", ".wav", ".m4a", ".webm", ".flac"}
 RU_ASR_PROMPT = (
     "Распознай речь. Выведи ТОЛЬКО дословный текст говорящего на русском языке. "
     "Запрещено: перевод, английский, пояснения, кавычки."
 )
+_GIGAAM_MODEL = None
+_GIGAAM_NAME: str | None = None
+_GIGAAM_IDS = {
+    "v4_rnnt",
+    "v4_ctc",
+    "v3_rnnt",
+    "v3_ctc",
+    "v3_e2e_rnnt",
+    "v3_e2e_ctc",
+    "v2_rnnt",
+    "v2_ctc",
+    "multilingual_v2_rnnt",
+    "multilingual_ctc",
+    "multilingual_large_ctc",
+    "gigaam",
+    "gigaam-v4",
+    "gigaam-v3",
+}
 
 
 def now_utc() -> str:
@@ -38,6 +60,91 @@ def audio_api_key() -> str:
 
 def stt_model() -> str:
     return config.stt_model()
+
+
+def _looks_like_gigaam(model: str) -> bool:
+    mid = (model or "").strip().lower()
+    if not mid:
+        return False
+    if mid in _GIGAAM_IDS or mid.startswith("gigaam"):
+        return True
+    if mid.startswith("v4_") or mid.startswith("v3_") or mid.startswith("multilingual"):
+        return True
+    return False
+
+
+def _resolve_backend(model: str) -> str:
+    backend = config.audio_backend()
+    if backend != "auto":
+        return backend
+    if _looks_like_gigaam(model):
+        try:
+            import gigaam  # noqa: F401
+
+            return "gigaam"
+        except Exception:  # noqa: BLE001
+            return "openai"
+    return "openai"
+
+
+def _gigaam_model_id(model: str) -> str:
+    mid = (model or "").strip()
+    aliases = {
+        "gigaam": "v4_rnnt",
+        "gigaam-v4": "v4_rnnt",
+        "gigaam-v3": "v3_e2e_rnnt",
+        "whisper-1": "v4_rnnt",
+    }
+    return aliases.get(mid.lower(), mid or "v4_rnnt")
+
+
+def _extract_gigaam_text(result: Any) -> str:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result.strip()
+    if isinstance(result, dict):
+        for key in ("e2e", "raw", "text"):
+            val = result.get(key)
+            if val is None:
+                continue
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            text = getattr(val, "text", None)
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+        return ""
+    text = getattr(result, "text", None)
+    if isinstance(text, str):
+        return text.strip()
+    return str(result).strip()
+
+
+def _stt_gigaam(path: Path, *, model: str) -> str:
+    global _GIGAAM_MODEL, _GIGAAM_NAME
+    import gigaam
+
+    mid = _gigaam_model_id(model)
+    if _GIGAAM_MODEL is None or _GIGAAM_NAME != mid:
+        logging.info("loading GigaAM model=%s", mid)
+        _GIGAAM_MODEL = gigaam.load_model(mid)
+        _GIGAAM_NAME = mid
+    result = _GIGAAM_MODEL.transcribe(str(path))
+    text = _extract_gigaam_text(result)
+    if not text and hasattr(_GIGAAM_MODEL, "transcribe_longform"):
+        long_res = _GIGAAM_MODEL.transcribe_longform(str(path))
+        if isinstance(long_res, dict):
+            segs = []
+            for head in ("e2e", "raw"):
+                block = long_res.get(head)
+                segments = getattr(block, "segments", None) if block is not None else None
+                if segments:
+                    segs = [getattr(s, "text", "") for s in segments]
+                    break
+            text = " ".join(s for s in segs if s).strip()
+        else:
+            text = _extract_gigaam_text(long_res)
+    return _strip_stt_meta(text)
 
 
 def inbox_dir(vault: Path) -> Path:
@@ -142,9 +249,20 @@ def transcribe_audio(
 ) -> str:
     mid = (model or stt_model()).strip()
     lang = (language if language is not None else config.stt_language()).strip()
-    asr_prompt = (prompt or config.stt_prompt() or RU_ASR_PROMPT).strip()
+    backend = _resolve_backend(mid)
+    if backend == "gigaam":
+        text = _stt_gigaam(path, model=mid)
+        if not text.strip():
+            raise RuntimeError(f"gigaam stt empty model={_gigaam_model_id(mid)}")
+        return text
+    # OpenAI-compatible HTTP (GigaAM wrapper / Whisper / Qwen-ASR)
+    asr_prompt = (prompt or config.stt_prompt() or "").strip()
+    if not asr_prompt and not _looks_like_gigaam(mid):
+        asr_prompt = RU_ASR_PROMPT
     text = _stt_once(path, model=mid, language=lang, prompt=asr_prompt)
     if _cyr_ratio(text) < 0.35 and (lang.lower() in {"ru", "russian", "рус"} or not lang):
+        if _looks_like_gigaam(mid):
+            return text
         retry_prompt = (
             "Это русская речь. Напиши дословно по-русски то, что сказано. "
             "Только кириллица и пунктуация. Никакого English."
@@ -183,7 +301,7 @@ def write_transcript_note(
         f"{transcript.strip()}\n"
     )
     path = out_dir / md_name
-    path.write_text(body, encoding="utf-8")
+    tool_obsidian_put(md_rel, body)
     return md_rel, path
 
 

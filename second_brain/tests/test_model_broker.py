@@ -13,16 +13,16 @@ from second_brain.safety import is_protected_vault_rel
 
 
 def test_heuristic_token_budget_scales() -> None:
-    assert heuristic_token_budget(source_count=1, total_chars=500) == 4096
-    assert heuristic_token_budget(source_count=2, total_chars=20_000, code_blocks_count=2) >= 6144
-    assert heuristic_token_budget(source_count=5, total_chars=80_000, code_lines_total=120) >= 12288
-    assert heuristic_token_budget(source_count=7, total_chars=200_000, code_lines_total=250) == 16384
+    assert heuristic_token_budget(source_count=1, total_chars=500) == 16384
+    assert heuristic_token_budget(source_count=2, total_chars=20_000, code_blocks_count=2) >= 24576
+    assert heuristic_token_budget(source_count=5, total_chars=80_000, code_lines_total=120) >= 24576
+    assert heuristic_token_budget(source_count=7, total_chars=200_000, code_lines_total=250) == 32768
 
 
 def test_clamp_token_budget() -> None:
     assert clamp_token_budget(8192) == 8192
     assert clamp_token_budget(9000) in (8192, 12288)
-    assert clamp_token_budget("nope", default=6144) == 6144
+    assert clamp_token_budget("nope", default=16384) == 16384
 
 
 def test_broker_enqueue_drain_without_llm(tmp_path: Path | None = None) -> None:

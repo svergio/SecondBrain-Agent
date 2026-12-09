@@ -20,6 +20,7 @@ from typing import Any
 
 from .. import config
 from ..gpu_lock import acquire_gpu
+from ..tools import tool_obsidian_put
 from .audio_stt import (
     AUDIO_EXTS,
     inbox_dir,
@@ -326,7 +327,7 @@ def flush_draft_to_file(vault: Path, chat_id: int, data: dict[str, Any]) -> tupl
         lines.append(f"{it.get('text', '').strip()}\n")
     path = out_dir / md_name
     body = "".join(lines)
-    path.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")
+    tool_obsidian_put(md_rel, body if body.endswith("\n") else body + "\n")
     return md_rel, path
 
 
@@ -420,7 +421,7 @@ def run_ask_with_reply(
     )
     status_mid = int((status.get("result") or {}).get("message_id") or 0)
     try:
-        result = run_query(vault, question, model=model or config.default_model(), web=False)
+        result = run_query(vault, question, model=model or config.agent_model(), web=False)
     except Exception as exc:  # noqa: BLE001
         logging.exception("tg /ask failed")
         if status_mid:

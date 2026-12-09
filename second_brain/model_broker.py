@@ -9,6 +9,7 @@ Never interleave A/B mid-batch. Never thrash three models inside one handler.
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import time
@@ -19,14 +20,23 @@ from typing import Any, Callable
 from langchain_core.messages import HumanMessage
 
 from . import config
+from .agent_session import gc_agent_sessions
 from .gpu_lock import acquire_gpu
 from .llm import extract_message_text, make_chat_openai
 from .llm_usage import configure_usage_log
-from .mainw_forensics import begin_request, end_request, log_event, set_call_context
+from .mainw_forensics import (
+    begin_request,
+    end_request,
+    log_event,
+    restore_call_context,
+    set_call_context,
+    snapshot_call_context,
+)
 from .omlx_models import fetch_running_models, list_available_models, model_is_ready, swap_unload_model
+from .revisions import gc_snapshots
 from .stop_flag import stop_requested
 
-TOKEN_BUDGETS = (4096, 6144, 8192, 12288, 16384)
+TOKEN_BUDGETS = (8192, 12288, 16384, 24576, 32768)
 DEFAULT_SWAP_COOLDOWN_SEC = 8.0
 HEAVY_SWAP_COOLDOWN_SEC = 20.0
 HEAVY_SWAP_COOLDOWN_MAX_SEC = 120.0
@@ -147,6 +157,25 @@ class ModelBroker:
         if cleared:
             logging.info("[model-broker] gc_queues dropped=%s", cleared)
         return cleared
+
+    def gc_shared_context(self) -> dict[str, Any]:
+        """Phase-boundary GC: queues, sessions, todos, revision snapshots, then gc.collect()."""
+        from .tools import gc_agent_todos
+
+        queues = self.gc_queues()
+        sessions = gc_agent_sessions(self.vault)
+        todos = gc_agent_todos(self.vault)
+        snaps = gc_snapshots(self.vault, keep_per_note=5)
+        collected = gc.collect()
+        out = {
+            "queues": queues,
+            "sessions": sessions,
+            "todos": todos,
+            "snapshots": snaps,
+            "py_collected": collected,
+        }
+        logging.info("[model-broker] gc_shared_context %s", out)
+        return out
 
     def gc_vram(self, keep: str) -> dict[str, Any]:
         """Unload every ready model except keep (llama-swap GC before heavy rotate)."""
@@ -275,6 +304,12 @@ class ModelBroker:
             else:
                 self.assert_phase_queue_clear(current)
 
+        if current and current != target:
+            try:
+                self.gc_shared_context()
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("[model-broker] gc_shared_context failed: %s", exc)
+
         # Mid-batch delegate skips phase-boundary queue checks; still allow_swap for VRAM.
         return self.switch_active_model(
             target,
@@ -357,6 +392,7 @@ class ModelBroker:
         attempts = 0
         last_err = ""
         swap_req: str | None = None
+        saved_ctx = snapshot_call_context()
         try:
             if needs_swap:
                 from_id = others[0] if others else current
@@ -495,6 +531,7 @@ class ModelBroker:
                 f"model-broker switch to {target} failed after {attempts} attempts: {last_err}"
             )
         finally:
+            restore_call_context(saved_ctx)
             if swap_req:
                 end_request(swap_req, ok=False, error=last_err or "rotate_aborted")
             if lock is not None:
@@ -623,24 +660,20 @@ def heuristic_token_budget(
     urls_count: int = 0,
     rag_hits_count: int = 0,
 ) -> int:
-    """Deterministic fallback when inkling budget call is unavailable."""
+    """Generous deterministic token budget for exhaustive long-form synthesis (floor 16384)."""
     n = max(1, int(source_count))
     chars = max(0, int(total_chars))
     code_lines = max(0, int(code_lines_total))
-    score = n * 1200 + chars // 40 + code_blocks_count * 400 + code_lines * 8
-    score += urls_count * 40 + rag_hits_count * 80
-    if n >= 6 or score >= 18000 or code_lines >= 180:
-        return 16384
-    if n >= 4 or score >= 12000 or code_lines >= 100:
-        return 12288
-    if n >= 2 or score >= 7000 or code_blocks_count >= 3:
-        return 8192
-    if score >= 3500 or code_blocks_count >= 1:
-        return 6144
-    return 4096
+    score = n * 1500 + chars // 30 + code_blocks_count * 500 + code_lines * 10
+    score += urls_count * 50 + rag_hits_count * 100
+    if n >= 4 or score >= 16000 or code_lines >= 120:
+        return 32768
+    if n >= 2 or score >= 8000 or code_blocks_count >= 2:
+        return 24576
+    return 16384
 
 
-def clamp_token_budget(value: Any, *, default: int = 8192) -> int:
+def clamp_token_budget(value: Any, *, default: int = 16384) -> int:
     try:
         n = int(value)
     except (TypeError, ValueError):
@@ -657,7 +690,7 @@ def decide_token_budget_with_inkling(
     model: str = "",
     broker: ModelBroker | None = None,
 ) -> dict[str, Any]:
-    """Ask tools model to pick max_tokens in {4096..16384} for a write task."""
+    """Select generous max_tokens in {16384..32768} without burning LLM wall time by default."""
     emodel = (model or config.agent_model()).strip()
     fallback = heuristic_token_budget(
         source_count=int(metrics.get("source_count") or 1),
@@ -667,6 +700,20 @@ def decide_token_budget_with_inkling(
         urls_count=int(metrics.get("urls_count") or 0),
         rag_hits_count=int(metrics.get("rag_hits_count") or 0),
     )
+    use_llm = config.env("SECOND_BRAIN_LLM_TOKEN_BUDGET", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if not use_llm:
+        return {
+            "recommended_max_tokens": fallback,
+            "reason": "heuristic_unmuzzled",
+            "model": emodel,
+            "fallback": fallback,
+            "source": "heuristic",
+        }
     system = (
         f"Ты исполнительный агент `{emodel}`. Выбери бюджет генерации `max_tokens` "
         "для одной заметки второго мозга.\n"
@@ -733,16 +780,39 @@ def decide_token_budget_with_inkling(
 
 DELEGATE_INKLING_TOOLS = frozenset(
     {
+        "sequentialthinking",
         "web_search",
         "fetch_url",
         "scrape_site",
+        "calendar_now",
+        "duckdb_query",
+        "duckdb_schema",
+        "jupyter_exec",
+        "todowrite",
+        "todoread",
+    }
+)
+
+VAULT_HANDS_INKLING_TOOLS = frozenset(
+    {
+        "sequentialthinking",
         "vault_rag",
         "vault_grep",
-        "obsidian_search",
         "obsidian_get",
-        "list_skills",
+        "obsidian_search",
+        "obsidian_list",
+        "obsidian_put",
+        "obsidian_patch",
+        "obsidian_append",
+        "vault_delete_safe",
         "load_skill",
+        "list_skills",
         "calendar_now",
+        "duckdb_query",
+        "duckdb_schema",
+        "jupyter_exec",
+        "todowrite",
+        "todoread",
     }
 )
 
@@ -753,12 +823,12 @@ def run_inkling_delegate(
     *,
     return_model: str = "",
     inkling_model: str = "",
-    max_steps: int = 6,
-    max_answer_chars: int = 6000,
-    max_tokens: int = 900,
+    max_steps: int = 32,
+    max_answer_chars: int = 24000,
+    max_tokens: int = 12288,
     allow_mid_batch_delegate: bool = True,
 ) -> str:
-    """Rotate to inkling, run a short tool loop, rotate back, return compressed answer.
+    """Rotate to inkling, run a DeepSearch tool loop, rotate back, return dossier.
 
     allow_mid_batch_delegate: skip queue-clear refusal so qwen can hand off mid
     synthesize-note batch (pending jobs stay queued).
@@ -781,10 +851,12 @@ def run_inkling_delegate(
     rotate_out: dict[str, Any] = {}
     rotate_back: dict[str, Any] = {}
     try:
+        # Parent job already holds wiki-write/curate-raw GPU lock — do not re-acquire.
         rotate_out = broker.rotate_to(
             inkling,
             lock_name="delegate-inkling",
             allow_mid_batch=allow_mid_batch_delegate,
+            skip_lock=True,
         )
         log_event(
             "delegate_inkling",
@@ -797,34 +869,63 @@ def run_inkling_delegate(
         result = run_agent_loop(
             task_s,
             model=inkling,
-            max_steps=max(1, min(int(max_steps), 8)),
+            max_steps=max(1, min(int(max_steps), 40)),
             max_tokens=max_tokens,
+            system_prompt=config.load_prompt("inkling_deep_search.md"),
             include_tools=set(DELEGATE_INKLING_TOOLS),
             agent_name="delegate-inkling",
             session_id="",
             enable_history=False,
-            enable_grounding=True,
+            enable_grounding=False,
             enable_delegate=False,
             broker=None,
         )
-        answer = str(result.get("answer") or "")[: max(500, int(max_answer_chars))]
+        answer = str(result.get("answer") or "").strip()
+        answer = answer[: max(500, int(max_answer_chars))]
         trace = result.get("trace") or []
+        tools_used = [t.get("tool") for t in trace if isinstance(t, dict) and t.get("tool")]
+        loop_ok = bool(result.get("ok"))
+        # Empty final answer = failed research even if the loop "ok" or tools ran.
+        # (Previously a header-only payload ~36 chars was logged as inkling research ok.)
+        min_answer = 80
+        research_ok = loop_ok and len(answer) >= min_answer
         summary = {
-            "ok": bool(result.get("ok")),
+            "ok": research_ok,
+            "loop_ok": loop_ok,
             "steps": result.get("steps"),
-            "tools": [t.get("tool") for t in trace[:8] if isinstance(t, dict)],
+            "tools": tools_used,
             "error": result.get("error"),
+            "answer_chars": len(answer),
         }
+        if not research_ok:
+            err = summary.get("error") or (
+                f"empty_or_short_answer chars={len(answer)} tools={tools_used}"
+            )
+            log_event(
+                "delegate_inkling",
+                phase="done",
+                ok=False,
+                steps=summary["steps"],
+                answer_chars=len(answer),
+                tools=tools_used,
+                error=str(err)[:400],
+            )
+            return (
+                f"TOOL_ERROR delegate_to_inkling: weak_research "
+                f"loop_ok={loop_ok} answer_chars={len(answer)} tools={tools_used} "
+                f"error={err}"
+            )[:1200]
         payload = (
-            f"inkling_ok={summary['ok']} steps={summary['steps']} tools={summary['tools']}\n"
+            f"inkling_ok=True steps={summary['steps']} tools={tools_used}\n"
             f"{answer}"
         )
         log_event(
             "delegate_inkling",
             phase="done",
-            ok=summary["ok"],
+            ok=True,
             steps=summary["steps"],
             answer_chars=len(answer),
+            tools=tools_used,
         )
         return payload[: max(500, int(max_answer_chars)) + 400]
     except Exception as exc:  # noqa: BLE001
@@ -836,6 +937,7 @@ def run_inkling_delegate(
                 parent,
                 lock_name="delegate-inkling-return",
                 allow_mid_batch=allow_mid_batch_delegate,
+                skip_lock=True,
             )
             log_event(
                 "delegate_inkling",

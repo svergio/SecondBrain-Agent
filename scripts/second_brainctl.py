@@ -44,7 +44,15 @@ from second_brain.pipelines.intake import load_state as load_raw_state  # noqa: 
 from second_brain.pipelines.intake import run_intake  # noqa: E402
 from second_brain.pipelines.graph_lint import run_graph_lint  # noqa: E402
 from second_brain.pipelines.hubs import run_hubs_update  # noqa: E402
-from second_brain.pipelines.maintain import run_contradict_scan, run_refactor_apply  # noqa: E402
+from second_brain.pipelines.maintain import (  # noqa: E402
+    run_contradict_scan,
+    run_maintain_mass_delete,
+    run_maintain_quarantine,
+    run_maintain_restore,
+    run_maintain_revisions,
+    run_maintain_rollback,
+    run_refactor_apply,
+)
 from second_brain.pipelines.hybrid_orchestrate import run_hybrid_orchestrate  # noqa: E402
 from second_brain.pipelines.orchestrate import run_evolve, run_orchestrate  # noqa: E402
 from second_brain.pipelines.promote import (  # noqa: E402
@@ -233,6 +241,11 @@ def main() -> int:
             "hubs-update",
             "contradict-scan",
             "refactor-apply",
+            "maintain-revisions",
+            "maintain-restore",
+            "maintain-rollback",
+            "maintain-mass-delete",
+            "maintain-quarantine",
             "graph-lint",
             "notes-sanitize",
             "promote",
@@ -332,8 +345,46 @@ def main() -> int:
     parser.add_argument("--k", type=int, default=8, help="vault-rag-search: top-k hits")
     parser.add_argument("--web", action="store_true", help="query: allow searxng if vault empty")
     parser.add_argument("--file-back", default="", help="query: append answer to vault path")
-    parser.add_argument("--apply", action="store_true", help="hubs-update: write _HOME changes")
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="hubs-update / maintain-*: apply changes (default dry-run for destructive maintain)",
+    )
     parser.add_argument("--keep", default="", help="refactor-apply: canonical note to keep")
+    parser.add_argument("--id", default="", help="maintain-restore: revision id")
+    parser.add_argument(
+        "--since",
+        default="",
+        help="maintain-revisions/rollback: ISO-ish stamp YYYYMMDDTHHMMSSZ",
+    )
+    parser.add_argument(
+        "--filter-command",
+        default="",
+        help="maintain-rollback: only revisions created by this command (e.g. wiki-write)",
+    )
+    parser.add_argument(
+        "--glob",
+        action="append",
+        default=[],
+        help="maintain-mass-delete: vault-relative glob (repeatable)",
+    )
+    parser.add_argument(
+        "--allow-wiki-cards",
+        action="store_true",
+        help="maintain-mass-delete: also allow Wiki/Concepts|Technologies|Terms",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="maintain-revisions / maintain-quarantine: max items",
+    )
+    parser.add_argument(
+        "--quarantine-action",
+        default="quarantine",
+        choices=["quarantine", "list", "restore"],
+        help="maintain-quarantine: scan+move | list | restore",
+    )
     parser.add_argument("--enqueue", action="store_true", help="graph-lint: append Promotion/_queue")
     parser.add_argument("--once", action="store_true", help="orchestrate: single cycle (default)")
     parser.add_argument(
@@ -646,6 +697,83 @@ def main() -> int:
             raise SystemExit("refactor-apply requires --rel and --keep")
         try:
             result = run_refactor_apply(vault, args.rel, keep=args.keep)
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 2
+    if args.command == "maintain-revisions":
+        try:
+            result = run_maintain_revisions(
+                vault,
+                rel=args.rel or None,
+                since=args.since or None,
+                limit=max(1, int(args.limit or 50)),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "maintain-restore":
+        if not args.id and not args.rel:
+            raise SystemExit("maintain-restore requires --id or --rel")
+        try:
+            result = run_maintain_restore(
+                vault,
+                rev_id=args.id or None,
+                rel=args.rel or None,
+                apply=bool(args.apply),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 2
+    if args.command == "maintain-rollback":
+        if not args.since:
+            raise SystemExit("maintain-rollback requires --since YYYYMMDDTHHMMSSZ")
+        try:
+            result = run_maintain_rollback(
+                vault,
+                since=args.since,
+                command=(args.filter_command or None),
+                apply=bool(args.apply),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 2
+    if args.command == "maintain-mass-delete":
+        prefixes = list(args.prefix or [])
+        globs = list(args.glob or [])
+        if not prefixes and not globs:
+            raise SystemExit("maintain-mass-delete requires --prefix and/or --glob")
+        if not args.apply and not args.dry_run:
+            # Default dry-run unless --apply; --dry-run also forces dry
+            pass
+        try:
+            result = run_maintain_mass_delete(
+                vault,
+                prefixes=prefixes or None,
+                globs=globs or None,
+                allow_wiki_cards=bool(args.allow_wiki_cards),
+                apply=bool(args.apply) and not bool(args.dry_run),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 2
+    if args.command == "maintain-quarantine":
+        try:
+            result = run_maintain_quarantine(
+                vault,
+                action=str(args.quarantine_action or "quarantine"),
+                apply=bool(args.apply) and not bool(args.dry_run),
+                limit=max(1, int(args.limit or 40)),
+            )
         except Exception as exc:  # noqa: BLE001
             print(str(exc))
             return 2

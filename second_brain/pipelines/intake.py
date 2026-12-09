@@ -12,10 +12,33 @@ from typing import Any
 from .. import config
 from ..harness import run_agent_loop
 from ..jev_judge import judge_intake_route
-from ..tools import tool_obsidian_get
+from ..tools import tool_obsidian_get, tool_obsidian_put, tool_vault_rag
 
 # Module-level snapshot; prefer config.vault_families() for live YAML values.
 FAMILIES = list(config.DEFAULT_VAULT_FAMILIES)
+
+
+def _intake_tools() -> frozenset[str]:
+    return config.pipeline_tools(
+        "intake",
+        frozenset(
+            {
+                "sequentialthinking",
+                "obsidian_get",
+                "vault_rag",
+                "obsidian_search",
+                "obsidian_list",
+                "obsidian_put",
+                "obsidian_patch",
+                "obsidian_append",
+                "list_skills",
+                "load_skill",
+            }
+        ),
+    )
+
+
+INTAKE_TOOLS = _intake_tools()
 
 
 def now_utc() -> str:
@@ -59,9 +82,13 @@ def save_state(vault: Path, state: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def _write_review_note(rel: str, text: str) -> str:
+    return tool_obsidian_put(rel, text.rstrip() + "\n")
+
+
 def write_last_run(vault: Path, text: str) -> None:
-    path = vault / "Raw" / "_machine" / "last-run.md"
-    path.write_text(text.rstrip() + "\n", encoding="utf-8")
+    rel = "Raw/_machine/last-run.md"
+    tool_obsidian_put(rel, text.rstrip() + "\n")
 
 
 # Raw chat-export dumps — only after chat-clean → chat-distill.
@@ -195,7 +222,7 @@ def run_intake(
     *,
     model: str,
     max_files: int = 0,
-    max_steps: int = 10,
+    max_steps: int = 12,
     max_tokens: int = 1600,
     pause_ms: int = 2000,
     loop: bool = False,
@@ -205,6 +232,7 @@ def run_intake(
     shard_count: int = 1,
 ) -> dict[str, Any]:
     system = config.load_prompt("intake.md")
+    step_budget = config.pipeline_max_steps("intake", default=max_steps or 12)
     while True:
         state = load_state(vault)
         sources = iter_sources(vault, force=force, shard_index=shard_index, shard_count=shard_count, state=state)
@@ -221,18 +249,26 @@ def run_intake(
             text = path.read_text(encoding="utf-8", errors="replace")
             digest = sha1_text(text)
             excerpt = text[:6000]
+            try:
+                rag_hits = tool_vault_rag(path.stem.replace("_", " "), k=4)
+            except Exception as exc:  # noqa: BLE001
+                rag_hits = f"(vault_rag unavailable: {exc})"
             task = f"""\
-Сделай intake для сырого чата.
+Run intake for a raw chat export.
 
 source_rel={rel}
 sha1={digest}
 
+PREFETCHED_VAULT_RAG:
+{rag_hits}
+
 CONTENT:
 {excerpt}
 
-Если заметка шумная/низкая уверенность — should_write=false и запиши review в Raw/_machine/reviews/{slugify_title(path.stem)}.md через obsidian_put.
-Иначе выбери семейство и obsidian_put family note.
-В финале укажи family и путь.
+If the note is noisy/low-confidence — should_write=false and write a review to
+Raw/_machine/reviews/{slugify_title(path.stem)}.md via obsidian_put.
+Otherwise pick a family and obsidian_put a family note.
+End with family and PATH lines.
 """
             item = state.setdefault("items", {}).setdefault(rel, {})
             try:
@@ -244,6 +280,13 @@ CONTENT:
                 )
                 if pre.get("decision") == "review" and not pre.get("disabled"):
                     review_rel = f"Raw/_machine/reviews/{slugify_title(path.stem)}.md"
+                    _write_review_note(
+                        review_rel,
+                        f"# Intake Review — {path.stem}\n\n"
+                        f"- source: `{rel}`\n"
+                        f"- suggested_family: `{pre.get('suggested_family')}`\n"
+                        f"- reasons: `{json.dumps(pre.get('reasons') or [], ensure_ascii=False)}`\n",
+                    )
                     item.update(
                         {
                             "status": "review",
@@ -270,21 +313,11 @@ CONTENT:
                 result = run_agent_loop(
                     task=task,
                     model=model,
-                    max_steps=max_steps,
+                    max_steps=step_budget,
                     max_tokens=max_tokens,
                     system_prompt=system,
                     agent_name="intake",
-                    include_tools={
-                        "sequentialthinking",
-                        "obsidian_get",
-                        "vault_rag",
-                        "obsidian_search",
-                        "obsidian_list",
-                        "obsidian_put",
-                        "obsidian_append",
-                        "list_skills",
-                        "load_skill",
-                    },
+                    include_tools=set(_intake_tools()),
                 )
                 answer = result.get("answer") or ""
                 out_path = _guess_path_from_answer(answer) or _guess_path_from_trace(

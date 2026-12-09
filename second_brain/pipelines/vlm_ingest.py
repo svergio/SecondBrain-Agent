@@ -21,6 +21,7 @@ from ..gpu_lock import acquire_gpu
 from ..model_broker import ModelBroker
 from ..obsidian_format import ensure_frontmatter
 from ..omlx_models import fetch_running_models, model_is_ready
+from ..tools import tool_obsidian_put
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
@@ -394,7 +395,7 @@ def validate_vlm_extraction(
         '  "verdict": "keep" | "delete_noise",\n'
         '  "family": "AI" | "Work-Dev" | "Homelab" | "Pet-Projects" | "Startups" | "Ideas" | "Creative" | "Life" | "Entertainment",\n'
         '  "topic_key": "короткий_ключ_темы_для_группировки_похожих_скринов (например: superset_docker, cursor_mcp, openwebui_models)",\n'
-        '  "title": "Смысловой заголовок заметки на русском",\n'
+        '  "title": "Concrete topical note title (vault note language)",\n'
         '  "summary": "Проверенное резюме того, что на скриншоте (1-3 предложения)",\n'
         '  "corrected_points": ["точный факт 1", "точный факт 2"]\n'
         '}\n'
@@ -591,7 +592,7 @@ def run_vlm_ingest(
                     f"- quality: `noise`\n\n"
                     f"## Описание\n\n{row['raw_text'].strip()}\n"
                 )
-                (noise_dir / name).write_text(md, encoding="utf-8")
+                tool_obsidian_put(rel, md)
                 rejected.append(rel)
                 logging.warning("vlm-ingest NOISE -> %s", rel)
             else:
@@ -664,8 +665,7 @@ def run_vlm_ingest(
                 tags=[family.lower(), "vlm", "screenshot"],
                 sources=[f"Raw/скрины/{it['img'].name}" for it in items],
             )
-            out = inbox_dir(vault) / name
-            out.write_text(md, encoding="utf-8")
+            tool_obsidian_put(rel, md)
             written.append(rel)
             logging.info("vlm-ingest wrote %s (grouped %d images)", rel, len(items))
 

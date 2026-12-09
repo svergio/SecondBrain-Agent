@@ -15,6 +15,7 @@ from .. import config
 from ..harness import run_agent_loop
 from ..jev_judge import judge_wiki_draft
 from ..link_verify import filter_web_snippets, verify_links
+from ..model_broker import ModelBroker, run_inkling_delegate
 from ..obsidian_format import ensure_frontmatter, sanitize_obsidian_note, strip_frontmatter
 from ..pidlock import PidLock, _pid_alive
 from ..skills import WRITE_PRELOAD_DEFAULT, with_skills
@@ -37,6 +38,10 @@ def _wiki_extract_tools() -> frozenset[str]:
 
 def _wiki_write_tools() -> frozenset[str]:
     return config.pipeline_tools("wiki_write")
+
+
+def _wiki_allow_delegate() -> bool:
+    return config.allow_delegate_default()
 
 
 WIKI_EXTRACT_TOOLS = _wiki_extract_tools()
@@ -398,16 +403,95 @@ def _heading_block(kind: str) -> str:
     return "\n".join(required_headings(kind))
 
 
-def gather_context(item: dict[str, Any]) -> tuple[str, str]:
-    """Fetch web + vault context. Raises WebSearchUnavailable if search is unusable."""
+def _soft_web_seed(name: str) -> str:
+    """Best-effort seed search. Empty niche queries are OK — inkling will research."""
+    queries = [
+        f"{name} official documentation OR wikipedia OR github",
+        str(name),
+    ]
+    last_err: Exception | None = None
+    for q in queries:
+        try:
+            web = tool_web_search(q, max_results=5)
+        except WebSearchUnavailable as exc:
+            raise exc
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            continue
+        text = (web or "").strip()
+        if not text or text == "No results":
+            continue
+        try:
+            return assert_web_usable(text)
+        except WebSearchUnavailable:
+            continue
+    if last_err is not None:
+        raise WebSearchUnavailable(f"web_search error: {last_err}") from last_err
+    return ""
+
+
+def gather_context(
+    item: dict[str, Any],
+    *,
+    broker: ModelBroker | None = None,
+    parent_model: str = "",
+) -> tuple[str, str]:
+    """Fetch web + vault context.
+
+    SearX down / transport errors still fail-closed. Empty results for a niche
+    entity do not — inkling is asked to research with better queries.
+    """
     name = item.get("name") or ""
-    try:
-        web = tool_web_search(f"{name} official documentation", max_results=5)
-    except WebSearchUnavailable:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise WebSearchUnavailable(f"web_search error: {exc}") from exc
-    web = assert_web_usable(web)
+    web = _soft_web_seed(str(name))
+    # Decision model is a weak query writer -- inkling always owns web research when broker is on.
+    if broker is not None and _wiki_allow_delegate():
+        aliases = json.dumps(item.get("aliases") or [], ensure_ascii=False)
+        domain_hint = item.get("domain_hint") or ""
+        why_seen = item.get("why_seen") or ""
+        inkling_web = run_inkling_delegate(
+            broker,
+            (
+                f"Research Objective: Assemble a primary-source Research Dossier for wiki entity `{name}`.\n"
+                f"entity={name}\n"
+                f"kind={item.get('kind')}\n"
+                f"aliases={aliases}\n"
+                f"domain_hint={domain_hint}\n"
+                f"why_seen={why_seen}\n"
+                f"target_note_language={config.note_language()}\n\n"
+                "Run unconstrained DeepSearch across primary sources (official documentation, "
+                "specifications, GitHub repositories, architectural references) to verify facts, "
+                "CLI/API details, and domain terminology. Return a structured Research Dossier "
+                "with verified URLs and verbatim evidence."
+            ),
+            return_model=parent_model or config.decision_model(),
+            max_steps=24,
+            max_tokens=8192,
+        )
+        if (inkling_web or "").startswith("TOOL_ERROR"):
+            logging.warning(
+                "[wiki-write] inkling web research failed for %s: %s",
+                name,
+                (inkling_web or "")[:240],
+            )
+        elif (inkling_web or "").strip().startswith("inkling_ok=True"):
+            inkling_web = inkling_web.strip()
+            # Count evidence body, not the inkling_ok=… header line.
+            body = inkling_web.split("\n", 1)[-1] if "\n" in inkling_web else ""
+            web = f"{web}\n\nINKLING_WEB:\n{inkling_web}".strip() if web else inkling_web
+            logging.info(
+                "[wiki-write] inkling web research ok for %s chars=%s body_chars=%s",
+                name,
+                len(inkling_web),
+                len(body),
+            )
+        elif (inkling_web or "").strip():
+            logging.warning(
+                "[wiki-write] inkling web research ignored for %s (unexpected payload chars=%s): %s",
+                name,
+                len(inkling_web.strip()),
+                (inkling_web or "")[:160],
+            )
+
     try:
         rag_hits = tool_vault_rag(str(name), k=5)
     except Exception as exc:  # noqa: BLE001
@@ -428,17 +512,54 @@ def _bump_search_down_skips(state: dict[str, Any]) -> None:
     stats["search_down_skips"] = int(stats.get("search_down_skips") or 0) + 1
 
 
-def draft_wiki_page(item: dict[str, Any], model: str, max_tokens: int, web: str, vault_ctx: str) -> str:
+def draft_wiki_page(
+    item: dict[str, Any],
+    model: str,
+    max_tokens: int,
+    web: str,
+    vault_ctx: str,
+    *,
+    broker: ModelBroker | None = None,
+) -> str:
     kind = item.get("kind", "term")
     name = item.get("name")
-    system = with_skills(config.load_prompt("wiki_write.md"), WRITE_PRELOAD_DEFAULT)
-    system = (
-        system.rstrip()
-        + "\n\nТы агент внутри vault. Можешь vault_rag / vault_grep / obsidian_get / web_search / "
-        "fetch_url / scrape_site / load_skill перед финалом. Финальный ответ — ТОЛЬКО markdown wiki page."
+    want_delegate = _wiki_allow_delegate() and broker is not None
+    lang_instruction = config.note_language_instruction()
+    labels = config.wiki_locale_labels()
+    system = with_skills(
+        config.load_prompt(
+            "wiki_write.md",
+            extra={"wiki_headings_block": _heading_block(kind)},
+        ),
+        WRITE_PRELOAD_DEFAULT,
     )
+    if want_delegate:
+        system = (
+            system.rstrip()
+            + "\n\nYou are the MoE synthesis author inside the vault. Inkling DeepSearch and Vault RAG "
+            "have already assembled the Research Dossier below to prime your domain experts. "
+            "Focus on expert synthesis from VAULT CONTEXT and WEB RESULTS / INKLING_WEB. "
+            "Vault lookup tools if needed: vault_rag / vault_grep / obsidian_get / load_skill. "
+            "External web goes only through `delegate_to_inkling` if critical evidence is still missing. "
+            f"Final answer: ONLY the markdown wiki page. {lang_instruction}"
+        )
+        research_hint = (
+            "Synthesize directly from the provided VAULT CONTEXT and WEB RESULTS dossier. "
+            "Only call `delegate_to_inkling` if WEB RESULTS are completely empty or missing a critical primary fact."
+        )
+    else:
+        system = (
+            system.rstrip()
+            + "\n\nYou are the MoE synthesis author inside the vault. Synthesize the wiki page from "
+            "VAULT CONTEXT and WEB RESULTS. You may use vault_rag / vault_grep / obsidian_get / load_skill "
+            "to verify internal vault links before the final answer. "
+            f"Final answer: ONLY the markdown wiki page. {lang_instruction}"
+        )
+        research_hint = (
+            "Synthesize the page from the provided VAULT CONTEXT and WEB RESULTS dossier."
+        )
     user = f"""\
-Собери wiki page.
+Build the wiki page.
 
 kind={kind}
 name={name}
@@ -446,14 +567,15 @@ aliases={json.dumps(item.get('aliases') or [], ensure_ascii=False)}
 domain_hint={item.get('domain_hint')}
 why_seen={item.get('why_seen')}
 
-Обязательные заголовки (ровно такие ## строки):
+Required headings (exact ## strings — do not translate):
 {_heading_block(kind)}
 
-Также после ## Источники добавь:
-### Vault
-### Web
+After {labels['sources_h2']} also include:
+{labels['sources_vault']}
+{labels['sources_web']}
 
-Если WEB RESULTS или VAULT CONTEXT недостаточны — сам вызови web_search / scrape_site / vault_rag.
+{lang_instruction}
+{research_hint}
 
 VAULT CONTEXT:
 {vault_ctx}
@@ -461,21 +583,32 @@ VAULT CONTEXT:
 WEB RESULTS:
 {web}
 """
-    sid = f"wiki-write-{dt.date.today().isoformat()}"
+    # Fresh session: old wiki-write history poisoned with web_search + vault_rag loops.
+    sid = f"wiki-write-deleg-{dt.date.today().isoformat()}"
     content = ""
+    tools = set(_wiki_write_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"}
+    if broker is not None:
+        tools.discard("web_search")
+        tools.discard("fetch_url")
+        tools.discard("scrape_site")
+    if want_delegate:
+        tools.add("delegate_to_inkling")
+    else:
+        tools.discard("delegate_to_inkling")
     try:
         loop_res = run_agent_loop(
             user,
             model=model,
-            max_steps=config.pipeline_max_steps("wiki_write", default=8),
+            max_steps=config.pipeline_max_steps("wiki_write", default=4),
             max_tokens=max_tokens,
             system_prompt=system,
-            include_tools=set(_wiki_write_tools()),
+            include_tools=tools,
             agent_name="wiki-write",
             session_id=sid,
-            enable_history=True,
+            enable_history=False,
             enable_grounding=True,
-            enable_delegate=False,
+            enable_delegate=want_delegate,
+            broker=broker if want_delegate else None,
         )
         if loop_res.get("ok"):
             content = str(loop_res.get("answer") or "").strip()
@@ -513,6 +646,7 @@ def write_one_hybrid(
     *,
     model: str,
     max_tokens: int,
+    broker: ModelBroker | None = None,
 ) -> dict[str, Any]:
     started = time.time()
     name = item.get("name")
@@ -544,7 +678,7 @@ def write_one_hybrid(
     page = page_rel(item)
 
     try:
-        web, vault_ctx = gather_context(item)
+        web, vault_ctx = gather_context(item, broker=broker, parent_model=model)
     except WebSearchUnavailable as exc:
         # Do not burn attempts on search outage — stay pending for retry.
         item["attempts"] = max(0, attempts - 1)
@@ -562,7 +696,7 @@ def write_one_hybrid(
         }
     web = filter_web_snippets(str(name), web)
 
-    draft = draft_wiki_page(item, model, max_tokens, web, vault_ctx)
+    draft = draft_wiki_page(item, model, max_tokens, web, vault_ctx, broker=broker)
 
     def _gates(md: str) -> tuple[list[str], dict[str, Any], dict[str, Any]]:
         schema_probs = verify_wiki_markdown(kind, str(name), md)
@@ -612,13 +746,15 @@ def write_one_hybrid(
                     "jev": judge.get("reasons"),
                     "hint": (
                         "Do not invent URLs. Drop example.com/your-username/localhost. "
-                        "Use only WEB RESULTS. Match headings to current kind."
+                        "Use only WEB RESULTS / delegate_to_inkling facts. "
+                        "Match headings to current kind."
                     ),
                 },
                 ensure_ascii=False,
             )
             + "\n\nDRAFT_WITH_BAD_URLS_STRIPPED:\n"
             + cleaned[:4000],
+            broker=broker,
         )
         problems, judge, links = _gates(draft)
 
@@ -676,6 +812,12 @@ def write_one_hybrid(
     except Exception as exc:  # noqa: BLE001
         logging.warning("wiki self-link failed for %s: %s", name, exc)
 
+    try:
+        from ..revisions import snapshot_before_write
+
+        snapshot_before_write(vault, page, op="overwrite", command="wiki-write")
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("wiki revision snapshot failed for %s: %s", page, exc)
     tool_obsidian_put(page, draft)
     body = page_body(page)
     post_problems = verify_wiki_markdown(kind, str(name), body or draft)
@@ -739,7 +881,14 @@ def run_wiki_write(
             raise RuntimeError(
                 "wiki-search grabbed the lock before write could start (one GPU)"
             )
-        logging.info("Wiki write hybrid backend=omlx+obsidian+jev_gate pid=%s", lock.path)
+        broker: ModelBroker | None = None
+        if _wiki_allow_delegate():
+            broker = ModelBroker(vault)
+        logging.info(
+            "Wiki write hybrid backend=omlx+obsidian+jev_gate pid=%s delegate=%s",
+            lock.path,
+            bool(broker),
+        )
         while True:
             ok_searx, searx_reason = searx_healthcheck()
             if not ok_searx:
@@ -798,7 +947,9 @@ def run_wiki_write(
             for key in pending_keys:
                 item = state["items"][key]
                 try:
-                    out = write_one_hybrid(vault, item, model=model, max_tokens=max_tokens)
+                    out = write_one_hybrid(
+                        vault, item, model=model, max_tokens=max_tokens, broker=broker
+                    )
                     if out.get("search_down"):
                         set_search_down(vault, out.get("reason") or "web_search failed")
                         _bump_search_down_skips(state)
