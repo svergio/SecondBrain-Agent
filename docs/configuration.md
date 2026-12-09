@@ -61,7 +61,6 @@
 | `INCOMING_PDF_USE_VLM` / `INCOMING_PDF_FORCE_VLM` | VLM-fallback для PDF |
 | `INCOMING_PDF_VISION_MIN_CHARS` | Порог «силы» текста на страницу |
 | `JEV_ENABLED` / `JEV_BASE_URL` / `JEV_API_KEY` | Опциональный гейт wiki |
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Telegram-бот (`telegram-loop`) |
 | `LOCAL_STT_MODEL` / `LOCAL_STT_LANG` / `LOCAL_STT_PROMPT` | Перекрытие YAML `models.stt` / `audio.*` |
 | `LOCAL_AUDIO_BASE_URL` / `LOCAL_AUDIO_API_KEY` | Отдельный endpoint для `/audio/transcriptions` |
 | `VAULT_RAG_VEC_INDEX` | `bruteforce` (default) \| `faiss_ivf` |

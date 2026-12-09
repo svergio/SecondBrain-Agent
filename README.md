@@ -53,7 +53,7 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 | `.env` | Секреты, URL провайдера, vault path |
 | `config/second_brain.yaml` | Роли моделей, tool allowlists, потолки, RAG |
 
-**Зависимости:** [Obsidian Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) обязателен для записи; SearXNG / DuckDB MCP / Jupyter MCP / Telegram+STT — опционально.
+**Зависимости:** [Obsidian Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) обязателен для записи; SearXNG / DuckDB MCP / Jupyter MCP / STT — опционально.
 
 ## Пайплайны
 
@@ -65,7 +65,7 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 | `orchestrate-hybrid` | фазовый планнер поверх пайплайнов | planner 24×4k | decision plan, tools execute |
 | `vlm-ingest` | скрины → Raw markdown | vision | vision |
 | `incoming-convert` | PDF/DOCX → md | — | — |
-| `audio-ingest` / Telegram | STT → inbox | stt | stt |
+| `audio-ingest` | STT → inbox | stt | stt |
 
 Потолки переопределяются в YAML. Роли: `decision` (план/синтез), `tools` (многошаговый retrieval), `vision`, `stt`.
 

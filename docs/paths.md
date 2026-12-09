@@ -7,7 +7,7 @@
 | `Raw/` | Входящий markdown (экспорты чатов, конвертированные документы) |
 | `Raw/incoming/` | Drop-зона для `.pdf` / `.docx` и аудио (`.ogg` / `.mp3` / `.wav` / …) |
 | `Raw/incoming/_processed/` | Исходники после успешного convert / audio-ingest |
-| `Raw/inbox/` | Inbox markdown (Telegram, STT-транскрипты, VLM) |
+| `Raw/inbox/` | Inbox markdown (STT / VLM / внешний inbox) |
 | `Raw/.incoming_pdf_images/` | Опциональный дамп картинок страниц PDF |
 | `Raw/_machine/` | Состояние пайплайнов, логи, distilled, VLM inbox, сессии |
 | `Raw/_machine/distilled/` | Карточки после chat-distill |

@@ -1227,8 +1227,6 @@ TEXT_LLM_COMMANDS = frozenset(
         "promote-queued",
         "hubs-update",
         "contradict-scan",
-        "telegram",
-        "telegram-loop",
         "audio-ingest",
         "audio-loop",
     }
