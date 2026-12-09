@@ -21,4 +21,4 @@
 
 Тела заметок по возможности пишутся через Obsidian REST. Machine JSON и локи — на ФС под `_machine`.
 
-Индекс `vault_rag` покрывает тематические разделы + Wiki + distilled Raw; путь SQLite задаётся `VAULT_RAG_DB` (или дефолт рядом с данными агента).
+Индекс `vault_rag` покрывает тематические разделы + Wiki + distilled Raw; путь SQLite задаётся `VAULT_RAG_DB` (или дефолт рядом с данными агента). При `vault.rag.vec_index: faiss_ivf` рядом появляется `*.faiss` (IVF + e-means).

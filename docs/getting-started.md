@@ -59,6 +59,7 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 | `thought-batch` / `thought-write` | Глубокие заметки из Raw |
 | `wiki-search` / `wiki-write` / `wiki-link` / `wiki-audit` | Wiki-пайплайн |
 | `vault-rag-reindex` / `vault-rag-search` | Гибридный индекс |
+| `vault-rag-rebuild-vec` | Пересборка FAISS IVF (если `vec_index: faiss_ivf`) |
 | `orchestrate-hybrid` | Планировщик (роль `tools`) выбирает один шаг за цикл |
 | `orchestrate --apply` | Фиксированная лестница шагов |
 | `promote` / `promote-queued` | Высокая уверенность → `Promotion/` |
