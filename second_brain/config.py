@@ -480,11 +480,11 @@ def api_key() -> str:
 
 
 def provider_timeout_sec() -> int:
-    raw = env("LLM_TIMEOUT_SEC", str(yaml_get("provider", "timeout_sec", default=300) or 300))
+    raw = env("LLM_TIMEOUT_SEC", str(yaml_get("provider", "timeout_sec", default=600) or 600))
     try:
         return max(30, int(raw))
     except ValueError:
-        return 300
+        return 600
 
 
 def swap_manage_vram() -> bool:

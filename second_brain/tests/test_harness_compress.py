@@ -405,6 +405,89 @@ def test_run_inkling_delegate_allows_max_steps_above_8() -> None:
     assert seen_steps[1] == 40  # hard ceiling, not 8
 
 
+def test_gc_turn_drops_dupes_without_rewriting_bodies() -> None:
+    from second_brain.context_compress import gc_turn_messages
+
+    fat = "payload-" + ("x" * 400)
+    msgs = [
+        HumanMessage(content="start"),
+        AIMessage(content="", tool_calls=[{"id": "a", "name": "vault_rag", "args": {}}]),
+        ToolMessage(content=fat, tool_call_id="a", name="vault_rag"),
+        AIMessage(content="", tool_calls=[{"id": "b", "name": "vault_rag", "args": {}}]),
+        ToolMessage(content=fat, tool_call_id="b", name="vault_rag"),
+        AIMessage(content="tail"),
+        HumanMessage(content="more"),
+        AIMessage(content="end"),
+    ]
+    once = gc_turn_messages(msgs, protect_recent=2)
+    # oldest duplicate dropped; surviving tool body unchanged
+    tools = [m for m in once if isinstance(m, ToolMessage)]
+    assert len(tools) == 1
+    assert tools[0].content == fat
+    assert "[GC:" not in tools[0].content
+
+    grown = once + [
+        AIMessage(content="", tool_calls=[{"id": "c", "name": "obsidian_get", "args": {}}]),
+        ToolMessage(content="other", tool_call_id="c", name="obsidian_get"),
+    ]
+    twice = gc_turn_messages(grown, protect_recent=2)
+    kept = [m for m in twice if isinstance(m, ToolMessage) and m.content == fat]
+    assert kept
+    assert kept[0].content == fat
+
+
+def test_gc_drop_from_head_preserves_tail_bodies() -> None:
+    from second_brain.context_compress import _drop_from_head
+
+    msgs = [
+        HumanMessage(content="old1"),
+        ToolMessage(content="keep-body-a", tool_call_id="1"),
+        HumanMessage(content="old2"),
+        ToolMessage(content="keep-body-b", tool_call_id="2"),
+        HumanMessage(content="recent"),
+        AIMessage(content="tail"),
+    ]
+    out = _drop_from_head(msgs, protect_recent=2, drop_n=3)
+    assert len(out) == 3
+    assert isinstance(out[0], ToolMessage)
+    assert out[0].content == "keep-body-b"
+    assert out[-1].content == "tail"
+
+
+def test_compress_does_not_mid_stub_tool_bodies() -> None:
+    from second_brain import context_compress as cc
+
+    class _FakeResult:
+        def __init__(self, messages: list[Any], before: int, after: int) -> None:
+            self.messages = messages
+            self.tokens_before = before
+            self.tokens_after = after
+
+    fat = "Z" * 5000
+    msgs = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "t"}}]},
+        {"role": "tool", "content": fat, "tool_call_id": "1"},
+        {"role": "user", "content": "next"},
+        {"role": "assistant", "content": "ok"},
+    ]
+
+    def fake_compress(messages, **kwargs):
+        return _FakeResult(messages, before=8000, after=7900)
+
+    with patch("headroom.compress", fake_compress):
+        out, _b, _a = cc.compress_openai_messages(
+            msgs,
+            model="gpt-4o",
+            model_limit=2000,
+            protect_recent=2,
+            mode="agent",
+        )
+    tool_bodies = [m["content"] for m in out if isinstance(m, dict) and m.get("role") == "tool"]
+    assert all("[tool output compacted]" not in c for c in tool_bodies)
+    assert all("[GC:" not in c for c in tool_bodies)
+
+
 if __name__ == "__main__":
     import tempfile
 

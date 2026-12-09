@@ -3,15 +3,12 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import re
 from typing import Any, Callable
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, ToolMessage, convert_to_messages, convert_to_openai_messages
 
 log = logging.getLogger(__name__)
-
-THINK_STRIP_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
 def headroom_enabled() -> bool:
@@ -48,53 +45,53 @@ def _content_hash(content: Any) -> str:
     return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def _drop_from_head(messages: list[Any], *, protect_recent: int, drop_n: int) -> list[Any]:
+    """Remove oldest messages; never rewrite remaining bodies (KV-prefix safe)."""
+    if drop_n <= 0 or not messages:
+        return messages
+    protect = max(1, int(protect_recent))
+    max_drop = max(0, len(messages) - protect)
+    n = min(int(drop_n), max_drop)
+    if n <= 0:
+        return messages
+    log.info("[gc-turn] drop-from-head dropped=%s keep=%s", n, len(messages) - n)
+    return messages[n:]
+
+
 def gc_turn_messages(messages: list[Any], *, protect_recent: int = 4) -> list[Any]:
-    """In-turn GC: duplicate tool outputs, stale TOOL_ERRORs, old <think> blocks."""
+    """In-turn GC: drop duplicate/stale tool msgs from head side — no mid-prefix rewrites."""
     if not messages:
         return messages
     protect = max(1, int(protect_recent))
     cutoff = max(0, len(messages) - protect)
-    seen_tool: dict[str, int] = {}
-    out: list[Any] = list(messages)
+    seen_tool: set[str] = set()
+    drop_idx: set[int] = set()
 
-    # Pass 1: mark duplicate tool payloads (keep newest)
-    for idx in range(len(out) - 1, -1, -1):
-        m = out[idx]
+    for idx in range(len(messages) - 1, -1, -1):
+        m = messages[idx]
         if not isinstance(m, ToolMessage):
             continue
         key = f"{getattr(m, 'name', '') or ''}:{_content_hash(m.content)}"
         if key in seen_tool:
             if idx < cutoff:
-                out[idx] = ToolMessage(
-                    content="[GC: duplicate tool output superseded]",
-                    tool_call_id=str(getattr(m, "tool_call_id", "") or "gc"),
-                    name=getattr(m, "name", None),
-                )
+                drop_idx.add(idx)
         else:
-            seen_tool[key] = idx
+            seen_tool.add(key)
 
-    # Pass 2: stale TOOL_ERROR tombstones + strip old think tags
-    cleaned: list[Any] = []
-    for idx, m in enumerate(out):
-        if isinstance(m, ToolMessage) and idx < cutoff:
-            content = m.content if isinstance(m.content, str) else str(m.content or "")
-            if content.startswith("TOOL_ERROR"):
-                cleaned.append(
-                    ToolMessage(
-                        content="[GC: resolved tool error]",
-                        tool_call_id=str(getattr(m, "tool_call_id", "") or "gc"),
-                        name=getattr(m, "name", None),
-                    )
-                )
-                continue
-        if isinstance(m, AIMessage) and idx < cutoff:
-            content = m.content if isinstance(m.content, str) else None
-            if isinstance(content, str) and "<think>" in content.lower():
-                new_c = THINK_STRIP_RE.sub("", content).strip()
-                if new_c != content:
-                    m = m.model_copy(update={"content": new_c})
-        cleaned.append(m)
-    return cleaned
+    for idx, m in enumerate(messages):
+        if idx >= cutoff or idx in drop_idx:
+            continue
+        if not isinstance(m, ToolMessage):
+            continue
+        content = m.content if isinstance(m.content, str) else str(m.content or "")
+        if content.startswith("TOOL_ERROR"):
+            drop_idx.add(idx)
+
+    if not drop_idx:
+        return messages
+    out = [m for i, m in enumerate(messages) if i not in drop_idx]
+    log.info("[gc-turn] drop-msgs dropped=%s keep=%s", len(drop_idx), len(out))
+    return out
 
 
 def _ensure_offline() -> None:
@@ -170,35 +167,24 @@ def compress_openai_messages(
     before_chars = sum(
         len(str(m.get("content") or "")) for m in out if isinstance(m, dict)
     )
+    char_budget = int(limit * 4 * 0.45)
 
-    if has_tool_history:
-        if saved_pct < 5.0 and before_chars > int(limit * 4 * 0.45):
-            cutoff = max(0, len(out) - protect)
-            chars_saved = 0
-            compacted_out: list[dict[str, Any]] = []
-            for idx, m in enumerate(out):
-                if (
-                    idx < cutoff
-                    and isinstance(m, dict)
-                    and m.get("role") == "tool"
-                    and isinstance(m.get("content"), str)
-                    and len(m["content"]) > 2400
-                ):
-                    raw_c = m["content"]
-                    new_c = (
-                        raw_c[:1400]
-                        + "\n...[tool output compacted]...\n"
-                        + raw_c[-600:]
-                    )
-                    chars_saved += max(0, len(raw_c) - len(new_c))
-                    compacted_out.append({**m, "content": new_c})
-                else:
-                    compacted_out.append(m)
-            out = compacted_out
-            if chars_saved > 0 and after > 0:
-                after = max(1, after - (chars_saved // 4))
+    if has_tool_history and saved_pct < 5.0 and before_chars > char_budget:
+        # KV-safe: drop oldest whole messages; never rewrite mid-prefix tool bodies.
+        target = max(char_budget, 1)
+        dropped = 0
+        while len(out) > protect:
+            chars = sum(len(str(m.get("content") or "")) for m in out if isinstance(m, dict))
+            if chars <= target:
+                break
+            out = out[1:]
+            dropped += 1
+        if dropped:
+            log.info("[headroom] drop-from-head dropped=%s keep=%s", dropped, len(out))
+            after = max(1, after - max(1, (before_chars - target) // 4)) if after > 0 else after
     elif (
-        use_mode == "agent"
+        not has_tool_history
+        and use_mode == "agent"
         and before >= 2500
         and after >= int(before * 0.98)
         and not _headroom_offline()
