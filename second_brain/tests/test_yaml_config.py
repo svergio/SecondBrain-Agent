@@ -25,9 +25,31 @@ def test_env_overrides_yaml_models(monkeypatch) -> None:
     monkeypatch.setenv("LOCAL_DECISION_MODEL", "env-decision-xyz")
     monkeypatch.setenv("LOCAL_TOOLS_MODEL", "env-tools-xyz")
     monkeypatch.setenv("LOCAL_VLM_MODEL", "env-vision-xyz")
+    monkeypatch.setenv("LOCAL_STT_MODEL", "env-stt-xyz")
     assert config.decision_model() == "env-decision-xyz"
     assert config.agent_model() == "env-tools-xyz"
     assert config.vision_model() == "env-vision-xyz"
+    assert config.stt_model() == "env-stt-xyz"
+
+
+def test_stt_model_from_yaml(tmp_path: Path, monkeypatch) -> None:
+    from second_brain import config
+
+    custom = tmp_path / "stt.yaml"
+    custom.write_text(
+        "models:\n  stt: whisper-from-yaml\n"
+        "audio:\n  language: en\n  base_url: http://127.0.0.1:9000/v1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SECOND_BRAIN_CONFIG", str(custom))
+    monkeypatch.delenv("LOCAL_STT_MODEL", raising=False)
+    monkeypatch.delenv("LOCAL_STT_LANG", raising=False)
+    monkeypatch.delenv("LOCAL_AUDIO_BASE_URL", raising=False)
+    monkeypatch.delenv("LOCAL_VLM_BASE_URL", raising=False)
+    config.invalidate_yaml_cache()
+    assert config.stt_model() == "whisper-from-yaml"
+    assert config.stt_language() == "en"
+    assert config.audio_api_base() == "http://127.0.0.1:9000/v1"
 
 
 def test_llm_env_aliases(monkeypatch) -> None:

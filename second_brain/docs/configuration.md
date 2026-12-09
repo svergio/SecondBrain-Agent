@@ -5,7 +5,7 @@
 | Слой | Файл | Что хранить |
 |---|---|---|
 | Секреты и пути | `.env` | API-ключи, URL серверов, абсолютный путь к vault |
-| Поведение агентов | `config/second_brain.yaml` | Модели по ролям, тулы, `max_steps`, семейства |
+| Поведение агентов | `config/second_brain.yaml` | Модели по ролям, тулы, `max_steps`, тематические разделы |
 
 Приоритет при чтении: **переменная окружения → YAML → нейтральный fallback в коде**.
 
@@ -61,6 +61,9 @@
 | `INCOMING_PDF_USE_VLM` / `INCOMING_PDF_FORCE_VLM` | VLM-fallback для PDF |
 | `INCOMING_PDF_VISION_MIN_CHARS` | Порог «силы» текста на страницу |
 | `JEV_ENABLED` / `JEV_BASE_URL` / `JEV_API_KEY` | Опциональный гейт wiki |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Telegram-бот (`telegram-loop`) |
+| `LOCAL_STT_MODEL` / `LOCAL_STT_LANG` / `LOCAL_STT_PROMPT` | Перекрытие YAML `models.stt` / `audio.*` |
+| `LOCAL_AUDIO_BASE_URL` / `LOCAL_AUDIO_API_KEY` | Отдельный endpoint для `/audio/transcriptions` |
 
 ---
 
@@ -78,9 +81,14 @@ models:
   tools: your-fast-model      # может совпадать с decision
   vision: your-vlm-model
   coder: your-coder-model
+  stt: Qwen3-ASR-1.7B-8bit   # или whisper-large-v3 / другая ASR на /audio/transcriptions
   embeddings:
     backend: st
     model: sentence-transformers/all-MiniLM-L6-v2
+
+audio:
+  # base_url: http://127.0.0.1:8000/v1   # опционально; иначе LLM/VLM base
+  language: Russian
 
 harness:
   headroom_enabled: true
@@ -108,6 +116,7 @@ pipelines:
     tools: [vault_rag, obsidian_search]
 
 vault:
+  # families = тематические разделы vault (Areas/Resources), корневые папки вроде Homelab/
   families:
     - AI
     - Homelab
@@ -126,6 +135,8 @@ vault:
   incoming_convert:
     use_vlm: true
 ```
+
+`vault.families` — список **тематических разделов** (корневых папок). В терминах PARA это ближе к Areas / Resources, не к «семьям». Ключ `families` в YAML сохранён для совместимости с полем frontmatter `family:`.
 
 Подстройте `tools` и `max_steps` под свою задачу: меньше шагов — быстрее и дешевле; больше — глубже обход vault/web.
 

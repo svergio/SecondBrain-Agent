@@ -6,7 +6,7 @@
    - `LLM_API_KEY` / `OMLX_API_KEY` — если провайдер требует ключ (для локальных часто пусто)
    - `SECOND_BRAIN_VAULT` — абсолютный путь к Obsidian vault
    - `OBSIDIAN_API_KEY` (+ host/port) — Local REST API
-3. Скопируйте `config/second_brain.example.yaml` → `config/second_brain.yaml` и укажите id моделей на ролях `decision` / `tools` / `vision` (или одну модель на все роли).
+3. Скопируйте `config/second_brain.example.yaml` → `config/second_brain.yaml` и укажите id моделей на ролях `decision` / `tools` / `vision` / `stt` (или одну chat-модель на text-роли; `stt` — отдельный ASR id на `/audio/transcriptions`).
 4. Проверка здоровья:
 
 ```bash
@@ -17,6 +17,19 @@ python scripts/second_brainctl.py status
 
 ```bash
 python scripts/second_brainctl.py incoming-convert
+```
+
+Аудио из той же drop-зоны (`Raw/incoming/*.{ogg,mp3,wav,…}`) → `Raw/inbox/`:
+
+```bash
+python scripts/second_brainctl.py audio-ingest
+```
+
+Telegram-бот (черновики + голос через STT + `/ask`):
+
+```bash
+./scripts/telegram_bot_agent.sh
+# или: python scripts/second_brainctl.py telegram-loop
 ```
 
 6. Небольшой батч курации Raw:
@@ -39,7 +52,9 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 |---|---|
 | `status` / `monitor` | Локи, очереди, зонд LLM-endpoint |
 | `incoming-convert` | PDF/DOCX → markdown в Raw |
-| `curate-raw` | Decide + синтез семейных заметок |
+| `audio-ingest` / `audio-loop` | Аудио из `Raw/incoming/` → STT → `Raw/inbox/` |
+| `telegram` / `telegram-loop` | Telegram: inbox + голос (STT) + `/ask` |
+| `curate-raw` | Decide + синтез заметок тематических разделов |
 | `vlm-ingest --path …` | Скриншот / картинка → Raw inbox |
 | `thought-batch` / `thought-write` | Глубокие заметки из Raw |
 | `wiki-search` / `wiki-write` / `wiki-link` / `wiki-audit` | Wiki-пайплайн |
