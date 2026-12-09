@@ -1070,8 +1070,11 @@ def run_hybrid_orchestrate(
         if stop_requested():
             logging.warning("[hybrid] stop requested after cycle %s — exit clean", n)
             break
-        # Between cycles: light GC on queues (VRAM keep planner warm)
-        broker.gc_queues()
+        # Between cycles: shared-context GC (queues, sessions, todos, snapshots)
+        try:
+            broker.gc_shared_context()
+        except Exception:  # noqa: BLE001
+            broker.gc_queues()
         time.sleep(max(3, sleep_seconds))
 
     return {

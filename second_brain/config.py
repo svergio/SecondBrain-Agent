@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -44,6 +45,16 @@ DEFAULT_VAULT_FAMILIES = [
 ]
 DEFAULT_PROTECTED_FOLDERS = ["Важно"]
 
+_COMPUTE_TODO_TOOLS = frozenset(
+    {
+        "duckdb_query",
+        "duckdb_schema",
+        "jupyter_exec",
+        "todowrite",
+        "todoread",
+    }
+)
+
 _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
     "curate_decide": frozenset(
         {
@@ -56,6 +67,8 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "list_skills",
             "load_skill",
             "calendar_now",
+            "todowrite",
+            "todoread",
         }
     ),
     "curate_stage": frozenset(
@@ -74,6 +87,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "calendar_now",
             "vault_delete_safe",
         }
+        | _COMPUTE_TODO_TOOLS
     ),
     "curate_write": frozenset(
         {
@@ -89,6 +103,11 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "vision_peek",
             "transcribe_audio",
             "delegate_to_inkling",
+            "duckdb_query",
+            "duckdb_schema",
+            "jupyter_exec",
+            "todowrite",
+            "todoread",
         }
     ),
     "wiki_extract": frozenset(
@@ -131,6 +150,9 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "load_skill",
             "calendar_now",
             "delegate_to_inkling",
+            "duckdb_query",
+            "duckdb_schema",
+            "jupyter_exec",
         }
     ),
     "intake": frozenset(
@@ -147,6 +169,11 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "list_skills",
             "load_skill",
             "delegate_to_inkling",
+            "duckdb_query",
+            "duckdb_schema",
+            "jupyter_exec",
+            "todowrite",
+            "todoread",
         }
     ),
     "query": frozenset(
@@ -164,6 +191,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "load_skill",
             "calendar_now",
         }
+        | _COMPUTE_TODO_TOOLS
     ),
     "hybrid_planner": frozenset(
         {
@@ -177,32 +205,37 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "calendar_now",
             "list_skills",
             "load_skill",
+            "todowrite",
+            "todoread",
+            "duckdb_query",
+            "duckdb_schema",
+            "jupyter_exec",
         }
     ),
 }
 
 _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
-    "curate_decide": 6,
-    "curate_stage": 16,
+    "curate_decide": 16,
+    "curate_stage": 32,
     "curate_write": 3,
     "wiki_extract": 8,
     "wiki_write": 4,
     "thought_write": 4,
     "intake": 10,
     "query": 16,
-    "hybrid_planner": 10,
+    "hybrid_planner": 24,
 }
 
 _PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
-    "curate_decide": 6144,
-    "curate_stage": 8192,
+    "curate_decide": 8192,
+    "curate_stage": 12288,
     "curate_write": 24576,
     "wiki_extract": 4096,
     "wiki_write": 12288,
     "thought_write": 16384,
     "intake": 8192,
     "query": 8192,
-    "hybrid_planner": 2048,
+    "hybrid_planner": 4096,
 }
 
 _DEFAULT_PIPELINE_TOOLS = _PIPELINE_TOOL_DEFAULTS
@@ -967,11 +1000,110 @@ def pipeline_max_tokens(name: str, default: int | None = None) -> int:
         return max(64, int(fallback))
 
 
+_SYSTEM_VAULT_TOP_DIRS = frozenset(
+    {
+        "Raw",
+        "Wiki",
+        "Важно",
+        "Hubs",
+        "Bases",
+        "Canvas",
+        "Promotion",
+        "Экспорты чатов",
+        ".obsidian",
+        ".trash",
+        ".git",
+    }
+)
+
+
+def _custom_families_path(vault: Path | None = None) -> Path:
+    root = vault or vault_root()
+    return root / "Raw" / "_machine" / "custom-families.json"
+
+
+def _load_custom_families(vault: Path | None = None) -> list[str]:
+    path = _custom_families_path(vault)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if isinstance(data, dict):
+        items = data.get("families") or []
+    elif isinstance(data, list):
+        items = data
+    else:
+        return []
+    return [str(x).strip() for x in items if str(x).strip()]
+
+
+def _discover_vault_family_dirs(vault: Path | None = None) -> list[str]:
+    root = vault or vault_root()
+    if not root.is_dir():
+        return []
+    found: list[str] = []
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        name = child.name
+        if name.startswith(".") or name in _SYSTEM_VAULT_TOP_DIRS:
+            continue
+        if (child / "_Index.md").is_file() or any(child.glob("*.md")):
+            found.append(name)
+    return found
+
+
 def vault_families() -> list[str]:
     raw = yaml_get("vault", "families", default=None)
-    if isinstance(raw, list) and raw:
-        return [str(x).strip() for x in raw if str(x).strip()]
-    return list(DEFAULT_VAULT_FAMILIES)
+    base = (
+        [str(x).strip() for x in raw if str(x).strip()]
+        if isinstance(raw, list) and raw
+        else list(DEFAULT_VAULT_FAMILIES)
+    )
+    merged: list[str] = []
+    seen: set[str] = set()
+    for name in [*base, *_load_custom_families(), *_discover_vault_family_dirs()]:
+        key = name.strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        merged.append(key)
+    return merged
+
+
+def discover_or_register_family(name: str, *, vault: Path | None = None) -> str:
+    """Register a new PascalCase/kebab-case family folder + custom-families.json entry."""
+    raw = (name or "").strip().replace(" ", "-")
+    raw = re.sub(r"[^A-Za-z0-9_-]+", "", raw)
+    if not raw or raw in _SYSTEM_VAULT_TOP_DIRS or raw.startswith("."):
+        return "Ideas"
+    if not re.match(r"^[A-Za-z][A-Za-z0-9_-]{1,63}$", raw):
+        return "Ideas"
+    known = vault_families()
+    if raw in known:
+        return raw
+    root = vault or vault_root()
+    family_dir = root / raw
+    family_dir.mkdir(parents=True, exist_ok=True)
+    index = family_dir / "_Index.md"
+    if not index.is_file():
+        index.write_text(
+            f"---\ntitle: \"{raw}\"\ntype: hub\nstatus: active\ntags:\n  - family\n  - hub\n---\n\n"
+            f"# {raw}\n\nDynamically registered vault family.\n",
+            encoding="utf-8",
+        )
+    path = _custom_families_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = _load_custom_families(root)
+    if raw not in existing:
+        existing.append(raw)
+        path.write_text(
+            json.dumps({"families": existing}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    return raw
 
 
 def protected_folders() -> list[str]:

@@ -62,7 +62,7 @@ def test_tool_budget_middleware_soft_landing() -> None:
     assert TOOL_BUDGET_LANDING_MSG in str(captured["messages"][-1].content)
 
 
-def test_tool_budget_strips_empty_tools_without_tool_history() -> None:
+def test_tool_budget_keeps_schemas_without_tool_history() -> None:
     from second_brain.harness import TOOL_BUDGET_LANDING_MSG, ToolBudgetMiddleware
 
     counter = {"n": 2}
@@ -83,7 +83,7 @@ def test_tool_budget_strips_empty_tools_without_tool_history() -> None:
         tools=list(fake_tools),
     )
     mw.wrap_model_call(req, handler)
-    assert captured["tools"] == []
+    assert captured["tools"] == fake_tools
     assert captured["tool_choice"] == "none"
     assert TOOL_BUDGET_LANDING_MSG in str(captured["messages"][-1].content)
 
@@ -371,7 +371,9 @@ def test_run_inkling_delegate_deep_search_contract(tmp_path: Path) -> None:
     assert captured.get("max_steps") == 24
     tools = set(captured.get("include_tools") or [])
     assert tools == set(mb.DELEGATE_INKLING_TOOLS)
-    assert tools == {"sequentialthinking", "web_search", "fetch_url", "scrape_site", "calendar_now"}
+    assert {"sequentialthinking", "web_search", "fetch_url", "scrape_site", "calendar_now"} <= tools
+    assert {"duckdb_query", "jupyter_exec", "todowrite", "todoread"} <= tools
+    assert "vault_rag" not in tools
     assert "vault_rag" not in tools
     prompt = str(captured.get("system_prompt") or "")
     assert "Research Dossier" in prompt or "DeepSearch" in prompt or "dossier" in prompt.lower()

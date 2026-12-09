@@ -74,7 +74,7 @@ def test_decide_curation_plan_calls_agent_loop(tmp_path: Path) -> None:
     assert "fetch_url" not in tools
     assert "scrape_site" not in tools
     assert calls[0]["enable_delegate"] is False
-    assert int(calls[0]["max_steps"] or 0) == 6
+    assert int(calls[0]["max_steps"] or 0) == 16
     assert plan["singles"][0]["family"] == "Homelab"
 
 

@@ -9,6 +9,7 @@ Never interleave A/B mid-batch. Never thrash three models inside one handler.
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import time
@@ -19,6 +20,7 @@ from typing import Any, Callable
 from langchain_core.messages import HumanMessage
 
 from . import config
+from .agent_session import gc_agent_sessions
 from .gpu_lock import acquire_gpu
 from .llm import extract_message_text, make_chat_openai
 from .llm_usage import configure_usage_log
@@ -31,6 +33,7 @@ from .mainw_forensics import (
     snapshot_call_context,
 )
 from .omlx_models import fetch_running_models, list_available_models, model_is_ready, swap_unload_model
+from .revisions import gc_snapshots
 from .stop_flag import stop_requested
 
 TOKEN_BUDGETS = (8192, 12288, 16384, 24576, 32768)
@@ -154,6 +157,25 @@ class ModelBroker:
         if cleared:
             logging.info("[model-broker] gc_queues dropped=%s", cleared)
         return cleared
+
+    def gc_shared_context(self) -> dict[str, Any]:
+        """Phase-boundary GC: queues, sessions, todos, revision snapshots, then gc.collect()."""
+        from .tools import gc_agent_todos
+
+        queues = self.gc_queues()
+        sessions = gc_agent_sessions(self.vault)
+        todos = gc_agent_todos(self.vault)
+        snaps = gc_snapshots(self.vault, keep_per_note=5)
+        collected = gc.collect()
+        out = {
+            "queues": queues,
+            "sessions": sessions,
+            "todos": todos,
+            "snapshots": snaps,
+            "py_collected": collected,
+        }
+        logging.info("[model-broker] gc_shared_context %s", out)
+        return out
 
     def gc_vram(self, keep: str) -> dict[str, Any]:
         """Unload every ready model except keep (llama-swap GC before heavy rotate)."""
@@ -281,6 +303,12 @@ class ModelBroker:
                 self._save()
             else:
                 self.assert_phase_queue_clear(current)
+
+        if current and current != target:
+            try:
+                self.gc_shared_context()
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("[model-broker] gc_shared_context failed: %s", exc)
 
         # Mid-batch delegate skips phase-boundary queue checks; still allow_swap for VRAM.
         return self.switch_active_model(
@@ -757,6 +785,11 @@ DELEGATE_INKLING_TOOLS = frozenset(
         "fetch_url",
         "scrape_site",
         "calendar_now",
+        "duckdb_query",
+        "duckdb_schema",
+        "jupyter_exec",
+        "todowrite",
+        "todoread",
     }
 )
 
@@ -775,6 +808,11 @@ VAULT_HANDS_INKLING_TOOLS = frozenset(
         "load_skill",
         "list_skills",
         "calendar_now",
+        "duckdb_query",
+        "duckdb_schema",
+        "jupyter_exec",
+        "todowrite",
+        "todoread",
     }
 )
 
@@ -785,9 +823,9 @@ def run_inkling_delegate(
     *,
     return_model: str = "",
     inkling_model: str = "",
-    max_steps: int = 24,
+    max_steps: int = 32,
     max_answer_chars: int = 24000,
-    max_tokens: int = 8192,
+    max_tokens: int = 12288,
     allow_mid_batch_delegate: bool = True,
 ) -> str:
     """Rotate to inkling, run a DeepSearch tool loop, rotate back, return dossier.

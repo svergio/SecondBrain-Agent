@@ -62,8 +62,8 @@ harness:
 
 pipelines:
   curate_decide:
-    max_steps: 6
-    max_tokens: 6144
+    max_steps: 16
+    max_tokens: 8192
     tools:
       - sequentialthinking
       - vault_rag
@@ -74,9 +74,11 @@ pipelines:
       - list_skills
       - load_skill
       - calendar_now
+      - todowrite
+      - todoread
   curate_stage:
-    max_steps: 16
-    max_tokens: 8192
+    max_steps: 32
+    max_tokens: 12288
     tools:
       - sequentialthinking
       - vault_rag
@@ -91,6 +93,11 @@ pipelines:
       - load_skill
       - calendar_now
       - vault_delete_safe
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
   curate_write:
     max_steps: 3
     max_tokens: 24576
@@ -107,6 +114,11 @@ pipelines:
       - vision_peek
       - transcribe_audio
       - delegate_to_inkling
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
   wiki_extract:
     max_steps: 8
     max_tokens: 4096
@@ -149,6 +161,9 @@ pipelines:
       - load_skill
       - calendar_now
       - delegate_to_inkling
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
   intake:
     max_steps: 10
     max_tokens: 8192
@@ -165,6 +180,11 @@ pipelines:
       - list_skills
       - load_skill
       - delegate_to_inkling
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
   query:
     max_steps: 16
     max_tokens: 8192
@@ -181,9 +201,14 @@ pipelines:
       - list_skills
       - load_skill
       - calendar_now
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
   hybrid_planner:
-    max_steps: 10
-    max_tokens: 2048
+    max_steps: 24
+    max_tokens: 4096
     tools:
       - sequentialthinking
       - vault_rag
@@ -195,6 +220,11 @@ pipelines:
       - calendar_now
       - list_skills
       - load_skill
+      - todowrite
+      - todoread
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
 
 vault:
   rag:

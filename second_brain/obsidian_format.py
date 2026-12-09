@@ -165,6 +165,41 @@ def sanitize_obsidian_note(text: str, *, note_rel: str = "", vault_root: str = "
     return body
 
 
+EPISTEMIC_TAGS = frozenset(
+    {
+        "evidence",
+        "conclusion",
+        "definition",
+        "architecture",
+        "runbook",
+        "comparison",
+        "postmortem",
+    }
+)
+
+_EPISTEMIC_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("runbook", ("## runbook", "## how to", "## steps", "## procedure", "## ходы", "## инструкция")),
+    ("architecture", ("## architecture", "## design", "## system", "## архитектура", "## дизайн")),
+    ("definition", ("## definition", "## glossary", "## определение", "## глоссарий")),
+    ("comparison", ("## comparison", "## vs ", "## trade-off", "## сравнение")),
+    ("postmortem", ("## postmortem", "## incident", "## root cause", "## постмортем")),
+    ("conclusion", ("## conclusion", "## итог", "## вывод", "## tl;dr", "> [!abstract]")),
+    ("evidence", ("## evidence", "## sources", "## источники", "## verified", "[e1]")),
+)
+
+
+def infer_epistemic_tags(text: str, *, limit: int = 2) -> list[str]:
+    """Infer arXiv:2509.20187 epistemic role tags from headings/callouts."""
+    body = (text or "").lower()
+    found: list[str] = []
+    for tag, hints in _EPISTEMIC_HINTS:
+        if any(h in body for h in hints):
+            found.append(tag)
+        if len(found) >= max(1, limit):
+            break
+    return found
+
+
 def ensure_frontmatter(
     text: str,
     *,
@@ -187,6 +222,10 @@ def ensure_frontmatter(
         t = _sanitize_tag(candidate)
         if t and t not in tag_list:
             tag_list.append(t)
+    if not any(t in EPISTEMIC_TAGS for t in tag_list):
+        for epi in infer_epistemic_tags(body):
+            if epi not in tag_list:
+                tag_list.append(epi)
     if not tag_list:
         tag_list.append("second-brain")
 

@@ -743,6 +743,267 @@ def tool_obsidian_put(path: str, content: str) -> str:
     return f"wrote http={status} path={rel} chars={len(content)} {body[:200]}"
 
 
+def _todos_dir(vault: Path | None = None) -> Path:
+    root = Path(vault) if vault is not None else config.vault_root()
+    return root / "Raw" / "_machine" / "agent_todos"
+
+
+def _todo_path(scope: str, vault: Path | None = None) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "-", (scope or "global-tandem").strip()).strip("-._") or "global-tandem"
+    return _todos_dir(vault) / f"{safe[:120]}.json"
+
+
+def tool_todoread(scope: str = "global-tandem") -> str:
+    """Read the persistent agent todo board for this session/pipeline scope."""
+    path = _todo_path(scope)
+    if not path.is_file():
+        return f"# Todos ({scope})\n\n(empty)\n"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return f"TOOL_ERROR todos: {exc}"
+    todos = list(data.get("todos") or [])
+    lines = [f"# Todos ({scope})", ""]
+    for t in todos:
+        st = str(t.get("status") or "pending")
+        mark = {"completed": "[x]", "cancelled": "[-]", "in_progress": "[~]"}.get(st, "[ ]")
+        owner = str(t.get("owner") or "")
+        oid = str(t.get("id") or "")
+        content = str(t.get("content") or "")
+        lines.append(f"- {mark} {oid}: {content}" + (f" ({owner})" if owner else ""))
+    return "\n".join(lines) + "\n"
+
+
+def tool_todowrite(todos_json: str, scope: str = "global-tandem") -> str:
+    """Replace/update the todo board. Pass a JSON list of {id,content,status,owner}."""
+    raw = (todos_json or "").strip()
+    try:
+        payload = json.loads(raw) if raw.startswith("[") or raw.startswith("{") else json.loads(f"[{raw}]")
+    except json.JSONDecodeError as exc:
+        return f"TOOL_ERROR todowrite: invalid JSON ({exc})"
+    if isinstance(payload, dict) and "todos" in payload:
+        items = list(payload.get("todos") or [])
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return "TOOL_ERROR todowrite: expected JSON list of todos"
+    cleaned: list[dict[str, Any]] = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        cleaned.append(
+            {
+                "id": str(item.get("id") or f"t{i+1}"),
+                "content": str(item.get("content") or "").strip(),
+                "status": str(item.get("status") or "pending").strip().lower(),
+                "owner": str(item.get("owner") or "").strip().lower(),
+            }
+        )
+    path = _todo_path(scope)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"scope": scope, "todos": cleaned}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return tool_todoread(scope)
+
+
+def gc_agent_todos(vault: Path | None = None) -> dict[str, Any]:
+    """Prune completed/cancelled todos; keep pending/in_progress."""
+    root = _todos_dir(vault)
+    if not root.is_dir():
+        return {"ok": True, "pruned": 0}
+    pruned = 0
+    for path in root.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            todos = list(data.get("todos") or [])
+            active = [t for t in todos if str(t.get("status") or "") in {"pending", "in_progress"}]
+            done_n = len(todos) - len(active)
+            if done_n <= 0:
+                continue
+            data["todos"] = active
+            data["completed_pruned"] = int(data.get("completed_pruned") or 0) + done_n
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            pruned += done_n
+        except Exception:  # noqa: BLE001
+            continue
+    return {"ok": True, "pruned": pruned}
+
+
+def _mcp_http_call(
+    base_url: str,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    timeout: int = 60,
+) -> str:
+    """Streamable-HTTP MCP tools/call with initialize handshake."""
+    base = (base_url or "").rstrip("/")
+    if not base:
+        raise RuntimeError("mcp base_url required")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    session_id = ""
+
+    def _post(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        nonlocal session_id
+        body = json.dumps(payload).encode("utf-8")
+        req_headers = dict(headers)
+        if session_id:
+            req_headers["Mcp-Session-Id"] = session_id
+        req = urllib.request.Request(base, data=body, headers=req_headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_INSECURE) as resp:
+            sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or ""
+            if sid:
+                session_id = sid
+            raw = resp.read().decode("utf-8", errors="replace")
+        text = raw
+        if "data:" in raw:
+            parts = [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")]
+            if parts:
+                text = parts[-1]
+        try:
+            data = json.loads(text) if text.strip() else {}
+        except json.JSONDecodeError:
+            data = {"raw": text}
+        return data if isinstance(data, dict) else {"result": data}, session_id
+
+    _post(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "second-brain", "version": "1.0"},
+            },
+        }
+    )
+    try:
+        _post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    except Exception:  # noqa: BLE001
+        pass
+    data, _ = _post(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments or {}},
+        }
+    )
+    if data.get("error"):
+        return f"TOOL_ERROR mcp:{tool_name}: {json.dumps(data['error'], ensure_ascii=False)[:800]}"
+    result = data.get("result") if isinstance(data, dict) else data
+    if isinstance(result, dict):
+        content = result.get("content") or result.get("structuredContent") or result
+        if isinstance(content, list):
+            bits = []
+            for item in content:
+                if isinstance(item, dict) and item.get("text"):
+                    bits.append(str(item["text"]))
+                else:
+                    bits.append(json.dumps(item, ensure_ascii=False) if not isinstance(item, str) else item)
+            return "\n".join(bits)[:50_000]
+        if isinstance(content, str):
+            return content[:50_000]
+        return json.dumps(content, ensure_ascii=False)[:50_000]
+    return str(result)[:50_000]
+
+
+def _duckdb_url() -> str:
+    return (config.env("DUCKDB_MCP_URL", "http://127.0.0.1:4041/mcp") or "http://127.0.0.1:4041/mcp").rstrip("/")
+
+
+def _jupyter_url() -> str:
+    return (config.env("JUPYTER_MCP_URL", "http://127.0.0.1:4040/mcp") or "http://127.0.0.1:4040/mcp").rstrip("/")
+
+
+def _duckdb_local_fallback(sql: str) -> str:
+    try:
+        import duckdb  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        return f"TOOL_ERROR duckdb unavailable: {exc}"
+    db_path = config.env("DUCKDB_PATH", "") or str(config.vault_root() / "Raw" / "_machine" / "analytics.duckdb")
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(db_path)
+    try:
+        cur = con.execute(sql)
+        cols = [d[0] for d in (cur.description or [])]
+        rows = cur.fetchmany(200)
+        if not cols:
+            return f"ok rows={cur.rowcount if cur.rowcount is not None else 0}"
+        lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join("---" for _ in cols) + " |"]
+        for row in rows:
+            lines.append("| " + " | ".join(str(x) for x in row) + " |")
+        return "\n".join(lines)
+    finally:
+        con.close()
+
+
+def tool_duckdb_query(sql: str) -> str:
+    """Execute analytical SQL via duckdb-mcp (Excel replacement). Falls back to local duckdb."""
+    sql_s = (sql or "").strip()
+    if not sql_s:
+        raise ValueError("sql required")
+    try:
+        return _mcp_http_call(_duckdb_url(), "execute_query", {"sql": sql_s}, timeout=90)
+    except Exception as exc:  # noqa: BLE001
+        fb = _duckdb_local_fallback(sql_s)
+        if fb.startswith("TOOL_ERROR"):
+            return f"TOOL_ERROR duckdb_query mcp={exc}; fallback={fb}"
+        return f"(duckdb local fallback after mcp error: {exc})\n{fb}"
+
+
+def tool_duckdb_schema(action: str = "list_tables", table: str = "") -> str:
+    """Inspect analytics.duckdb schema via duckdb-mcp (list_tables / list_columns)."""
+    act = (action or "list_tables").strip().lower()
+    try:
+        if act == "list_columns":
+            return _mcp_http_call(
+                _duckdb_url(),
+                "list_columns",
+                {"table_name": (table or "").strip() or "main"},
+                timeout=60,
+            )
+        return _mcp_http_call(_duckdb_url(), "list_tables", {}, timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        if act == "list_columns" and table:
+            return _duckdb_local_fallback(f"DESCRIBE {table}")
+        return _duckdb_local_fallback("SHOW TABLES")
+
+
+def tool_jupyter_exec(code: str, timeout_sec: int = 30) -> str:
+    """Execute Python in jupyter-mcp kernel; falls back to local python -c."""
+    code_s = (code or "").strip()
+    if not code_s:
+        raise ValueError("code required")
+    timeout = max(5, min(int(timeout_sec or 30), 180))
+    try:
+        return _mcp_http_call(
+            _jupyter_url(),
+            "execute_code",
+            {"code": code_s, "timeout": timeout},
+            timeout=timeout + 15,
+        )
+    except Exception as exc:  # noqa: BLE001
+        try:
+            proc = subprocess.run(
+                ["python3", "-c", code_s],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=str(config.REPO_ROOT),
+            )
+            out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+            return f"(jupyter local fallback after mcp error: {exc})\n{out[:20_000]}"
+        except Exception as exc2:  # noqa: BLE001
+            return f"TOOL_ERROR jupyter_exec mcp={exc}; local={exc2}"
+
+
 def build_tools(
     thinking: SequentialThinkingSession,
     on_tool: Callable[[str], None] | None = None,
@@ -752,6 +1013,7 @@ def build_tools(
     broker: Any | None = None,
     enable_delegate: bool = False,
     parent_model: str = "",
+    session_id: str = "",
 ) -> list[Any]:
     def _wrap(name: str, fn: Callable[..., str]) -> Callable[..., str]:
         def inner(**kwargs: Any) -> str:
@@ -916,6 +1178,33 @@ def build_tools(
         """Load an agent SKILL.md (or references/<ref>) by name. Use before OFM/bases/canvas writes."""
         return _wrap("load_skill", lambda **_: tool_load_skill(name, ref))()
 
+    todo_scope = (session_id or "global-tandem").strip() or "global-tandem"
+
+    @tool
+    def todoread(scope: str = "") -> str:
+        """Read the persistent agent todo board (working plan across model rotations)."""
+        return _wrap("todoread", lambda **_: tool_todoread(scope or todo_scope))()
+
+    @tool
+    def todowrite(todos_json: str, scope: str = "") -> str:
+        """Create/update the todo board. Pass JSON list of {id,content,status,owner}."""
+        return _wrap("todowrite", lambda **_: tool_todowrite(todos_json, scope or todo_scope))()
+
+    @tool
+    def duckdb_query(sql: str) -> str:
+        """Run analytical SQL on analytics.duckdb (replaces Excel). Prefer for tables/aggregations."""
+        return _wrap("duckdb_query", lambda **_: tool_duckdb_query(sql))()
+
+    @tool
+    def duckdb_schema(action: str = "list_tables", table: str = "") -> str:
+        """Inspect DuckDB tables/columns (list_tables or list_columns)."""
+        return _wrap("duckdb_schema", lambda **_: tool_duckdb_schema(action, table))()
+
+    @tool
+    def jupyter_exec(code: str, timeout_sec: int = 30) -> str:
+        """Execute Python in the Jupyter kernel for exact math/scripts."""
+        return _wrap("jupyter_exec", lambda **_: tool_jupyter_exec(code, timeout_sec))()
+
     tools = [
         read_file,
         write_file,
@@ -941,6 +1230,11 @@ def build_tools(
         sequentialthinking,
         list_skills,
         load_skill,
+        todoread,
+        todowrite,
+        duckdb_query,
+        duckdb_schema,
+        jupyter_exec,
     ]
 
     if enable_delegate and broker is not None:

@@ -25,7 +25,9 @@ Before classifying candidates or naming target notes, scan the candidate titles,
 
 ## Naming & Family Rules
 
-- Allowed families (`family`): Ideas, Creative, Startups, AI, Work-Dev, Pet-Projects, Homelab, Roleplay, Life, Entertainment.
+- Preferred families (`family`): Ideas, Creative, Startups, AI, Work-Dev, Pet-Projects, Homelab, Roleplay, Life, Entertainment — plus any existing top-level vault family folders.
+- You MAY propose a new PascalCase or kebab-case `family` (e.g. `Data-Engineering`, `Security-OSINT`, `Hardware-Audio`, `Research`, `Project`) when the topic clearly belongs to a domain not covered by the preferred list. The pipeline will create the folder and `_Index.md` hub automatically.
+- Prefer epistemic retrieval tags in `tags` when applicable (without `#`): `evidence`, `conclusion`, `definition`, `architecture`, `runbook`, `comparison`, `postmortem`.
 - Language:
   - {note_language_instruction}
   - `title` must be a concrete topical title in `{note_language}` without dates, timestamps, or bot/platform prefixes.

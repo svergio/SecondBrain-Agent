@@ -18,8 +18,16 @@ def skills_root() -> Path:
     override = config.env("SECOND_BRAIN_SKILLS_ROOT", "")
     if override:
         return Path(override).expanduser().resolve()
-    # local-llm-agent (REPO_ROOT) -> BibLLMsteak/.agents/skills
-    return (config.REPO_ROOT.parent / ".agents" / "skills").resolve()
+    # Standalone SecondBrain-Agent: <repo>/.agents/skills
+    # Nested under BibLLMsteak/local-llm-agent/tools: BibLLMsteak/.agents/skills
+    candidates = [
+        (config.REPO_ROOT / ".agents" / "skills").resolve(),
+        (config.REPO_ROOT.parent / ".agents" / "skills").resolve(),
+    ]
+    for path in candidates:
+        if path.is_dir():
+            return path
+    return candidates[0]
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:

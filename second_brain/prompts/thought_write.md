@@ -15,6 +15,7 @@ Rules (do NOT copy this instruction text into the document):
 - Roles: human goal/constraint/fact vs model reply; mark superseded model answers as replaced.
 - Use Obsidian Flavored Markdown:
   - Start with YAML frontmatter (`---`) properties: `title`, `created`, `family`, `type: thought`, `status: active`, `tags` (list without `#`), `aliases`. Quote wikilinks inside YAML: `"[[Note]]"`.
+  - Include at least one epistemic retrieval tag when it fits: `evidence`, `conclusion`, `definition`, `architecture`, `runbook`, `comparison`, `postmortem` (arXiv:2509.20187).
   - Inside sections use Obsidian Callouts for emphasis: `> [!abstract] TL;DR`, `> [!tip] Practical tip`, `> [!warning] Limits and traps`.
   - Internal links as `[[Family/Note|Text]]` or `[[Wiki/Technologies/Name|Name]]` (in tables escape pipe as `[[Note\|Alias]]`). External links only as `[Text](https://...)` from the dossier.
   - If screenshots under `Raw/скрины/` apply, embed with `![[Raw/скрины/filename.png|600]]`.

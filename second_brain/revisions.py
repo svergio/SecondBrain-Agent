@@ -269,3 +269,38 @@ def rollback_window(
         "count": len(results),
         "results": results,
     }
+
+
+def gc_snapshots(vault: Path, *, keep_per_note: int = 5) -> dict[str, Any]:
+    """Keep the newest N revision snapshots per note; delete older meta+md pairs."""
+    keep = max(1, int(keep_per_note))
+    rev_dir = revisions_dir(vault)
+    by_rel: dict[str, list[dict[str, Any]]] = {}
+    for meta_path in rev_dir.glob(f"*{META_SUFFIX}"):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        rel = str(meta.get("rel") or "").strip()
+        if not rel:
+            continue
+        meta["_meta_path"] = str(meta_path)
+        by_rel.setdefault(rel, []).append(meta)
+    deleted = 0
+    for rel, items in by_rel.items():
+        items.sort(key=lambda m: str(m.get("ts") or ""), reverse=True)
+        for old in items[keep:]:
+            rid = str(old.get("id") or "")
+            meta_path = Path(str(old.get("_meta_path") or ""))
+            md_path = rev_dir / f"{rid}.md"
+            try:
+                if meta_path.is_file():
+                    meta_path.unlink()
+                if md_path.is_file():
+                    md_path.unlink()
+                deleted += 1
+            except OSError:
+                continue
+    return {"ok": True, "deleted": deleted, "keep_per_note": keep}

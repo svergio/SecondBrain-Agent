@@ -81,15 +81,19 @@ def test_pipeline_tools_and_steps_from_yaml() -> None:
     assert "vault_rag" in decide
     assert "web_search" not in decide
     assert "fetch_url" not in decide
-    assert config.pipeline_max_steps("curate_decide") == 6
+    assert config.pipeline_max_steps("curate_decide") == 16
+    assert "todowrite" in decide
+    assert "todoread" in decide
 
     stage = config.pipeline_tools("curate_stage")
     assert "web_search" in stage
     assert "scrape_site" in stage
     assert "vault_rag" in stage
     assert "obsidian_put" not in stage
-    assert config.pipeline_max_steps("curate_stage") == 16
-    assert config.pipeline_max_tokens("curate_stage") == 8192
+    assert "duckdb_query" in stage
+    assert "jupyter_exec" in stage
+    assert config.pipeline_max_steps("curate_stage") == 32
+    assert config.pipeline_max_tokens("curate_stage") == 12288
 
     for write_pipe in ("curate_write", "wiki_write", "thought_write"):
         tools = config.pipeline_tools(write_pipe)
@@ -103,10 +107,12 @@ def test_pipeline_tools_and_steps_from_yaml() -> None:
     assert config.pipeline_max_tokens("curate_write") == 24576
     assert config.pipeline_max_tokens("thought_write") == 16384
     assert config.pipeline_max_tokens("wiki_write") == 12288
-    assert config.pipeline_max_steps("hybrid_planner") == 10
-    assert config.pipeline_max_tokens("hybrid_planner") == 2048
+    assert config.pipeline_max_steps("hybrid_planner") == 24
+    assert config.pipeline_max_tokens("hybrid_planner") == 4096
     assert "intake" in (config.load_yaml_config().get("pipelines") or {})
     assert "query" in (config.load_yaml_config().get("pipelines") or {})
+    assert "duckdb_query" in config.pipeline_tools("hybrid_planner")
+    assert "todowrite" in config.pipeline_tools("hybrid_planner")
 
 
 def test_second_brain_config_override(tmp_path: Path, monkeypatch) -> None:

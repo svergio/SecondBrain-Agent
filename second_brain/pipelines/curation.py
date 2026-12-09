@@ -24,8 +24,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from .. import config
 from ..gpu_lock import acquire_gpu
-from ..harness import run_agent_loop
-from ..llm import extract_message_text, make_chat_openai
+from ..harness import CONTINUE_AFTER_OUTPUT_LIMIT, run_agent_loop
+from ..llm import extract_message_text, finish_reason_of, make_chat_openai
 from ..llm_usage import configure_usage_log
 from ..mainw_forensics import set_call_context
 from ..model_broker import (
@@ -280,6 +280,7 @@ def _oneshot_text(
     phase: str,
     temperature: float = 0.1,
     timeout: int = 300,
+    max_continuations: int = 2,
 ) -> str:
     llm = make_chat_openai(
         model,
@@ -289,8 +290,27 @@ def _oneshot_text(
         timeout=timeout,
         max_retries=1,
     )
-    resp = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
-    return extract_message_text(resp, model=model, phase=phase, command="curate-raw")
+    msgs: list[Any] = [SystemMessage(content=system), HumanMessage(content=user)]
+    resp = llm.invoke(msgs)
+    text = extract_message_text(resp, model=model, phase=phase, command="curate-raw")
+    chunks = [text]
+    working = msgs + [resp]
+    for _ in range(max(0, int(max_continuations))):
+        if finish_reason_of(resp) not in {"length", "max_tokens", "max_length"}:
+            break
+        logging.info("[curation] output-limit continuation for phase=%s", phase)
+        cont = working + [HumanMessage(content=CONTINUE_AFTER_OUTPUT_LIMIT)]
+        try:
+            resp = llm.invoke(cont)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[curation] continuation failed: %s", exc)
+            break
+        piece = extract_message_text(resp, model=model, phase=phase, command="curate-raw")
+        if not piece:
+            break
+        chunks.append(piece)
+        working = cont + [resp]
+    return "".join(chunks)
 
 
 def decide_curation_plan(
@@ -467,7 +487,7 @@ def execute_inkling_stage_prep(
         title = str(task.get("title") or "").strip()
         family = str(task.get("family") or "Ideas").strip()
         if family not in config.vault_families():
-            family = "Ideas"
+            family = config.discover_or_register_family(family, vault=vault)
         rels = [str(r).strip().lstrip("/") for r in (task.get("rels") or []) if str(r).strip()]
         if not rels and task.get("rel"):
             rels = [str(task["rel"]).strip().lstrip("/")]

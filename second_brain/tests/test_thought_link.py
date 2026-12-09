@@ -221,6 +221,7 @@ def test_obsidian_skills_frontmatter_and_roles() -> None:
         note_type="thought",
     )
     assert with_fm.startswith("---\n")
+    assert "evidence" in with_fm or "conclusion" in with_fm
     clean_body = strip_frontmatter(with_fm)
     assert clean_body.startswith("# Заголовок заметки")
     assert verify_thought_markdown(
@@ -247,6 +248,8 @@ def test_skills_loader_and_harness_tools() -> None:
     skills = discover_skills()
     names = {s["name"] for s in skills}
     assert "obsidian-markdown" in names
+    assert "duckdb-analytics" in names
+    assert "jupyter-python" in names
     assert "obsidian-bases" in names
     assert "json-canvas" in names
     body = load_skill("obsidian-markdown", max_chars=4000)
