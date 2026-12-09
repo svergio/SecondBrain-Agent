@@ -57,6 +57,11 @@ harness:
   headroom_enabled: true
   headroom_mode: agent
   headroom_model_limit: 200000
+  # OpenCode-style: when context pressure high, LLM-summarize old turns (keeps recent).
+  context_summarize_enabled: true
+  context_summarize_ratio: 0.85
+  context_summarize_protect_recent: 6
+  context_summarize_max_tokens: 900
   history_enabled: true
   allow_delegate: true
 

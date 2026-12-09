@@ -52,11 +52,15 @@ room ≈ ⌊context_limit · 0.99⌋ − ceil(input_tokens · 1.10)
 max_tokens = clamp(requested, min_output, room, max_cap)
 ```
 
-In-turn GC перед compress: дубликаты tool-output, устаревшие `TOOL_ERROR`, старые raw `<think>` вне `protect_recent`.
+In-turn GC перед compress: drop дубликатов/stale tool msgs (без mid-prefix rewrite).
+
+### Context summarize (OpenCode-style)
+
+Если после densify/drop оценка токенов всё ещё ≥ `context_summarize_ratio` · limit (default **0.85**): LLM сжимает старые turns в одно `[Context summary]` сообщение, хвост `protect_recent` не трогает. Раз бустит KV — зато ночной multi-step не умирает на overflow. Выключается: `harness.context_summarize_enabled: false`.
 
 ### Why this design
 
-Длинный multi-step диалог без compaction съедает room и провоцирует overflow у llama.cpp / swap. Сжатие входа держит generation budget открытым; формула room гарантирует `input + max_tokens ≲ context`.
+Длинный multi-step диалог без compaction съедает room и провоцирует overflow у llama.cpp / swap. Сжатие входа держит generation budget открытым; формула room гарантирует `input + max_tokens ≲ context`. Summariзация — аварийный уровень, когда densify уже не хватает.
 
 ## Sessions, todos, continuation
 
