@@ -381,13 +381,14 @@ def run_agent_loop(
         context_limit=headroom_model_limit(),
     )
 
+    provider_timeout = float(config.provider_timeout_sec())
     if (base_url or "").strip():
         from .llm import make_planner_chat_openai
 
         try:
-            planner_timeout = float(config.env("HYBRID_PLANNER_TIMEOUT_SEC", "600") or "600")
+            planner_timeout = float(config.env("HYBRID_PLANNER_TIMEOUT_SEC", "") or provider_timeout)
         except ValueError:
-            planner_timeout = 600.0
+            planner_timeout = provider_timeout
         llm = make_planner_chat_openai(
             chosen,
             base_url=base_url.strip(),
@@ -404,6 +405,8 @@ def run_agent_loop(
             thinking=use_thinking,
             temperature=0.2,
             max_tokens=dyn_max,
+            timeout=provider_timeout,
+            max_retries=1,
         )
 
     tools = build_tools(

@@ -15,8 +15,27 @@ THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 THINK_CAPTURE_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 
 
+def _is_inkling_model(model: str) -> bool:
+    mid = (model or "").strip().casefold()
+    if not mid:
+        return False
+    if "inkling" in mid:
+        return True
+    agent = (config.agent_model() or "").strip().casefold()
+    return bool(agent and (agent == mid or agent in mid or mid in agent))
+
+
+def _thinking_chat_template_kwargs(model: str, *, thinking: bool) -> dict[str, Any]:
+    # Inkling chat template: reasoning_effort only (no enable_thinking).
+    # Qwen/others: enable_thinking boolean.
+    if _is_inkling_model(model):
+        return {"reasoning_effort": "medium" if thinking else "none"}
+    return {"enable_thinking": bool(thinking)}
+
+
 def openai_client_kwargs(
     *,
+    model: str = "",
     base_url: str = "",
     api_key: str = "",
     thinking: bool = False,
@@ -32,7 +51,7 @@ def openai_client_kwargs(
         kw["default_headers"] = {"ngrok-skip-browser-warning": "true"}
     if "extra_body" not in extra:
         kw["extra_body"] = {
-            "chat_template_kwargs": {"enable_thinking": bool(thinking)}
+            "chat_template_kwargs": _thinking_chat_template_kwargs(model, thinking=thinking)
         }
     # Always attach MainW crash forensics (fsync begin before HTTP returns)
     cbs = list(extra.pop("callbacks", None) or [])
@@ -84,7 +103,11 @@ def finish_reason_of(resp: Any) -> str:
 
 
 def make_chat_openai(model: str, *, thinking: bool = False, **extra: Any) -> ChatOpenAI:
-    return ChatOpenAI(model=model.strip(), **openai_client_kwargs(thinking=thinking, **extra))
+    mid = model.strip()
+    return ChatOpenAI(
+        model=mid,
+        **openai_client_kwargs(model=mid, thinking=thinking, **extra),
+    )
 
 
 def make_planner_chat_openai(
@@ -95,9 +118,11 @@ def make_planner_chat_openai(
     thinking: bool = False,
     **extra: Any,
 ) -> ChatOpenAI:
+    mid = model.strip()
     return ChatOpenAI(
-        model=model.strip(),
+        model=mid,
         **openai_client_kwargs(
+            model=mid,
             base_url=base_url or config.planner_api_base() or config.api_base(),
             api_key=api_key or config.planner_api_key(),
             thinking=thinking,

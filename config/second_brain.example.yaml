@@ -4,7 +4,7 @@
 
 provider:
   # OpenAI-compatible chat timeouts (seconds)
-  timeout_sec: 300
+  timeout_sec: 600
   probe_timeout_sec: 8
   probe_ttl_sec: 300
   # true = rotate one model into VRAM at a time (llama-swap / Ollama); false = cloud/stateless

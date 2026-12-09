@@ -747,7 +747,7 @@ Return ONLY document markdown (no fences), with required headings exactly:
             model,
             temperature=0.2,
             max_tokens=max_tokens,
-            timeout=300,
+            timeout=config.provider_timeout_sec(),
             max_retries=1,
         )
         resp = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])

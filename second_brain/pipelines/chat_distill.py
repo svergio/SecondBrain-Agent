@@ -152,7 +152,7 @@ CLEANED_CHAT:
         model,
         temperature=0.2,
         max_tokens=config.pipeline_max_tokens("chat_distill", default=max_tokens or 1600),
-        timeout=300,
+        timeout=config.provider_timeout_sec(),
         max_retries=1,
     )
     resp = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])

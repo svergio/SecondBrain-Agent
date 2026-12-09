@@ -279,15 +279,16 @@ def _oneshot_text(
     max_tokens: int,
     phase: str,
     temperature: float = 0.1,
-    timeout: int = 300,
+    timeout: int | None = None,
     max_continuations: int = 2,
 ) -> str:
+    to = int(timeout) if timeout is not None else config.provider_timeout_sec()
     llm = make_chat_openai(
         model,
         thinking=False,
         temperature=temperature,
         max_tokens=max_tokens,
-        timeout=timeout,
+        timeout=to,
         max_retries=1,
     )
     msgs: list[Any] = [SystemMessage(content=system), HumanMessage(content=user)]
