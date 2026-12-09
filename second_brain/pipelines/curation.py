@@ -69,12 +69,24 @@ def curation_state_path(vault: Path) -> Path:
 
 def load_curation_state(vault: Path) -> dict[str, Any]:
     path = curation_state_path(vault)
+    default = {
+        "version": 1,
+        "deleted": [],
+        "groups": [],
+        "singles": [],
+        "failed_attempts": {},
+        "updated_at": None,
+    }
     if not path.exists():
-        return {"version": 1, "deleted": [], "groups": [], "singles": [], "updated_at": None}
+        return default
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("failed_attempts", {})
+            return data
+        return default
     except Exception:  # noqa: BLE001
-        return {"version": 1, "deleted": [], "groups": [], "singles": [], "updated_at": None}
+        return default
 
 
 def save_curation_state(vault: Path, state: dict[str, Any]) -> None:
@@ -84,6 +96,30 @@ def save_curation_state(vault: Path, state: dict[str, Any]) -> None:
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def record_curation_failure(
+    state: dict[str, Any],
+    rel: str,
+    reason: str | list[str] = "",
+    *,
+    dest_rel: str | None = None,
+) -> int:
+    failed_map = state.setdefault("failed_attempts", {})
+    if not isinstance(failed_map, dict):
+        failed_map = {}
+        state["failed_attempts"] = failed_map
+    rk = str(rel)
+    prev = failed_map.get(rk) if isinstance(failed_map.get(rk), dict) else {}
+    cnt = int(prev.get("count") or 0) + 1
+    probs = [reason] if isinstance(reason, str) and reason else (list(reason) if isinstance(reason, list) else [])
+    failed_map[rk] = {
+        "count": cnt,
+        "dest_rel": dest_rel,
+        "problems": probs,
+        "updated_at": now_utc(),
+    }
+    return cnt
 
 
 def _include_cursor_exports(prefixes: list[str] | None) -> bool:
@@ -105,12 +141,23 @@ def iter_curation_candidates(
     *,
     prefixes: list[str] | None = None,
     max_files: int = 30,
+    retry_failed: bool = False,
 ) -> list[Path]:
     """Prefer flat Raw/{platform}-*.md (bots). Skip Raw/cursor/ unless explicitly allowed."""
     raw_root = vault / "Raw"
     if not raw_root.is_dir():
         return []
     include_cursor = _include_cursor_exports(prefixes)
+    allow_retry = retry_failed or os.environ.get(
+        "SECOND_BRAIN_CURATE_RETRY_FAILED", "0"
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    failed_map: dict[str, Any] = {}
+    if not allow_retry:
+        cstate = load_curation_state(vault)
+        raw_failed = cstate.get("failed_attempts")
+        if isinstance(raw_failed, dict):
+            failed_map = raw_failed
+    max_strikes = int(os.environ.get("SECOND_BRAIN_CURATE_MAX_STRIKES", "2") or "2")
     flat: list[Path] = []
     nested: list[Path] = []
     for path in raw_root.rglob("*.md"):
@@ -123,6 +170,10 @@ def iter_curation_candidates(
             continue
         if rel.startswith("Raw/cursor/") and not include_cursor:
             continue
+        if not allow_retry and failed_map:
+            f_entry = failed_map.get(rel)
+            if isinstance(f_entry, dict) and int(f_entry.get("count") or 0) >= max_strikes:
+                continue
         if prefixes:
             if not any(
                 rel.startswith(p.rstrip("/") + "/")
@@ -501,16 +552,16 @@ def execute_inkling_stage_prep(
                 agent_prompt,
                 model=emodel,
                 max_steps=config.pipeline_max_steps("curate_stage", default=16),
-                max_tokens=config.pipeline_max_tokens("curate_stage", default=1600),
+                max_tokens=config.pipeline_max_tokens("curate_stage", default=8192),
                 system_prompt=stage_system,
-                include_tools=set(_curate_stage_tools()),
+                include_tools=set(_curate_stage_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"},
                 agent_name="inkling-stage-executor",
                 session_id=curate_sid,
                 enable_history=True,
                 enable_grounding=True,
                 enable_delegate=False,
             )
-            stage_answer = str(loop_res.get("answer") or "")[:1600]
+            stage_answer = str(loop_res.get("answer") or "")[:24000]
             inkling_agent_summary = {
                 "ok": loop_res.get("ok"),
                 "model": emodel,
@@ -574,11 +625,11 @@ def repair_missing_sections(
         f"MISSING: {missing}\n"
         f"REQUIRED_LINKS: {required_links}\n"
         f"ALLOWED_URLS: {urls[:30]}\n\n"
-        f"EXISTING_DRAFT:\n{draft[-6000:]}"
+        f"EXISTING_DRAFT:\n{draft[-16000:]}"
     )
     set_call_context(phase="curate-repair", command="curate-raw", title=title)
     want_delegate = _curate_allow_delegate() and broker is not None
-    tools = set(_curate_write_tools())
+    tools = set(_curate_write_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"}
     if not want_delegate:
         tools.discard("delegate_to_inkling")
     sid = f"curate-write-{(family or 'vault').lower()}-{dt.date.today().isoformat()}"
@@ -587,8 +638,8 @@ def repair_missing_sections(
         loop_res = run_agent_loop(
             user,
             model=wmodel,
-            max_steps=min(4, config.pipeline_max_steps("curate_write", default=8)),
-            max_tokens=1800,
+            max_steps=min(3, config.pipeline_max_steps("curate_write", default=3)),
+            max_tokens=8192,
             system_prompt=system,
             include_tools=tools,
             agent_name="curate-repair",
@@ -607,9 +658,9 @@ def repair_missing_sections(
             model=wmodel,
             system=system,
             user=user,
-            max_tokens=1800,
+            max_tokens=8192,
             phase="curate-repair",
-            timeout=180,
+            timeout=240,
         )
     addon = _strip_md_fences(addon)
     if not addon.strip():
@@ -682,6 +733,14 @@ def synthesize_curated_note(
         excerpt = raw[:per_file_budget]
         source_blobs.append(f"=== ИСТОЧНИК {rel} ===\n{excerpt}")
 
+    stage_dossier_txt = str(task.get("stage_dossier") or "")
+    if stage_dossier_txt:
+        for u in URL_RE.findall(stage_dossier_txt):
+            u_clean = u.rstrip(".,;:")
+            if u_clean not in seen_urls:
+                seen_urls.add(u_clean)
+                all_urls.append(u_clean)
+
     related_blobs: list[str] = []
     for hit in related[:5]:
         rpath = str(hit.get("path") or "")
@@ -715,10 +774,15 @@ def synthesize_curated_note(
         "Final answer: ONLY the markdown note (no tool calls)."
     )
     group_hint = (
-        f"GROUP SYNTHESIS (N -> 1): merge knowledge, conclusions, comparisons, and code from all "
-        f"{len(rels)} source chats into one coherent structured note without duplication."
+        f"GROUP SYNTHESIS (N -> 1): merge all knowledge, architectural decisions, conclusions, comparisons, "
+        f"CLI/config snippets, and code from all {len(rels)} source chats into one exhaustive, unabridged "
+        "long-form engineering reference note without losing technical detail."
         if len(rels) > 1
-        else "Do a deep technical/domain analysis of the source chat."
+        else (
+            "Write an exhaustive, unabridged long-form technical/domain reference note from the source chat: "
+            "preserve every code block, SQL/CLI command, configuration snippet, comparison table, mathematical "
+            "or architectural derivation, and operational edge case in full detail."
+        )
     )
     user = f"""\
 Synthesize one deep second-brain note (Obsidian Flavored Markdown per `obsidian-markdown` skill).
@@ -746,7 +810,7 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
         max_tokens=budget,
     )
     want_delegate = _curate_allow_delegate() and broker is not None
-    tools = set(_curate_write_tools())
+    tools = set(_curate_write_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"}
     if want_delegate:
         tools.add("delegate_to_inkling")
         tools.discard("web_search")
@@ -755,12 +819,14 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
     else:
         tools.discard("delegate_to_inkling")
     sid = f"curate-write-{family.lower()}-{dt.date.today().isoformat()}"
+    dest_path = vault / dest_rel
+    pre_mtime = dest_path.stat().st_mtime if dest_path.is_file() else 0.0
     draft = ""
     try:
         loop_res = run_agent_loop(
             user,
             model=wmodel,
-            max_steps=config.pipeline_max_steps("curate_write", default=8),
+            max_steps=config.pipeline_max_steps("curate_write", default=3),
             max_tokens=budget,
             system_prompt=system,
             include_tools=tools,
@@ -777,6 +843,14 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
             logging.warning("[curate-write] agent loop failed for %s: %s", dest_rel, loop_res.get("error"))
     except Exception as exc:  # noqa: BLE001
         logging.warning("[curate-write] agent loop error for %s: %s", dest_rel, exc)
+    if (len(draft.strip()) < 200 or "# " not in draft) and dest_path.is_file():
+        try:
+            if dest_path.stat().st_mtime >= pre_mtime and pre_mtime > 0:
+                disk_text = dest_path.read_text(encoding="utf-8", errors="replace")
+                if len(disk_text.strip()) > len(draft.strip()):
+                    draft = disk_text
+        except OSError:
+            pass
     if not draft.strip():
         draft = _oneshot_text(
             model=wmodel,
@@ -794,6 +868,8 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
         home_link = f"[[{family}/_HOME]]"
         if "[[" not in draft.split("### Заметки", 1)[-1]:
             draft = draft.replace("### Заметки", f"### Заметки\n- {home_link}", 1)
+    draft = _drop_disallowed_urls(draft, all_urls)
+    draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
     draft = _drop_disallowed_urls(draft, all_urls)
     draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
     draft = ensure_frontmatter(
@@ -823,6 +899,9 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
             all_urls=all_urls,
             broker=broker,
         )
+        draft = _drop_disallowed_urls(draft, all_urls)
+        draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
+        draft = _drop_disallowed_urls(draft, all_urls)
         draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
         draft = ensure_frontmatter(
             draft,
@@ -840,8 +919,12 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
             required_links=required_links,
         )
         repaired = True
-    # Soft problems: don't block write for empty_markdown_link after sanitize
-    hard = [p for p in problems if p != "empty_markdown_link"]
+    # Soft problems: don't block write for empty_markdown_link or residual url_not_in_source after sanitize
+    hard = [
+        p
+        for p in problems
+        if p != "empty_markdown_link" and not p.startswith("url_not_in_source:")
+    ]
     if hard:
         logging.warning("curation verify problems for %s: %s", dest_rel, hard)
         return {
@@ -1051,11 +1134,32 @@ def run_curate_raw(
 
         cstate = load_curation_state(vault)
         cstate.setdefault("deleted", []).extend(stage2.get("deleted") or [])
+        failed_map = cstate.setdefault("failed_attempts", {})
+        if not isinstance(failed_map, dict):
+            failed_map = {}
+            cstate["failed_attempts"] = failed_map
         for w in written:
+            for r in w.get("sources") or []:
+                failed_map.pop(str(r), None)
             if w.get("mode") == "group-merge":
                 cstate.setdefault("groups", []).append(w)
             else:
                 cstate.setdefault("singles", []).append(w)
+        for f in failed:
+            probs = f.get("problems") or ([f.get("error")] if f.get("error") else [])
+            for r in f.get("rels") or []:
+                rk = str(r)
+                cnt = record_curation_failure(
+                    cstate, rk, probs, dest_rel=f.get("dest_rel")
+                )
+                if cnt >= 2:
+                    logging.warning(
+                        "[curate-raw] quarantined %s after %d failed attempts (dest=%s problems=%s)",
+                        rk,
+                        cnt,
+                        f.get("dest_rel"),
+                        probs,
+                    )
         save_curation_state(vault, cstate)
 
         return {

@@ -465,7 +465,7 @@ def gather_context(
             ),
             return_model=parent_model or config.decision_model(),
             max_steps=24,
-            max_tokens=2000,
+            max_tokens=8192,
         )
         if (inkling_web or "").startswith("TOOL_ERROR"):
             logging.warning(
@@ -586,7 +586,7 @@ WEB RESULTS:
     # Fresh session: old wiki-write history poisoned with web_search + vault_rag loops.
     sid = f"wiki-write-deleg-{dt.date.today().isoformat()}"
     content = ""
-    tools = set(_wiki_write_tools())
+    tools = set(_wiki_write_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"}
     if broker is not None:
         tools.discard("web_search")
         tools.discard("fetch_url")
@@ -599,7 +599,7 @@ WEB RESULTS:
         loop_res = run_agent_loop(
             user,
             model=model,
-            max_steps=config.pipeline_max_steps("wiki_write", default=8),
+            max_steps=config.pipeline_max_steps("wiki_write", default=4),
             max_tokens=max_tokens,
             system_prompt=system,
             include_tools=tools,

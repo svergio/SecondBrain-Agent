@@ -13,7 +13,7 @@ FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n+", re.DOTALL)
 H1_LINE_RE = re.compile(r"(?m)^#\s+(.+)$")
 WIKILINK_FIND_RE = re.compile(r"\[\[([^\]]+)\]\]")
 ABS_PATH_RE = re.compile(
-    r"(?:/Users/[^\s\]\|<>\"']+|/home/[^\s\]\|<>\"']+)"
+    r"(?<![A-Za-z0-9_.:/-])(?:/Users/[^\s\]\|<>\"')]+|/home/[^\s\]\|<>\"')]+)"
 )
 SESSION_URL_RE = re.compile(
     r"https?://(?:claude\.ai/chat|chatgpt\.com/c|chat\.openai\.com/c|gemini\.google\.com/app)/[^\s\)\]>\"']+",

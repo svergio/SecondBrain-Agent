@@ -87,17 +87,24 @@ def test_pipeline_tools_and_steps_from_yaml() -> None:
     assert "web_search" in stage
     assert "scrape_site" in stage
     assert "vault_rag" in stage
+    assert "obsidian_put" not in stage
     assert config.pipeline_max_steps("curate_stage") == 16
-    assert config.pipeline_max_tokens("curate_stage") == 1600
+    assert config.pipeline_max_tokens("curate_stage") == 8192
 
     for write_pipe in ("curate_write", "wiki_write", "thought_write"):
         tools = config.pipeline_tools(write_pipe)
         assert "delegate_to_inkling" in tools
         assert "web_search" not in tools
-        assert "obsidian_put" in tools
+        assert "obsidian_put" not in tools
+        assert "obsidian_patch" not in tools
+        assert "obsidian_append" not in tools
 
-    assert config.pipeline_max_steps("curate_write") == 8
+    assert config.pipeline_max_steps("curate_write") == 3
+    assert config.pipeline_max_tokens("curate_write") == 24576
+    assert config.pipeline_max_tokens("thought_write") == 16384
+    assert config.pipeline_max_tokens("wiki_write") == 12288
     assert config.pipeline_max_steps("hybrid_planner") == 10
+    assert config.pipeline_max_tokens("hybrid_planner") == 2048
     assert "intake" in (config.load_yaml_config().get("pipelines") or {})
     assert "query" in (config.load_yaml_config().get("pipelines") or {})
 

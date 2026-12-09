@@ -72,9 +72,6 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "list_skills",
             "load_skill",
             "calendar_now",
-            "obsidian_put",
-            "obsidian_patch",
-            "obsidian_append",
             "vault_delete_safe",
         }
     ),
@@ -86,9 +83,6 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "obsidian_get",
             "obsidian_search",
             "obsidian_list",
-            "obsidian_put",
-            "obsidian_patch",
-            "obsidian_append",
             "list_skills",
             "load_skill",
             "calendar_now",
@@ -117,9 +111,6 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "obsidian_get",
             "obsidian_search",
             "obsidian_list",
-            "obsidian_put",
-            "obsidian_patch",
-            "obsidian_append",
             "list_skills",
             "load_skill",
             "transcribe_audio",
@@ -134,9 +125,6 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "obsidian_get",
             "obsidian_search",
             "obsidian_list",
-            "obsidian_put",
-            "obsidian_patch",
-            "obsidian_append",
             "vision_peek",
             "transcribe_audio",
             "list_skills",
@@ -177,31 +165,44 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "calendar_now",
         }
     ),
-    "hybrid_planner": frozenset(),
+    "hybrid_planner": frozenset(
+        {
+            "sequentialthinking",
+            "vault_rag",
+            "vault_grep",
+            "obsidian_status",
+            "obsidian_list",
+            "obsidian_get",
+            "obsidian_search",
+            "calendar_now",
+            "list_skills",
+            "load_skill",
+        }
+    ),
 }
 
 _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
     "curate_decide": 6,
     "curate_stage": 16,
-    "curate_write": 8,
+    "curate_write": 3,
     "wiki_extract": 8,
-    "wiki_write": 8,
-    "thought_write": 8,
+    "wiki_write": 4,
+    "thought_write": 4,
     "intake": 10,
     "query": 16,
     "hybrid_planner": 10,
 }
 
 _PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
-    "curate_decide": 3200,
-    "curate_stage": 1600,
-    "curate_write": 8192,
-    "wiki_extract": 1200,
-    "wiki_write": 2000,
-    "thought_write": 4000,
-    "intake": 1600,
-    "query": 1600,
-    "hybrid_planner": 1400,
+    "curate_decide": 6144,
+    "curate_stage": 8192,
+    "curate_write": 24576,
+    "wiki_extract": 4096,
+    "wiki_write": 12288,
+    "thought_write": 16384,
+    "intake": 8192,
+    "query": 8192,
+    "hybrid_planner": 2048,
 }
 
 _DEFAULT_PIPELINE_TOOLS = _PIPELINE_TOOL_DEFAULTS

@@ -38,6 +38,8 @@ def openai_client_kwargs(
             cbs.append(cb)
     if cbs:
         kw["callbacks"] = cbs
+    if extra.get("max_tokens") is not None:
+        set_call_context(max_tokens=extra.get("max_tokens"))
     kw.update(extra)
     return kw
 

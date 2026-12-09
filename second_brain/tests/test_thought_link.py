@@ -275,6 +275,9 @@ def test_parse_wikilink_table_escape_and_sanitize() -> None:
     dirty = (
         "# Note\n\n"
         "Path /tmp/SecondBrainVault/Homelab/Node.md\n"
+        "Local /Users/alice/secret/file.txt and /home/bob/data.json\n"
+        "URL https://docs.stackable.tech/home/stable/kubernetes/index.html\n"
+        "URL2 https://example.com/Users/guide/setup.html\n"
         "Typo Bibloiteka vault\n"
         "- https://claude.ai/chat/abc-123\n"
         "- [empty]()\n"
@@ -295,7 +298,10 @@ def test_parse_wikilink_table_escape_and_sanitize() -> None:
     assert "[[Homelab/Self]]" not in clean
     assert "[[Homelab/Other]]" in clean
     assert "Homelab/Node.md" in clean
-    assert "/Users/" not in clean
+    assert "/Users/alice" not in clean
+    assert "/home/bob" not in clean
+    assert "https://docs.stackable.tech/home/stable/kubernetes/index.html" in clean
+    assert "https://example.com/Users/guide/setup.html" in clean
 
 
 if __name__ == "__main__":

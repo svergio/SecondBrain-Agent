@@ -18,9 +18,10 @@ Before classifying candidates or naming target notes, scan the candidate titles,
 1. **`delete`**:
    - Automated smoke tests, ping/ack probes (`ce-test`, `runlist`, `smoke`, `ping`, `Reply_OK`, `Simple_acknowledgment`), empty or single-line throwaway fragments with zero durable insight, or exact duplicates of another candidate in the batch.
 2. **`groups` (N -> 1 Merged Canonical Note)**:
-   - Combine 2..N files that address the **same project, subsystem, research topic, or technology stack** (for example: multiple chats on Chat Export launch/MCP architecture; multiple debugging sessions on Superset/Spark/HDFS; multiple iterations on local LLM swap/VRAM tuning) into **one** comprehensive family note.
+   - Combine 2..N files ONLY when they address the **exact same project, feature, or tightly coupled debugging thread** (for example: two duplicate searches on the same Cursor forum topic, or multiple iterations of the exact same script/service).
+   - **Strict Anti-Dilution Rule**: NEVER merge distinct topics just because they share a broad category (e.g., do NOT merge SEO/marketing research into a browser-extension architecture note; do NOT merge separate tool documentation files like Scrapling, recommended models, and E2E bug reports into a single note). When in doubt, keep files as `singles` so each note receives its own deep, unabridged synthesis.
 3. **`singles` (1 -> 1 Standalone Canonical Note)**:
-   - High-value, self-contained files covering a distinct topic that does not overlap with any other candidate in the current batch.
+   - High-value, self-contained files covering a distinct topic, tool, or architectural question. Prefer `singles` over broad umbrella `groups` whenever merging would lose specific code blocks, configs, or topical focus.
 
 ## Naming & Family Rules
 

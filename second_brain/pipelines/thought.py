@@ -427,6 +427,10 @@ def _norm_url(url: str) -> str:
 
 def _allowed_urls_for(dossier: dict[str, Any], vault: Path) -> list[str]:
     allowed = [str(u) for u in (dossier.get("urls") or [])]
+    for extra_key in ("inkling_dossier", "web_context", "stage_dossier"):
+        extra_txt = str(dossier.get(extra_key) or "")
+        if extra_txt:
+            allowed.extend(URL_RE.findall(extra_txt))
     source_rel = str(dossier.get("source_rel") or "")
     src = vault / source_rel
     if src.is_file():
@@ -547,6 +551,8 @@ def apply_one(
     draft = _drop_disallowed_urls(draft, allowed_urls)
     fam = str(dossier.get("family") or dest.split("/")[0] or "Ideas")
     export_src = str(dossier.get("export_source") or "")
+    draft = sanitize_obsidian_note(draft, note_rel=dest, vault_root=str(vault))
+    draft = _drop_disallowed_urls(draft, allowed_urls)
     draft = sanitize_obsidian_note(draft, note_rel=dest, vault_root=str(vault))
     draft = ensure_frontmatter(
         draft,
@@ -709,7 +715,7 @@ Return ONLY document markdown (no fences), with required headings exactly:
 """
     sid = f"thought-write-{family.lower()}-{dt.date.today().isoformat()}"
     content = ""
-    tools = set(_thought_write_tools())
+    tools = set(_thought_write_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"}
     tools.discard("web_search")
     tools.discard("fetch_url")
     tools.discard("scrape_site")
@@ -721,7 +727,7 @@ Return ONLY document markdown (no fences), with required headings exactly:
         loop_res = run_agent_loop(
             user,
             model=model,
-            max_steps=config.pipeline_max_steps("thought_write", default=8),
+            max_steps=config.pipeline_max_steps("thought_write", default=4),
             max_tokens=max_tokens,
             system_prompt=system,
             include_tools=tools,

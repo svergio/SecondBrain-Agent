@@ -22,11 +22,18 @@ from . import config
 from .gpu_lock import acquire_gpu
 from .llm import extract_message_text, make_chat_openai
 from .llm_usage import configure_usage_log
-from .mainw_forensics import begin_request, end_request, log_event, set_call_context
+from .mainw_forensics import (
+    begin_request,
+    end_request,
+    log_event,
+    restore_call_context,
+    set_call_context,
+    snapshot_call_context,
+)
 from .omlx_models import fetch_running_models, list_available_models, model_is_ready, swap_unload_model
 from .stop_flag import stop_requested
 
-TOKEN_BUDGETS = (4096, 6144, 8192, 12288, 16384)
+TOKEN_BUDGETS = (8192, 12288, 16384, 24576, 32768)
 DEFAULT_SWAP_COOLDOWN_SEC = 8.0
 HEAVY_SWAP_COOLDOWN_SEC = 20.0
 HEAVY_SWAP_COOLDOWN_MAX_SEC = 120.0
@@ -357,6 +364,7 @@ class ModelBroker:
         attempts = 0
         last_err = ""
         swap_req: str | None = None
+        saved_ctx = snapshot_call_context()
         try:
             if needs_swap:
                 from_id = others[0] if others else current
@@ -495,6 +503,7 @@ class ModelBroker:
                 f"model-broker switch to {target} failed after {attempts} attempts: {last_err}"
             )
         finally:
+            restore_call_context(saved_ctx)
             if swap_req:
                 end_request(swap_req, ok=False, error=last_err or "rotate_aborted")
             if lock is not None:
@@ -623,24 +632,20 @@ def heuristic_token_budget(
     urls_count: int = 0,
     rag_hits_count: int = 0,
 ) -> int:
-    """Deterministic fallback when inkling budget call is unavailable."""
+    """Generous deterministic token budget for exhaustive long-form synthesis (floor 16384)."""
     n = max(1, int(source_count))
     chars = max(0, int(total_chars))
     code_lines = max(0, int(code_lines_total))
-    score = n * 1200 + chars // 40 + code_blocks_count * 400 + code_lines * 8
-    score += urls_count * 40 + rag_hits_count * 80
-    if n >= 6 or score >= 18000 or code_lines >= 180:
-        return 16384
-    if n >= 4 or score >= 12000 or code_lines >= 100:
-        return 12288
-    if n >= 2 or score >= 7000 or code_blocks_count >= 3:
-        return 8192
-    if score >= 3500 or code_blocks_count >= 1:
-        return 6144
-    return 4096
+    score = n * 1500 + chars // 30 + code_blocks_count * 500 + code_lines * 10
+    score += urls_count * 50 + rag_hits_count * 100
+    if n >= 4 or score >= 16000 or code_lines >= 120:
+        return 32768
+    if n >= 2 or score >= 8000 or code_blocks_count >= 2:
+        return 24576
+    return 16384
 
 
-def clamp_token_budget(value: Any, *, default: int = 8192) -> int:
+def clamp_token_budget(value: Any, *, default: int = 16384) -> int:
     try:
         n = int(value)
     except (TypeError, ValueError):
@@ -657,7 +662,7 @@ def decide_token_budget_with_inkling(
     model: str = "",
     broker: ModelBroker | None = None,
 ) -> dict[str, Any]:
-    """Ask tools model to pick max_tokens in {4096..16384} for a write task."""
+    """Select generous max_tokens in {16384..32768} without burning LLM wall time by default."""
     emodel = (model or config.agent_model()).strip()
     fallback = heuristic_token_budget(
         source_count=int(metrics.get("source_count") or 1),
@@ -667,6 +672,20 @@ def decide_token_budget_with_inkling(
         urls_count=int(metrics.get("urls_count") or 0),
         rag_hits_count=int(metrics.get("rag_hits_count") or 0),
     )
+    use_llm = config.env("SECOND_BRAIN_LLM_TOKEN_BUDGET", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if not use_llm:
+        return {
+            "recommended_max_tokens": fallback,
+            "reason": "heuristic_unmuzzled",
+            "model": emodel,
+            "fallback": fallback,
+            "source": "heuristic",
+        }
     system = (
         f"Ты исполнительный агент `{emodel}`. Выбери бюджет генерации `max_tokens` "
         "для одной заметки второго мозга.\n"
@@ -767,8 +786,8 @@ def run_inkling_delegate(
     return_model: str = "",
     inkling_model: str = "",
     max_steps: int = 24,
-    max_answer_chars: int = 8000,
-    max_tokens: int = 2000,
+    max_answer_chars: int = 24000,
+    max_tokens: int = 8192,
     allow_mid_batch_delegate: bool = True,
 ) -> str:
     """Rotate to inkling, run a DeepSearch tool loop, rotate back, return dossier.

@@ -445,6 +445,74 @@ def fallback_plan(snapshot: dict[str, Any]) -> HybridPlan:
     return HybridPlan("run", "status", "heartbeat", 0, 0, "fallback")
 
 
+def _apply_circuit_breaker(
+    plan: HybridPlan,
+    snapshot: dict[str, Any],
+    *,
+    no_progress_curate_streak: int,
+    flat_raw_unchanged_streak: int,
+) -> HybridPlan:
+    """Break out of curate-raw infinite loops when consecutive cycles make zero progress."""
+    if plan.action != "run" or plan.command != "curate-raw":
+        return plan
+    if no_progress_curate_streak < 2 and flat_raw_unchanged_streak < 3:
+        return plan
+    logging.warning(
+        "[hybrid] circuit-breaker tripped on curate-raw "
+        "(no_progress_streak=%d flat_raw_unchanged_streak=%d) — pivoting away from curate-raw",
+        no_progress_curate_streak,
+        flat_raw_unchanged_streak,
+    )
+    wiki = snapshot.get("wiki_stats") or {}
+    pending = int(wiki.get("pending") or 0)
+    idle_thresh = _idle_wiki_pending()
+    backlog = int(snapshot.get("distill_backlog") or 0)
+    promote_q = int(snapshot.get("promote_queued") or 0)
+    searx_ok = snapshot.get("searx") == "ok"
+    cap_f = _hybrid_max_files()
+    cap_i = _hybrid_max_items()
+    reason = (
+        f"circuit_breaker:curate-raw(no_progress={no_progress_curate_streak},"
+        f"flat_unchanged={flat_raw_unchanged_streak})"
+    )
+    if searx_ok and pending > idle_thresh:
+        return _clamp_plan_batches(
+            HybridPlan(
+                "run",
+                "wiki-write",
+                reason,
+                cap_f,
+                min(cap_i, _hybrid_wiki_batch_max()),
+                "circuit_breaker",
+            )
+        )
+    if searx_ok:
+        return _clamp_plan_batches(
+            HybridPlan(
+                "run",
+                "wiki-search",
+                reason,
+                min(cap_f, _hybrid_wiki_batch_max()),
+                cap_i,
+                "circuit_breaker",
+            )
+        )
+    if backlog > 0:
+        return HybridPlan("run", "chat-distill", reason, cap_f, cap_i, "circuit_breaker")
+    if promote_q > 0:
+        return _clamp_plan_batches(
+            HybridPlan(
+                "run",
+                "promote-queued",
+                reason,
+                cap_f,
+                min(cap_i, _hybrid_promote_max()),
+                "circuit_breaker",
+            )
+        )
+    return HybridPlan("stop", "", reason, 0, 0, "stop_idle")
+
+
 def _planner_message_text(resp: Any) -> str:
     """Inkling often puts tokens in reasoning_content when content is empty."""
     raw = resp.content if isinstance(getattr(resp, "content", None), str) else str(getattr(resp, "content", "") or "")
@@ -512,12 +580,13 @@ def _oneshot_plan_llm(
     bundle = build_planner_context(vault, metrics=mini)
     system = config.load_prompt("orchestrate_plan.md", "Output JSON only.")
     user = f"## Metrics\n{json.dumps(mini, ensure_ascii=False, indent=2)}\n\n## Vault context\n{bundle}"
+    planner_max_tokens = config.pipeline_max_tokens("hybrid_planner", default=2048)
     llm = make_planner_chat_openai(
         model,
         base_url=pbase,
         thinking=False,
         temperature=0.1,
-        max_tokens=1024,
+        max_tokens=planner_max_tokens,
         timeout=240,
         max_retries=1,
     )
@@ -562,13 +631,14 @@ def _agent_plan_loop(
     )
     logging.info("[hybrid] phase=plan agent_loop steps=%s bundle_chars=%s", max_steps, len(bundle))
     sid = f"hybrid-planner-{run_id}" if run_id else "hybrid-planner"
+    planner_max_tokens = config.pipeline_max_tokens("hybrid_planner", default=2048)
     result = run_agent_loop(
         task,
         model=model,
         base_url=pbase,
         api_key=config.planner_api_key(),
         max_steps=max_steps,
-        max_tokens=900,
+        max_tokens=planner_max_tokens,
         system_prompt=system,
         include_tools=PLANNER_AGENT_TOOLS,
         agent_name="hybrid-planner",
@@ -797,6 +867,9 @@ def run_hybrid_orchestrate(
     set_call_context(phase="hybrid", command="orchestrate-hybrid")
     broker = ModelBroker(vault, swap_cooldown_sec=20.0)
     install_stop_handlers()
+    no_progress_curate_streak = 0
+    flat_raw_unchanged_streak = 0
+    prev_raw_flat: int | None = None
 
     while n < max_c:
         if stop_requested():
@@ -843,6 +916,12 @@ def run_hybrid_orchestrate(
                 planner_base=resolved_base,
                 run_id=run_id,
             )
+        )
+        plan = _apply_circuit_breaker(
+            plan,
+            snap,
+            no_progress_curate_streak=no_progress_curate_streak,
+            flat_raw_unchanged_streak=flat_raw_unchanged_streak,
         )
         meta = config.api_base_meta()
         logging.info(
@@ -946,6 +1025,25 @@ def run_hybrid_orchestrate(
         except Exception as exc:  # noqa: BLE001
             logging.exception("hybrid step %s failed", plan.command)
             cycle_rec["result"] = {"ok": False, "error": str(exc)}
+        if plan.command == "curate-raw":
+            res_dict = cycle_rec.get("result") or {}
+            written_n = len(res_dict.get("written") or [])
+            deleted_n = len(res_dict.get("deleted_noise") or [])
+            before_flat = int(snap.get("raw_remaining_flat") or 0)
+            after_flat = int(res_dict.get("raw_remaining_flat", before_flat) or 0)
+            if written_n == 0 and deleted_n == 0:
+                no_progress_curate_streak += 1
+            else:
+                no_progress_curate_streak = 0
+            ref_flat = prev_raw_flat if prev_raw_flat is not None else before_flat
+            if after_flat >= ref_flat and deleted_n == 0:
+                flat_raw_unchanged_streak += 1
+            else:
+                flat_raw_unchanged_streak = 0
+            prev_raw_flat = after_flat
+        else:
+            no_progress_curate_streak = 0
+            flat_raw_unchanged_streak = 0
         cycles.append(cycle_rec)
         err_txt = str((cycle_rec.get("result") or {}).get("error") or "")
         if err_txt and _is_mainw_blip_text(err_txt):
