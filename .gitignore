@@ -28,3 +28,4 @@ Thumbs.db
 # Local model/tool overrides (keep example tracked)
 config/second_brain.yaml
 second_brain/config/second_brain.yaml
+data/

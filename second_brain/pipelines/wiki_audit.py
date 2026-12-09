@@ -156,15 +156,21 @@ def _set_audit_comment(md: str, verdict: str) -> str:
 def _fill_web_section(md: str, links: list[str]) -> str:
     if not links:
         return md
+    from .. import config as _cfg
+
+    labels = _cfg.wiki_locale_labels()
+    sources_h2 = labels["sources_h2"]
+    vault_h3 = labels["sources_vault"]
+    web_h3 = labels["sources_web"]
     block = "\n".join(f"- {u}" for u in links[:8]) + "\n"
     if not re.search(r"###\s*Web\b", md, re.IGNORECASE):
-        if "## Источники" in md:
+        if sources_h2 in md:
             return md.replace(
-                "## Источники",
-                "## Источники\n\n### Vault\n\n### Web\n" + block,
+                sources_h2,
+                f"{sources_h2}\n\n{vault_h3}\n\n{web_h3}\n" + block,
                 1,
             )
-        return md.rstrip() + "\n\n## Источники\n\n### Vault\n\n### Web\n" + block
+        return md.rstrip() + f"\n\n{sources_h2}\n\n{vault_h3}\n\n{web_h3}\n" + block
 
     def repl(m: re.Match[str]) -> str:
         existing = (m.group(2) or "").strip()

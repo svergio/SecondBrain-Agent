@@ -46,8 +46,8 @@ def run_query(
     question: str,
     *,
     model: str = "",
-    max_steps: int = 10,
-    max_tokens: int = 1200,
+    max_steps: int = 16,
+    max_tokens: int = 1600,
     web: bool = False,
     file_back: str = "",
     append: bool = True,
@@ -58,32 +58,45 @@ def run_query(
 
     lock = acquire_gpu(vault, "query")
     try:
+        chosen = (model or config.agent_model()).strip()
         system = config.load_prompt("query.md")
         web_line = (
-            "Web search ALLOWED via web_search if vault has no useful hits."
+            "Web search ALLOWED via web_search, fetch_url, and scrape_site if vault needs external context."
             if web
-            else "Do NOT use web_search; vault only."
+            else "Do NOT use web_search / fetch_url / scrape_site; vault only."
         )
-        task = f"""Вопрос пользователя:
+        task = f"""User question:
 {question}
 
 Vault root: {vault}
 {web_line}
 
-Верни ответ с явными путями заметок."""
-        include = {
-            "vault_rag",
-            "obsidian_search",
-            "obsidian_get",
-            "obsidian_list",
-            "sequentialthinking",
-        }
+Return the answer with explicit vault note paths."""
+        include = set(
+            config.pipeline_tools(
+                "query",
+                frozenset(
+                    {
+                        "vault_rag",
+                        "vault_grep",
+                        "obsidian_search",
+                        "obsidian_get",
+                        "obsidian_list",
+                        "sequentialthinking",
+                        "load_skill",
+                    }
+                ),
+            )
+        )
         if web:
-            include.add("web_search")
+            include.update({"web_search", "fetch_url", "scrape_site"})
+        else:
+            include.difference_update({"web_search", "fetch_url", "scrape_site"})
+        step_budget = max(int(max_steps or 16), config.pipeline_max_steps("query", default=16))
         result = run_agent_loop(
             task,
-            model=model or config.default_model(),
-            max_steps=max_steps,
+            model=chosen,
+            max_steps=step_budget,
             max_tokens=max_tokens,
             system_prompt=system,
             agent_name="query",

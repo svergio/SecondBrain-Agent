@@ -11,3 +11,8 @@ python-docx>=1.2.0
 pymupdf>=1.24,<2
 pymupdf4llm>=0.0.17
 PyYAML>=6.0
+# Optional: vault_rag vec_index=faiss_ivf (e-means centroids). Soft-import; not required for default bruteforce.
+# faiss-cpu>=1.12
+# Optional local GigaAM STT (https://github.com/salute-developers/GigaAM) — or use OpenAI-compatible wrapper:
+# pip install -e 'git+https://github.com/salute-developers/GigaAM.git#egg=gigaam[torch]'
+

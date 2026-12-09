@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 
@@ -25,9 +24,31 @@ def test_env_overrides_yaml_models(monkeypatch) -> None:
     monkeypatch.setenv("LOCAL_DECISION_MODEL", "env-decision-xyz")
     monkeypatch.setenv("LOCAL_TOOLS_MODEL", "env-tools-xyz")
     monkeypatch.setenv("LOCAL_VLM_MODEL", "env-vision-xyz")
+    monkeypatch.setenv("LOCAL_STT_MODEL", "env-stt-xyz")
     assert config.decision_model() == "env-decision-xyz"
     assert config.agent_model() == "env-tools-xyz"
     assert config.vision_model() == "env-vision-xyz"
+    assert config.stt_model() == "env-stt-xyz"
+
+
+def test_stt_model_from_yaml(tmp_path: Path, monkeypatch) -> None:
+    from second_brain import config
+
+    custom = tmp_path / "stt.yaml"
+    custom.write_text(
+        "models:\n  stt: whisper-from-yaml\n"
+        "audio:\n  language: en\n  base_url: http://127.0.0.1:9000/v1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SECOND_BRAIN_CONFIG", str(custom))
+    monkeypatch.delenv("LOCAL_STT_MODEL", raising=False)
+    monkeypatch.delenv("LOCAL_STT_LANG", raising=False)
+    monkeypatch.delenv("LOCAL_AUDIO_BASE_URL", raising=False)
+    monkeypatch.delenv("LOCAL_VLM_BASE_URL", raising=False)
+    config.invalidate_yaml_cache()
+    assert config.stt_model() == "whisper-from-yaml"
+    assert config.stt_language() == "en"
+    assert config.audio_api_base() == "http://127.0.0.1:9000/v1"
 
 
 def test_llm_env_aliases(monkeypatch) -> None:
@@ -56,12 +77,42 @@ def test_pipeline_tools_and_steps_from_yaml() -> None:
     from second_brain import config
 
     config.invalidate_yaml_cache()
-    tools = config.pipeline_tools("curate_decide")
-    assert "vault_rag" in tools
-    assert "web_search" in tools
-    assert config.pipeline_max_steps("curate_decide") == 6
-    assert config.pipeline_max_steps("curate_write") == 8
-    assert config.pipeline_max_steps("hybrid_planner") == 10
+    decide = config.pipeline_tools("curate_decide")
+    assert "vault_rag" in decide
+    assert "web_search" not in decide
+    assert "fetch_url" not in decide
+    assert config.pipeline_max_steps("curate_decide") == 16
+    assert "todowrite" in decide
+    assert "todoread" in decide
+
+    stage = config.pipeline_tools("curate_stage")
+    assert "web_search" in stage
+    assert "scrape_site" in stage
+    assert "vault_rag" in stage
+    assert "obsidian_put" not in stage
+    assert "duckdb_query" in stage
+    assert "jupyter_exec" in stage
+    assert config.pipeline_max_steps("curate_stage") == 32
+    assert config.pipeline_max_tokens("curate_stage") == 12288
+
+    for write_pipe in ("curate_write", "wiki_write", "thought_write"):
+        tools = config.pipeline_tools(write_pipe)
+        assert "delegate_to_inkling" in tools
+        assert "web_search" not in tools
+        assert "obsidian_put" not in tools
+        assert "obsidian_patch" not in tools
+        assert "obsidian_append" not in tools
+
+    assert config.pipeline_max_steps("curate_write") == 3
+    assert config.pipeline_max_tokens("curate_write") == 24576
+    assert config.pipeline_max_tokens("thought_write") == 16384
+    assert config.pipeline_max_tokens("wiki_write") == 12288
+    assert config.pipeline_max_steps("hybrid_planner") == 24
+    assert config.pipeline_max_tokens("hybrid_planner") == 4096
+    assert "intake" in (config.load_yaml_config().get("pipelines") or {})
+    assert "query" in (config.load_yaml_config().get("pipelines") or {})
+    assert "duckdb_query" in config.pipeline_tools("hybrid_planner")
+    assert "todowrite" in config.pipeline_tools("hybrid_planner")
 
 
 def test_second_brain_config_override(tmp_path: Path, monkeypatch) -> None:
@@ -111,3 +162,9 @@ def test_example_yaml_exists() -> None:
     data = yaml.safe_load(example.read_text(encoding="utf-8"))
     assert data["models"]["decision"]
     assert "curate_decide" in data["pipelines"]
+    assert "curate_stage" in data["pipelines"]
+    stage = data["pipelines"]["curate_stage"]
+    assert int(stage.get("max_steps") or 0) >= 16
+    write_tools = set(data["pipelines"]["wiki_write"].get("tools") or [])
+    assert "web_search" not in write_tools
+    assert "delegate_to_inkling" in write_tools

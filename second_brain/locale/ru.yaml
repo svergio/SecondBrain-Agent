@@ -1,0 +1,54 @@
+note_language: ru
+note_language_instruction: >-
+  Write vault note / wiki page body in Russian.
+  Keep product names, protocols, and CLI commands in their original English spelling.
+  Keep required ## / ### heading strings EXACTLY as provided (do not translate them).
+
+wiki:
+  technology:
+    - "## Что это"
+    - "## Зачем встречается во втором мозге"
+    - "## Как скачать / поставить"
+    - "## Как использовать"
+    - "## Ограничения и частые ловушки"
+    - "## Связанные заметки"
+    - "## Источники"
+  concept:
+    - "## Что это за класс/жанр/абстракция"
+    - "## Признаки и границы"
+    - "## Зачем встречается во втором мозге"
+    - "## Типичные соседние понятия"
+    - "## Связанные заметки"
+    - "## Источники"
+  term:
+    - "## Определение"
+    - "## Контекст во втором мозге"
+    - "## Как отличить от соседних терминов"
+    - "## Где применяется"
+    - "## Связанные заметки"
+    - "## Источники"
+  sources_h2: "## Источники"
+  sources_vault: "### Vault"
+  sources_web: "### Web"
+  related_h2: "## Связанные заметки"
+  no_verified_url: "нет проверенного URL"
+
+thought:
+  h2:
+    - "## Задача"
+    - "## Вывод"
+    - "## Разбор"
+    - "## Ход"
+    - "## Источники"
+  h3:
+    - "### Заметки"
+    - "### Web"
+  sources_h2: "## Источники"
+  task_h2: "## Задача"
+  analysis_h2: "## Разбор"
+
+labels:
+  empty_web: "нет проверенного URL"
+  notes_sub: "### Заметки"
+  vault_sub: "### Vault"
+  web_sub: "### Web"

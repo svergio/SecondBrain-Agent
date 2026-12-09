@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -9,10 +10,16 @@ from pathlib import Path
 from typing import Any
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
-REPO_ROOT = PACKAGE_ROOT.parent
+# Host nest: local-llm-agent/tools/second_brain. Standalone clone: <repo>/second_brain.
+REPO_ROOT = (
+    PACKAGE_ROOT.parent.parent
+    if PACKAGE_ROOT.parent.name == "tools"
+    else PACKAGE_ROOT.parent
+)
 TOOLS_ROOT = REPO_ROOT / "tools"
 PROMPTS_DIR = PACKAGE_ROOT / "prompts"
 CONFIG_DIR = PACKAGE_ROOT / "config"
+LOCALE_DIR = PACKAGE_ROOT / "locale"
 
 # Neutral code fallbacks (ENV -> YAML -> these). BibLLMsteak keeps models in config/second_brain.yaml.
 DEFAULT_VAULT = Path.home() / "SecondBrainVault"
@@ -21,6 +28,8 @@ DEFAULT_DECISION_MODEL = "decision-model"
 DEFAULT_TOOLS_MODEL = "tools-model"
 DEFAULT_VISION_MODEL = "vision-model"
 DEFAULT_CODER_MODEL = "coder-model"
+# Salute GigaAM ASR id (OpenAI-compatible server or local `gigaam` package). See https://github.com/salute-developers/GigaAM
+DEFAULT_STT_MODEL = "v4_rnnt"
 DEFAULT_EMBEDDINGS_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_VAULT_FAMILIES = [
     "Ideas",
@@ -36,31 +45,53 @@ DEFAULT_VAULT_FAMILIES = [
 ]
 DEFAULT_PROTECTED_FOLDERS = ["Важно"]
 
+_COMPUTE_TODO_TOOLS = frozenset(
+    {
+        "duckdb_query",
+        "duckdb_schema",
+        "jupyter_exec",
+        "todowrite",
+        "todoread",
+    }
+)
+
 _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
     "curate_decide": frozenset(
         {
+            "sequentialthinking",
             "vault_rag",
             "vault_grep",
             "obsidian_search",
             "obsidian_list",
             "obsidian_get",
+            "list_skills",
+            "load_skill",
             "calendar_now",
-            "web_search",
-            "fetch_url",
+            "todowrite",
+            "todoread",
         }
     ),
     "curate_stage": frozenset(
         {
+            "sequentialthinking",
             "vault_rag",
             "vault_grep",
             "obsidian_search",
+            "obsidian_get",
+            "obsidian_list",
+            "web_search",
+            "fetch_url",
+            "scrape_site",
             "list_skills",
             "load_skill",
             "calendar_now",
+            "vault_delete_safe",
         }
+        | _COMPUTE_TODO_TOOLS
     ),
     "curate_write": frozenset(
         {
+            "sequentialthinking",
             "vault_rag",
             "vault_grep",
             "obsidian_get",
@@ -69,37 +100,85 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "list_skills",
             "load_skill",
             "calendar_now",
-            "web_search",
-            "fetch_url",
-            "scrape_site",
             "vision_peek",
+            "transcribe_audio",
             "delegate_to_inkling",
+            "duckdb_query",
+            "duckdb_schema",
+            "jupyter_exec",
+            "todowrite",
+            "todoread",
         }
     ),
     "wiki_extract": frozenset(
         {
+            "sequentialthinking",
             "vault_rag",
             "vault_grep",
             "obsidian_list",
             "obsidian_get",
             "obsidian_search",
+            "list_skills",
+            "load_skill",
         }
     ),
     "wiki_write": frozenset(
         {
+            "sequentialthinking",
             "vault_rag",
             "vault_grep",
             "obsidian_get",
             "obsidian_search",
-            "web_search",
-            "fetch_url",
-            "scrape_site",
+            "obsidian_list",
             "list_skills",
             "load_skill",
+            "transcribe_audio",
+            "delegate_to_inkling",
         }
     ),
     "thought_write": frozenset(
         {
+            "sequentialthinking",
+            "vault_rag",
+            "vault_grep",
+            "obsidian_get",
+            "obsidian_search",
+            "obsidian_list",
+            "vision_peek",
+            "transcribe_audio",
+            "list_skills",
+            "load_skill",
+            "calendar_now",
+            "delegate_to_inkling",
+            "duckdb_query",
+            "duckdb_schema",
+            "jupyter_exec",
+        }
+    ),
+    "intake": frozenset(
+        {
+            "sequentialthinking",
+            "vault_rag",
+            "vault_grep",
+            "obsidian_get",
+            "obsidian_search",
+            "obsidian_list",
+            "obsidian_put",
+            "obsidian_patch",
+            "obsidian_append",
+            "list_skills",
+            "load_skill",
+            "delegate_to_inkling",
+            "duckdb_query",
+            "duckdb_schema",
+            "jupyter_exec",
+            "todowrite",
+            "todoread",
+        }
+    ),
+    "query": frozenset(
+        {
+            "sequentialthinking",
             "vault_rag",
             "vault_grep",
             "obsidian_get",
@@ -108,33 +187,64 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "web_search",
             "fetch_url",
             "scrape_site",
-            "vision_peek",
             "list_skills",
             "load_skill",
             "calendar_now",
         }
+        | _COMPUTE_TODO_TOOLS
     ),
-    "hybrid_planner": frozenset(),
+    "hybrid_planner": frozenset(
+        {
+            "sequentialthinking",
+            "vault_rag",
+            "vault_grep",
+            "obsidian_status",
+            "obsidian_list",
+            "obsidian_get",
+            "obsidian_search",
+            "calendar_now",
+            "list_skills",
+            "load_skill",
+            "todowrite",
+            "todoread",
+            "duckdb_query",
+            "duckdb_schema",
+            "jupyter_exec",
+        }
+    ),
 }
 
 _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
-    "curate_decide": 6,
-    "curate_stage": 3,
-    "curate_write": 8,
+    "curate_decide": 16,
+    "curate_stage": 32,
+    "curate_write": 3,
     "wiki_extract": 8,
-    "wiki_write": 8,
-    "thought_write": 8,
-    "hybrid_planner": 10,
+    "wiki_write": 4,
+    "thought_write": 4,
+    "intake": 10,
+    "query": 16,
+    "hybrid_planner": 24,
 }
 
 _PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
-    "curate_decide": 3200,
-    "curate_stage": 400,
-    "curate_write": 8192,
-    "wiki_extract": 1200,
-    "wiki_write": 2000,
-    "thought_write": 4000,
-    "hybrid_planner": 1400,
+    "curate_decide": 8192,
+    "curate_stage": 12288,
+    "curate_write": 24576,
+    "wiki_extract": 4096,
+    "wiki_write": 12288,
+    "thought_write": 16384,
+    "intake": 8192,
+    "query": 8192,
+    "hybrid_planner": 4096,
+}
+
+_DEFAULT_PIPELINE_TOOLS = _PIPELINE_TOOL_DEFAULTS
+_DEFAULT_PIPELINE_CAPS: dict[str, dict[str, int]] = {
+    name: {
+        "max_steps": _PIPELINE_STEP_DEFAULTS[name],
+        "max_tokens": _PIPELINE_TOKEN_DEFAULTS[name],
+    }
+    for name in _PIPELINE_STEP_DEFAULTS
 }
 
 
@@ -469,6 +579,71 @@ def vision_model() -> str:
         or env("MLX_VISION_MODEL")
         or _yaml_model("vision", DEFAULT_VISION_MODEL)
         or DEFAULT_VISION_MODEL
+    )
+
+
+def stt_model() -> str:
+    """Speech-to-text model id (YAML role: models.stt). GigaAM / Whisper / Qwen-ASR via OpenAI API or local gigaam."""
+    return (
+        env("LOCAL_STT_MODEL")
+        or _yaml_model("stt", DEFAULT_STT_MODEL)
+        or DEFAULT_STT_MODEL
+    )
+
+
+def audio_backend() -> str:
+    """openai (HTTP /audio/transcriptions) | gigaam (local salute-developers/GigaAM) | auto."""
+    raw = (
+        env("LOCAL_AUDIO_BACKEND")
+        or str(yaml_get("audio", "backend", default="auto") or "auto")
+    ).strip().lower()
+    if raw in {"openai", "http", "api"}:
+        return "openai"
+    if raw in {"gigaam", "local", "native"}:
+        return "gigaam"
+    return "auto"
+
+
+def stt_language() -> str:
+    """STT language hint (ENV LOCAL_STT_LANG or YAML audio.language)."""
+    raw = env("LOCAL_STT_LANG")
+    if raw:
+        return raw.strip()
+    yaml_lang = yaml_get("audio", "language", default="")
+    if isinstance(yaml_lang, str) and yaml_lang.strip():
+        return yaml_lang.strip()
+    return "Russian"
+
+
+def stt_prompt() -> str:
+    """Optional ASR prompt (ENV LOCAL_STT_PROMPT or YAML audio.prompt). Empty → pipeline default."""
+    raw = env("LOCAL_STT_PROMPT")
+    if raw:
+        return raw.strip()
+    yaml_prompt = yaml_get("audio", "prompt", default="")
+    if isinstance(yaml_prompt, str):
+        return yaml_prompt.strip()
+    return ""
+
+
+def audio_api_base() -> str:
+    """OpenAI-compatible base for /audio/transcriptions (ENV → YAML audio.base_url → LLM/VLM base)."""
+    raw = (
+        env("LOCAL_AUDIO_BASE_URL")
+        or env("LOCAL_VLM_BASE_URL")
+        or str(yaml_get("audio", "base_url", default="") or "").strip()
+        or api_base()
+        or "http://127.0.0.1:8000/v1"
+    )
+    return normalize_api_base(raw) or "http://127.0.0.1:8000/v1"
+
+
+def audio_api_key() -> str:
+    return (
+        env("LOCAL_AUDIO_API_KEY")
+        or env("LOCAL_VLM_API_KEY")
+        or api_key()
+        or "local"
     )
 
 
@@ -825,11 +1000,110 @@ def pipeline_max_tokens(name: str, default: int | None = None) -> int:
         return max(64, int(fallback))
 
 
+_SYSTEM_VAULT_TOP_DIRS = frozenset(
+    {
+        "Raw",
+        "Wiki",
+        "Важно",
+        "Hubs",
+        "Bases",
+        "Canvas",
+        "Promotion",
+        "Экспорты чатов",
+        ".obsidian",
+        ".trash",
+        ".git",
+    }
+)
+
+
+def _custom_families_path(vault: Path | None = None) -> Path:
+    root = vault or vault_root()
+    return root / "Raw" / "_machine" / "custom-families.json"
+
+
+def _load_custom_families(vault: Path | None = None) -> list[str]:
+    path = _custom_families_path(vault)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if isinstance(data, dict):
+        items = data.get("families") or []
+    elif isinstance(data, list):
+        items = data
+    else:
+        return []
+    return [str(x).strip() for x in items if str(x).strip()]
+
+
+def _discover_vault_family_dirs(vault: Path | None = None) -> list[str]:
+    root = vault or vault_root()
+    if not root.is_dir():
+        return []
+    found: list[str] = []
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        name = child.name
+        if name.startswith(".") or name in _SYSTEM_VAULT_TOP_DIRS:
+            continue
+        if (child / "_Index.md").is_file() or any(child.glob("*.md")):
+            found.append(name)
+    return found
+
+
 def vault_families() -> list[str]:
     raw = yaml_get("vault", "families", default=None)
-    if isinstance(raw, list) and raw:
-        return [str(x).strip() for x in raw if str(x).strip()]
-    return list(DEFAULT_VAULT_FAMILIES)
+    base = (
+        [str(x).strip() for x in raw if str(x).strip()]
+        if isinstance(raw, list) and raw
+        else list(DEFAULT_VAULT_FAMILIES)
+    )
+    merged: list[str] = []
+    seen: set[str] = set()
+    for name in [*base, *_load_custom_families(), *_discover_vault_family_dirs()]:
+        key = name.strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        merged.append(key)
+    return merged
+
+
+def discover_or_register_family(name: str, *, vault: Path | None = None) -> str:
+    """Register a new PascalCase/kebab-case family folder + custom-families.json entry."""
+    raw = (name or "").strip().replace(" ", "-")
+    raw = re.sub(r"[^A-Za-z0-9_-]+", "", raw)
+    if not raw or raw in _SYSTEM_VAULT_TOP_DIRS or raw.startswith("."):
+        return "Ideas"
+    if not re.match(r"^[A-Za-z][A-Za-z0-9_-]{1,63}$", raw):
+        return "Ideas"
+    known = vault_families()
+    if raw in known:
+        return raw
+    root = vault or vault_root()
+    family_dir = root / raw
+    family_dir.mkdir(parents=True, exist_ok=True)
+    index = family_dir / "_Index.md"
+    if not index.is_file():
+        index.write_text(
+            f"---\ntitle: \"{raw}\"\ntype: hub\nstatus: active\ntags:\n  - family\n  - hub\n---\n\n"
+            f"# {raw}\n\nDynamically registered vault family.\n",
+            encoding="utf-8",
+        )
+    path = _custom_families_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = _load_custom_families(root)
+    if raw not in existing:
+        existing.append(raw)
+        path.write_text(
+            json.dumps({"families": existing}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    return raw
 
 
 def protected_folders() -> list[str]:
@@ -841,6 +1115,99 @@ def protected_folders() -> list[str]:
 
 def incoming_convert_setting(key: str, default: Any = None) -> Any:
     return yaml_get("vault", "incoming_convert", key, default=default)
+
+
+def vault_rag_vec_index() -> str:
+    """bruteforce (default) | faiss_ivf."""
+    raw = env("VAULT_RAG_VEC_INDEX") or str(yaml_get("vault", "rag", "vec_index", default="bruteforce") or "")
+    mid = raw.strip().lower() or "bruteforce"
+    if mid in {"faiss", "faiss_ivf", "ivf", "e-means", "emeans"}:
+        return "faiss_ivf"
+    return "bruteforce"
+
+
+def vault_rag_faiss_nlist() -> int:
+    raw = env("VAULT_RAG_FAISS_NLIST") or str(yaml_get("vault", "rag", "faiss_nlist", default=0) or 0)
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def vault_rag_faiss_nprobe() -> int:
+    raw = env("VAULT_RAG_FAISS_NPROBE") or str(yaml_get("vault", "rag", "faiss_nprobe", default=0) or 0)
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def vault_rag_faiss_min_vectors() -> int:
+    raw = env("VAULT_RAG_FAISS_MIN_VECTORS") or str(
+        yaml_get("vault", "rag", "faiss_min_vectors", default=512) or 512
+    )
+    try:
+        return max(32, int(raw))
+    except ValueError:
+        return 512
+
+
+def _provider_outage_int(env_key: str, *yaml_keys: str, default: int) -> int:
+    raw = env(env_key)
+    if not raw:
+        raw = str(yaml_get("provider", *yaml_keys, default=default) or default)
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def outage_burst_rounds() -> int:
+    return max(1, _provider_outage_int("PROVIDER_OUTAGE_BURST_ROUNDS", "outage_burst_rounds", default=4))
+
+
+def outage_burst_sleep_sec() -> float:
+    raw = env("PROVIDER_OUTAGE_BURST_SLEEP_SEC") or str(
+        yaml_get("provider", "outage_burst_sleep_sec", default=20) or 20
+    )
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return 20.0
+
+
+def outage_dormant_ping_sec() -> float:
+    raw = env("PROVIDER_OUTAGE_DORMANT_PING_SEC") or str(
+        yaml_get("provider", "outage_dormant_ping_sec", default=300) or 300
+    )
+    try:
+        return max(30.0, float(raw))
+    except ValueError:
+        return 300.0
+
+
+def outage_fail_streak_to_dormant() -> int:
+    return max(1, _provider_outage_int("PROVIDER_OUTAGE_FAIL_STREAK", "outage_fail_streak_to_dormant", default=2))
+
+
+def outage_net_min_ok() -> int:
+    return max(1, _provider_outage_int("PROVIDER_OUTAGE_NET_MIN_OK", "outage_net_min_ok", default=2))
+
+
+DEFAULT_CONNECTIVITY_PROBES = [
+    "https://cloudflare.com/cdn-cgi/trace",
+    "https://www.google.com/generate_204",
+    "https://dns.google/resolve?name=example.com&type=A",
+    "https://api.github.com",
+    "https://connectivitycheck.gstatic.com/generate_204",
+]
+
+
+def connectivity_probes() -> list[str]:
+    raw = yaml_get("provider", "connectivity_probes", default=None)
+    if isinstance(raw, list) and raw:
+        return [str(x).strip() for x in raw if str(x).strip()][:8]
+    return list(DEFAULT_CONNECTIVITY_PROBES)
 
 
 # second_brainctl default routing when --model is omitted
@@ -860,8 +1227,10 @@ TEXT_LLM_COMMANDS = frozenset(
         "promote-queued",
         "hubs-update",
         "contradict-scan",
-        "tg-audio",
-        "tg-audio-loop",
+        "telegram",
+        "telegram-loop",
+        "audio-ingest",
+        "audio-loop",
     }
 )
 VISION_LLM_COMMANDS = frozenset({"vlm-ingest"})
@@ -908,7 +1277,175 @@ def cwd() -> Path:
     return Path(env("LOCAL_MINI_CWD", default_cwd)).expanduser().resolve()
 
 
+_LOCALE_PACK_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def note_language() -> str:
+    raw = (env("SECOND_BRAIN_NOTE_LANGUAGE") or "").strip().lower()
+    if not raw:
+        cfg = yaml_get("locale", "note_language", default="ru")
+        raw = str(cfg or "ru").strip().lower()
+    if raw in {"en", "english"}:
+        return "en"
+    return "ru"
+
+
+def keep_product_names_original() -> bool:
+    cfg = yaml_get("locale", "keep_product_names_original", default=True)
+    return bool(cfg if cfg is not None else True)
+
+
+def locale_pack(lang: str | None = None) -> dict[str, Any]:
+    code = (lang or note_language()).strip().lower()
+    if code not in {"ru", "en"}:
+        code = "ru"
+    cached = _LOCALE_PACK_CACHE.get(code)
+    if cached is not None:
+        return cached
+    path = LOCALE_DIR / f"{code}.yaml"
+    pack: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            import yaml
+
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                pack = loaded
+        except Exception:  # noqa: BLE001
+            pack = {}
+    if not pack and code != "ru":
+        return locale_pack("ru")
+    _LOCALE_PACK_CACHE[code] = pack
+    return pack
+
+
+def note_language_instruction(lang: str | None = None) -> str:
+    pack = locale_pack(lang)
+    text = str(pack.get("note_language_instruction") or "").strip()
+    if text:
+        return text
+    if (lang or note_language()) == "en":
+        return (
+            "Write vault note / wiki page body in English. "
+            "Keep product names and commands in original spelling. "
+            "Keep required ## / ### heading strings EXACTLY as provided."
+        )
+    return (
+        "Write vault note / wiki page body in Russian. "
+        "Keep product names and commands in original English spelling. "
+        "Keep required ## / ### heading strings EXACTLY as provided."
+    )
+
+
+def required_wiki_headings(kind: str, lang: str | None = None) -> list[str]:
+    pack = locale_pack(lang)
+    wiki = pack.get("wiki") if isinstance(pack.get("wiki"), dict) else {}
+    key = (kind or "term").strip().lower()
+    if key not in {"technology", "concept", "term"}:
+        key = "term"
+    headings = wiki.get(key) if isinstance(wiki, dict) else None
+    if isinstance(headings, list) and headings:
+        return [str(h) for h in headings]
+    # Hard fallback matching historic Russian schema
+    fallback = {
+        "technology": [
+            "## Что это",
+            "## Зачем встречается во втором мозге",
+            "## Как скачать / поставить",
+            "## Как использовать",
+            "## Ограничения и частые ловушки",
+            "## Связанные заметки",
+            "## Источники",
+        ],
+        "concept": [
+            "## Что это за класс/жанр/абстракция",
+            "## Признаки и границы",
+            "## Зачем встречается во втором мозге",
+            "## Типичные соседние понятия",
+            "## Связанные заметки",
+            "## Источники",
+        ],
+        "term": [
+            "## Определение",
+            "## Контекст во втором мозге",
+            "## Как отличить от соседних терминов",
+            "## Где применяется",
+            "## Связанные заметки",
+            "## Источники",
+        ],
+    }
+    return list(fallback[key])
+
+
+def required_thought_headings(lang: str | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    pack = locale_pack(lang)
+    thought = pack.get("thought") if isinstance(pack.get("thought"), dict) else {}
+    h2 = thought.get("h2") if isinstance(thought, dict) else None
+    h3 = thought.get("h3") if isinstance(thought, dict) else None
+    if isinstance(h2, list) and h2 and isinstance(h3, list) and h3:
+        return tuple(str(x) for x in h2), tuple(str(x) for x in h3)
+    return (
+        ("## Задача", "## Вывод", "## Разбор", "## Ход", "## Источники"),
+        ("### Заметки", "### Web"),
+    )
+
+
+def wiki_locale_labels(lang: str | None = None) -> dict[str, str]:
+    pack = locale_pack(lang)
+    wiki = pack.get("wiki") if isinstance(pack.get("wiki"), dict) else {}
+    labels = pack.get("labels") if isinstance(pack.get("labels"), dict) else {}
+    return {
+        "sources_h2": str((wiki or {}).get("sources_h2") or "## Источники"),
+        "sources_vault": str((wiki or {}).get("sources_vault") or "### Vault"),
+        "sources_web": str((wiki or {}).get("sources_web") or "### Web"),
+        "related_h2": str((wiki or {}).get("related_h2") or "## Связанные заметки"),
+        "no_verified_url": str(
+            (wiki or {}).get("no_verified_url")
+            or (labels or {}).get("empty_web")
+            or "нет проверенного URL"
+        ),
+        "notes_sub": str((labels or {}).get("notes_sub") or "### Заметки"),
+        "vault_sub": str((labels or {}).get("vault_sub") or "### Vault"),
+        "web_sub": str((labels or {}).get("web_sub") or "### Web"),
+    }
+
+
+def thought_locale_labels(lang: str | None = None) -> dict[str, str]:
+    pack = locale_pack(lang)
+    thought = pack.get("thought") if isinstance(pack.get("thought"), dict) else {}
+    labels = pack.get("labels") if isinstance(pack.get("labels"), dict) else {}
+    return {
+        "sources_h2": str((thought or {}).get("sources_h2") or "## Источники"),
+        "task_h2": str((thought or {}).get("task_h2") or "## Задача"),
+        "analysis_h2": str((thought or {}).get("analysis_h2") or "## Разбор"),
+        "notes_sub": str((labels or {}).get("notes_sub") or "### Заметки"),
+        "web_sub": str((labels or {}).get("web_sub") or "### Web"),
+    }
+
+
+def wiki_headings_block(kind: str, lang: str | None = None) -> str:
+    return "\n".join(required_wiki_headings(kind, lang))
+
+
+def maintain_max_delete_batch() -> int:
+    raw = (env("SECOND_BRAIN_MAINTAIN_MAX_DELETE_BATCH") or "").strip()
+    if raw.isdigit():
+        return max(1, int(raw))
+    cfg = yaml_get("maintain", "max_delete_batch", default=50)
+    try:
+        return max(1, int(cfg))
+    except (TypeError, ValueError):
+        return 50
+
+
+def thought_headings_block(lang: str | None = None) -> str:
+    h2, h3 = required_thought_headings(lang)
+    return "\n".join([*h2, *h3])
+
+
 def prompt_template_vars() -> dict[str, str]:
+    kind = "term"
+    labels = wiki_locale_labels()
     return {
         "decision_model": decision_model(),
         "tools_model": agent_model(),
@@ -916,21 +1453,31 @@ def prompt_template_vars() -> dict[str, str]:
         "vision_model": vision_model(),
         "coder_model": coder_model(),
         "validator_model": vision_validator_model(),
+        "stt_model": stt_model(),
+        "note_language": note_language(),
+        "note_language_instruction": note_language_instruction(),
+        "wiki_headings_block": wiki_headings_block(kind),
+        "thought_headings_block": thought_headings_block(),
+        "wiki_sources_h2": labels["sources_h2"],
+        "wiki_no_verified_url": labels["no_verified_url"],
     }
 
 
-def format_prompt(text: str) -> str:
+def format_prompt(text: str, *, extra: dict[str, str] | None = None) -> str:
     """Replace known `{decision_model}`-style placeholders without touching JSON braces."""
     if not text or "{" not in text:
         return text
+    vars_map = prompt_template_vars()
+    if extra:
+        vars_map.update({k: str(v) for k, v in extra.items()})
     out = text
-    for key, val in prompt_template_vars().items():
+    for key, val in vars_map.items():
         out = out.replace("{" + key + "}", val)
     return out
 
 
-def load_prompt(name: str, fallback: str = "") -> str:
+def load_prompt(name: str, fallback: str = "", *, extra: dict[str, str] | None = None) -> str:
     path = PROMPTS_DIR / name
     if path.exists():
-        return format_prompt(path.read_text(encoding="utf-8").strip())
-    return format_prompt(fallback.strip())
+        return format_prompt(path.read_text(encoding="utf-8").strip(), extra=extra)
+    return format_prompt(fallback.strip(), extra=extra)

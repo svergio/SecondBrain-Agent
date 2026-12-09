@@ -9,12 +9,26 @@ provider:
   probe_ttl_sec: 300
   # true = rotate one model into VRAM at a time (llama-swap / Ollama); false = cloud/stateless
   swap_manage_vram: true
+  # Outage handling: burst retries → dormant (rare pings) instead of killing hybrid
+  outage_burst_rounds: 4
+  outage_burst_sleep_sec: 20
+  outage_dormant_ping_sec: 300
+  outage_fail_streak_to_dormant: 2
+  outage_net_min_ok: 2
+  # connectivity_probes:  # optional override (default: 5 public hosts)
+  #   - https://cloudflare.com/cdn-cgi/trace
+  #   - https://www.google.com/generate_204
+  #   - https://dns.google/resolve?name=example.com&type=A
+  #   - https://api.github.com
+  #   - https://connectivitycheck.gstatic.com/generate_204
 
 models:
   decision: your-decision-model
   tools: your-tools-model
   vision: your-vision-model
   coder: your-coder-model
+  # Speech-to-text: GigaAM (https://github.com/salute-developers/GigaAM) or Whisper/Qwen via /audio/transcriptions
+  stt: v4_rnnt
   embeddings:
     backend: st
     model: sentence-transformers/all-MiniLM-L6-v2
@@ -22,6 +36,22 @@ models:
   planner_candidates: []
   # Models that trigger longer VRAM swap cooldown when rotating between them
   heavy: []
+
+# Optional: dedicated STT endpoint / language (secrets & vault stay in .env)
+audio:
+  # openai | gigaam | auto — gigaam uses local salute-developers/GigaAM if installed
+  backend: auto
+  # base_url: http://127.0.0.1:8000/v1  # OpenAI-compatible GigaAM/Whisper server
+  language: Russian
+  # prompt: ""
+
+# Vault note / wiki body language (prompts stay English). Override: SECOND_BRAIN_NOTE_LANGUAGE=ru|en
+locale:
+  note_language: ru
+  keep_product_names_original: true
+
+maintain:
+  max_delete_batch: 50
 
 harness:
   headroom_enabled: true
@@ -32,31 +62,47 @@ harness:
 
 pipelines:
   curate_decide:
-    max_steps: 6
-    max_tokens: 3200
-    tools:
-      - vault_rag
-      - vault_grep
-      - obsidian_search
-      - obsidian_list
-      - obsidian_get
-      - calendar_now
-      - web_search
-      - fetch_url
-  curate_stage:
-    max_steps: 3
-    max_tokens: 400
-    tools:
-      - vault_rag
-      - vault_grep
-      - obsidian_search
-      - list_skills
-      - load_skill
-      - calendar_now
-  curate_write:
-    max_steps: 8
+    max_steps: 16
     max_tokens: 8192
     tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_search
+      - obsidian_list
+      - obsidian_get
+      - list_skills
+      - load_skill
+      - calendar_now
+      - todowrite
+      - todoread
+  curate_stage:
+    max_steps: 32
+    max_tokens: 12288
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_search
+      - obsidian_get
+      - obsidian_list
+      - web_search
+      - fetch_url
+      - scrape_site
+      - list_skills
+      - load_skill
+      - calendar_now
+      - vault_delete_safe
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
+  curate_write:
+    max_steps: 3
+    max_tokens: 24576
+    tools:
+      - sequentialthinking
       - vault_rag
       - vault_grep
       - obsidian_get
@@ -65,55 +111,130 @@ pipelines:
       - list_skills
       - load_skill
       - calendar_now
-      - web_search
-      - fetch_url
-      - scrape_site
       - vision_peek
+      - transcribe_audio
       - delegate_to_inkling
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
   wiki_extract:
     max_steps: 8
-    max_tokens: 1200
+    max_tokens: 4096
     tools:
+      - sequentialthinking
       - vault_rag
       - vault_grep
       - obsidian_list
       - obsidian_get
       - obsidian_search
-  wiki_write:
-    max_steps: 8
-    max_tokens: 2000
-    tools:
-      - vault_rag
-      - vault_grep
-      - obsidian_get
-      - obsidian_search
-      - web_search
-      - fetch_url
-      - scrape_site
       - list_skills
       - load_skill
-  thought_write:
-    max_steps: 8
-    max_tokens: 4000
+      - transcribe_audio
+  wiki_write:
+    max_steps: 4
+    max_tokens: 12288
     tools:
+      - sequentialthinking
       - vault_rag
       - vault_grep
       - obsidian_get
       - obsidian_search
       - obsidian_list
-      - web_search
-      - fetch_url
-      - scrape_site
+      - list_skills
+      - load_skill
+      - transcribe_audio
+      - delegate_to_inkling
+  thought_write:
+    max_steps: 4
+    max_tokens: 16384
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_get
+      - obsidian_search
+      - obsidian_list
       - vision_peek
+      - transcribe_audio
       - list_skills
       - load_skill
       - calendar_now
-  hybrid_planner:
+      - delegate_to_inkling
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+  intake:
     max_steps: 10
-    max_tokens: 1400
-    tools: []
+    max_tokens: 8192
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_get
+      - obsidian_search
+      - obsidian_list
+      - obsidian_put
+      - obsidian_patch
+      - obsidian_append
+      - list_skills
+      - load_skill
+      - delegate_to_inkling
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
+  query:
+    max_steps: 16
+    max_tokens: 8192
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_get
+      - obsidian_search
+      - obsidian_list
+      - web_search
+      - fetch_url
+      - scrape_site
+      - list_skills
+      - load_skill
+      - calendar_now
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
+      - todowrite
+      - todoread
+  hybrid_planner:
+    max_steps: 24
+    max_tokens: 4096
+    tools:
+      - sequentialthinking
+      - vault_rag
+      - vault_grep
+      - obsidian_status
+      - obsidian_list
+      - obsidian_get
+      - obsidian_search
+      - calendar_now
+      - list_skills
+      - load_skill
+      - todowrite
+      - todoread
+      - duckdb_query
+      - duckdb_schema
+      - jupyter_exec
 
 vault:
+  rag:
+    # bruteforce (default) | faiss_ivf (e-means centroids; needs optional faiss-cpu)
+    vec_index: bruteforce
+    faiss_nlist: 0
+    faiss_nprobe: 0
+    faiss_min_vectors: 512
+  # Thematic vault sections (PARA Areas/Resources). Key name "families" is legacy / frontmatter id.
   families:
     - Ideas
     - Creative

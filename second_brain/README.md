@@ -59,6 +59,7 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 | `decision` | Синтез, курация, черновики wiki |
 | `tools` | Агентные циклы с инструментами, hybrid-планировщик, mid-batch делегирование |
 | `vision` | Скриншоты, OCR слабого текста PDF |
+| `stt` | Распознавание речи — default GigaAM `v4_rnnt` (`audio-ingest`, Telegram voice, `transcribe_audio`) |
 
 При `provider.swap_manage_vram: true` брокер сериализует GPU-фазы (удобно для llama-swap / Ollama). Для облачных API ставьте `false`.
 

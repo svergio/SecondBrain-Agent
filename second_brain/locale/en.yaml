@@ -1,0 +1,54 @@
+note_language: en
+note_language_instruction: >-
+  Write vault note / wiki page body in English.
+  Keep product names, protocols, and CLI commands in their original spelling.
+  Keep required ## / ### heading strings EXACTLY as provided (do not translate them).
+
+wiki:
+  technology:
+    - "## What it is"
+    - "## Why it appears in the second brain"
+    - "## How to install / download"
+    - "## How to use"
+    - "## Limits and common traps"
+    - "## Related notes"
+    - "## Sources"
+  concept:
+    - "## What class / genre / abstraction this is"
+    - "## Signs and boundaries"
+    - "## Why it appears in the second brain"
+    - "## Typical neighboring concepts"
+    - "## Related notes"
+    - "## Sources"
+  term:
+    - "## Definition"
+    - "## Context in the second brain"
+    - "## How to tell it apart from nearby terms"
+    - "## Where it is used"
+    - "## Related notes"
+    - "## Sources"
+  sources_h2: "## Sources"
+  sources_vault: "### Vault"
+  sources_web: "### Web"
+  related_h2: "## Related notes"
+  no_verified_url: "no verified URL"
+
+thought:
+  h2:
+    - "## Task"
+    - "## Conclusion"
+    - "## Analysis"
+    - "## Path"
+    - "## Sources"
+  h3:
+    - "### Notes"
+    - "### Web"
+  sources_h2: "## Sources"
+  task_h2: "## Task"
+  analysis_h2: "## Analysis"
+
+labels:
+  empty_web: "no verified URL"
+  notes_sub: "### Notes"
+  vault_sub: "### Vault"
+  web_sub: "### Web"

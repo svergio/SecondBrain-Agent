@@ -68,6 +68,20 @@ def set_call_context(*, phase: str = "", command: str = "", **extra: Any) -> Non
         _extra.set(cur)
 
 
+def snapshot_call_context() -> dict[str, Any]:
+    return {
+        "phase": _phase.get() or "",
+        "command": _command.get() or "",
+        "extra": dict(_extra.get() or {}),
+    }
+
+
+def restore_call_context(snap: dict[str, Any]) -> None:
+    _phase.set(str(snap.get("phase") or ""))
+    _command.set(str(snap.get("command") or ""))
+    _extra.set(dict(snap.get("extra") or {}))
+
+
 def clear_call_context() -> None:
     _phase.set("")
     _command.set("")
@@ -216,6 +230,10 @@ def begin_request(
     req_path, inflight_path, _suspect = paths
     req_id = uuid.uuid4().hex[:12]
     stats = _prompt_stats(prompts, messages)
+    ctx_extra = _extra.get() or {}
+    resolved_max_tokens = (
+        max_tokens if max_tokens is not None else ctx_extra.get("max_tokens")
+    )
     row: dict[str, Any] = {
         "req_id": req_id,
         "run_id": _run_id,
@@ -226,14 +244,13 @@ def begin_request(
         "model": (model or "").strip() or "unknown",
         "phase": phase or _phase.get() or "",
         "command": command or _command.get() or "",
-        "max_tokens": max_tokens,
+        "max_tokens": resolved_max_tokens,
         "base_url": (config_api_base_safe()),
         "running_before": _snapshot_running(),
         **stats,
     }
     if extra:
         row["extra"] = extra
-    ctx_extra = _extra.get() or {}
     if ctx_extra:
         row["context"] = dict(ctx_extra)
     with _lock:
@@ -251,7 +268,7 @@ def begin_request(
         row["model"],
         row["phase"],
         row["prompt_chars"],
-        max_tokens,
+        resolved_max_tokens,
     )
     return req_id
 
@@ -385,7 +402,12 @@ def forensics_callback() -> Any:
                 or (serialized or {}).get("id", ["?"])[-1]
                 or "unknown"
             )
-            max_tokens = inv.get("max_tokens")
+            max_tokens = (
+                inv.get("max_tokens")
+                or inv.get("max_completion_tokens")
+                or (serialized or {}).get("kwargs", {}).get("max_tokens")
+                or (_extra.get() or {}).get("max_tokens")
+            )
             run_id = str(kwargs.get("run_id") or "")
             req = begin_request(
                 kind="chat",

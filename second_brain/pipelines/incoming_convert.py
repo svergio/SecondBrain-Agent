@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import config
+from ..tools import tool_obsidian_put
 
 LOGGER = logging.getLogger(__name__)
 SUPPORTED_EXTENSIONS = {".pdf", ".docx"}
@@ -332,11 +333,26 @@ def convert_incoming(vault: Path) -> dict[str, Any]:
             continue
 
         markdown_path = _unique_path(raw_dir, stem, ".md")
-        markdown_path.write_text(_render_markdown(text, candidate), encoding="utf-8")
+        rel = markdown_path.relative_to(root).as_posix()
+        rendered = _render_markdown(text, candidate)
+        prev_vault = os.environ.get("SECOND_BRAIN_VAULT")
+        prev_key = os.environ.get("OBSIDIAN_API_KEY")
+        is_temp_vault = not (root / ".obsidian").exists() and root.resolve() != config.vault_root().resolve()
+        os.environ["SECOND_BRAIN_VAULT"] = str(root)
+        if is_temp_vault and prev_key is not None:
+            os.environ.pop("OBSIDIAN_API_KEY", None)
+        try:
+            tool_obsidian_put(rel, rendered)
+        finally:
+            if prev_vault is not None:
+                os.environ["SECOND_BRAIN_VAULT"] = prev_vault
+            else:
+                os.environ.pop("SECOND_BRAIN_VAULT", None)
+            if is_temp_vault and prev_key is not None:
+                os.environ["OBSIDIAN_API_KEY"] = prev_key
         try:
             _move_to_processed(candidate, root)
             converted += 1
-            rel = markdown_path.relative_to(root).as_posix()
             outputs.append(rel)
             LOGGER.info("Converted incoming file %s -> %s", candidate.name, rel)
         except Exception as exc:  # noqa: BLE001

@@ -404,15 +404,18 @@ def _inject_required_links(draft: str, required_links: list[str]) -> str:
         missing.append(f"- [[{stem}]]")
     if not missing:
         return out
-    marker = "### Заметки"
+    labels = config.thought_locale_labels()
+    marker = labels["notes_sub"]
+    sources_h2 = labels["sources_h2"]
+    web_sub = labels["web_sub"]
     block = "\n".join(missing)
     if marker in out:
         idx = out.find(marker) + len(marker)
         return out[:idx] + "\n" + block + out[idx:]
-    if "## Источники" in out:
-        idx = out.find("## Источники") + len("## Источники")
+    if sources_h2 in out:
+        idx = out.find(sources_h2) + len(sources_h2)
         return out[:idx] + f"\n{marker}\n{block}\n" + out[idx:]
-    return out.rstrip() + f"\n\n## Источники\n{marker}\n{block}\n### Web\n"
+    return out.rstrip() + f"\n\n{sources_h2}\n{marker}\n{block}\n{web_sub}\n"
 
 
 def _norm_url(url: str) -> str:
@@ -424,6 +427,10 @@ def _norm_url(url: str) -> str:
 
 def _allowed_urls_for(dossier: dict[str, Any], vault: Path) -> list[str]:
     allowed = [str(u) for u in (dossier.get("urls") or [])]
+    for extra_key in ("inkling_dossier", "web_context", "stage_dossier"):
+        extra_txt = str(dossier.get(extra_key) or "")
+        if extra_txt:
+            allowed.extend(URL_RE.findall(extra_txt))
     source_rel = str(dossier.get("source_rel") or "")
     src = vault / source_rel
     if src.is_file():
@@ -545,6 +552,8 @@ def apply_one(
     fam = str(dossier.get("family") or dest.split("/")[0] or "Ideas")
     export_src = str(dossier.get("export_source") or "")
     draft = sanitize_obsidian_note(draft, note_rel=dest, vault_root=str(vault))
+    draft = _drop_disallowed_urls(draft, allowed_urls)
+    draft = sanitize_obsidian_note(draft, note_rel=dest, vault_root=str(vault))
     draft = ensure_frontmatter(
         draft,
         title=extract_h1_title(draft, Path(dest).stem),
@@ -574,6 +583,12 @@ def apply_one(
         save_thought_state(vault, state)
         logging.error("thought-apply rejected %s: %s", rel, item["error"])
         return {"ok": False, "problems": problems, "path": dest}
+    try:
+        from ..revisions import snapshot_before_write
+
+        snapshot_before_write(vault, dest, op="overwrite", command="thought-write")
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("thought revision snapshot failed for %s: %s", dest, exc)
     result = tool_obsidian_put(dest, draft if draft.endswith("\n") else draft + "\n")
     if "http=2" not in result:
         item.update({"status": "failed", "error": result[:300], "target_path": dest, "updated_at": now_utc()})
@@ -625,14 +640,29 @@ def _draft_dir(vault: Path) -> Path:
     return path
 
 
-def draft_thought_llm(vault: Path, dossier: dict[str, Any], *, model: str, max_tokens: int) -> str:
+def draft_thought_llm(
+    vault: Path,
+    dossier: dict[str, Any],
+    *,
+    model: str,
+    max_tokens: int,
+    broker: Any | None = None,
+) -> str:
     """Local-model draft following thought_write.md (same shape as Cursor writer)."""
+    want_delegate = config.allow_delegate_default() and broker is not None
     system = with_skills(config.load_prompt("thought_write.md"), WRITE_PRELOAD_DEFAULT)
+    delegate_hint = (
+        " If external web lookup is strictly needed, use `delegate_to_inkling`."
+        if want_delegate
+        else ""
+    )
     system = (
         system.rstrip()
-        + "\n\nТы агент внутри vault. Перед финалом можешь vault_rag / vault_grep / obsidian_get / "
-        "web_search / scrape_site / load_skill / calendar_now. Сверь [[wikilinks]] с реальными путями. "
-        "Финальный ответ — ТОЛЬКО markdown заметки (без tool call)."
+        + "\n\nYou are the MoE synthesis author inside the vault. Synthesize the evergreen thought note "
+        "from SOURCE_CHAT, DOSSIER_JSON, and RELATED_NOTES. Before the final answer you may use "
+        "vault_rag / vault_grep / obsidian_get / load_skill / calendar_now to verify [[wikilinks]] "
+        f"against real vault paths.{delegate_hint} "
+        "Final answer: ONLY the markdown note (no tool calls)."
     )
     source_rel = str(dossier.get("source_rel") or "")
     source_text = ""
@@ -666,8 +696,9 @@ def draft_thought_llm(vault: Path, dossier: dict[str, Any], *, model: str, max_t
         "turns": (dossier.get("turns") or [])[:40],
         "code_blocks": compact_codes,
     }
+    headings = config.thought_headings_block()
     user = f"""\
-Собери полный документ мысли.
+Assemble the full thought document.
 
 DOSSIER_JSON:
 {json.dumps(dossier_slim, ensure_ascii=False, indent=2)}
@@ -678,23 +709,34 @@ SOURCE_CHAT ({source_rel}):
 RELATED_NOTES:
 {chr(10).join(related_blobs) if related_blobs else "(none)"}
 
-Верни ТОЛЬКО markdown документа (без fences), с обязательными ## Задача / ## Вывод / ## Разбор / ## Ход / ## Источники и ### Заметки / ### Web.
+{config.note_language_instruction()}
+Return ONLY document markdown (no fences), with required headings exactly:
+{headings}
 """
     sid = f"thought-write-{family.lower()}-{dt.date.today().isoformat()}"
     content = ""
+    tools = set(_thought_write_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"}
+    tools.discard("web_search")
+    tools.discard("fetch_url")
+    tools.discard("scrape_site")
+    if want_delegate:
+        tools.add("delegate_to_inkling")
+    else:
+        tools.discard("delegate_to_inkling")
     try:
         loop_res = run_agent_loop(
             user,
             model=model,
-            max_steps=config.pipeline_max_steps("thought_write", default=8),
+            max_steps=config.pipeline_max_steps("thought_write", default=4),
             max_tokens=max_tokens,
             system_prompt=system,
-            include_tools=set(_thought_write_tools()),
+            include_tools=tools,
             agent_name="thought-write",
             session_id=sid,
             enable_history=True,
             enable_grounding=True,
-            enable_delegate=False,
+            enable_delegate=want_delegate,
+            broker=broker if want_delegate else None,
         )
         if loop_res.get("ok"):
             content = str(loop_res.get("answer") or "").strip()

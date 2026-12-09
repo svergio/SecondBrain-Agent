@@ -13,7 +13,7 @@ FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n+", re.DOTALL)
 H1_LINE_RE = re.compile(r"(?m)^#\s+(.+)$")
 WIKILINK_FIND_RE = re.compile(r"\[\[([^\]]+)\]\]")
 ABS_PATH_RE = re.compile(
-    r"(?:/Users/[^\s\]\|<>\"']+|/home/[^\s\]\|<>\"']+)"
+    r"(?<![A-Za-z0-9_.:/-])(?:/Users/[^\s\]\|<>\"')]+|/home/[^\s\]\|<>\"')]+)"
 )
 SESSION_URL_RE = re.compile(
     r"https?://(?:claude\.ai/chat|chatgpt\.com/c|chat\.openai\.com/c|gemini\.google\.com/app)/[^\s\)\]>\"']+",
@@ -165,6 +165,41 @@ def sanitize_obsidian_note(text: str, *, note_rel: str = "", vault_root: str = "
     return body
 
 
+EPISTEMIC_TAGS = frozenset(
+    {
+        "evidence",
+        "conclusion",
+        "definition",
+        "architecture",
+        "runbook",
+        "comparison",
+        "postmortem",
+    }
+)
+
+_EPISTEMIC_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("runbook", ("## runbook", "## how to", "## steps", "## procedure", "## ходы", "## инструкция")),
+    ("architecture", ("## architecture", "## design", "## system", "## архитектура", "## дизайн")),
+    ("definition", ("## definition", "## glossary", "## определение", "## глоссарий")),
+    ("comparison", ("## comparison", "## vs ", "## trade-off", "## сравнение")),
+    ("postmortem", ("## postmortem", "## incident", "## root cause", "## постмортем")),
+    ("conclusion", ("## conclusion", "## итог", "## вывод", "## tl;dr", "> [!abstract]")),
+    ("evidence", ("## evidence", "## sources", "## источники", "## verified", "[e1]")),
+)
+
+
+def infer_epistemic_tags(text: str, *, limit: int = 2) -> list[str]:
+    """Infer arXiv:2509.20187 epistemic role tags from headings/callouts."""
+    body = (text or "").lower()
+    found: list[str] = []
+    for tag, hints in _EPISTEMIC_HINTS:
+        if any(h in body for h in hints):
+            found.append(tag)
+        if len(found) >= max(1, limit):
+            break
+    return found
+
+
 def ensure_frontmatter(
     text: str,
     *,
@@ -187,6 +222,10 @@ def ensure_frontmatter(
         t = _sanitize_tag(candidate)
         if t and t not in tag_list:
             tag_list.append(t)
+    if not any(t in EPISTEMIC_TAGS for t in tag_list):
+        for epi in infer_epistemic_tags(body):
+            if epi not in tag_list:
+                tag_list.append(epi)
     if not tag_list:
         tag_list.append("second-brain")
 
@@ -526,34 +565,43 @@ def validate_canvas_json(data: dict[str, Any]) -> list[str]:
 
 
 def write_vault_bases_and_canvas(vault: Path, families: list[str]) -> dict[str, Any]:
-    written: list[str] = []
-    problems: list[str] = []
-    sb_yaml = build_second_brain_base_yaml()
-    problems.extend(f"sb:{p}" for p in validate_base_yaml(sb_yaml))
-    sb_base = vault / "_Second_Brain.base"
-    sb_base.write_text(sb_yaml, encoding="utf-8")
-    written.append("_Second_Brain.base")
+    import os
 
-    wiki_dir = vault / "Wiki"
-    if wiki_dir.is_dir():
-        w_yaml = build_wiki_base_yaml()
-        problems.extend(f"wiki:{p}" for p in validate_base_yaml(w_yaml))
-        w_base = wiki_dir / "_Wiki.base"
-        w_base.write_text(w_yaml, encoding="utf-8")
-        written.append("Wiki/_Wiki.base")
+    from .tools import tool_obsidian_put
 
-    canvas_data = build_second_brain_canvas(vault, families)
-    problems.extend(validate_canvas_json(canvas_data))
-    canvas_path = vault / "_Second_Brain_Map.canvas"
-    canvas_path.write_text(
-        json.dumps(canvas_data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    written.append("_Second_Brain_Map.canvas")
-    return {
-        "ok": not problems,
-        "written": written,
-        "canvas_nodes": len(canvas_data["nodes"]),
-        "canvas_edges": len(canvas_data["edges"]),
-        "problems": problems,
-    }
+    prev = os.environ.get("SECOND_BRAIN_VAULT")
+    os.environ["SECOND_BRAIN_VAULT"] = str(vault)
+    try:
+        written: list[str] = []
+        problems: list[str] = []
+        sb_yaml = build_second_brain_base_yaml()
+        problems.extend(f"sb:{p}" for p in validate_base_yaml(sb_yaml))
+        tool_obsidian_put("_Second_Brain.base", sb_yaml)
+        written.append("_Second_Brain.base")
+
+        wiki_dir = vault / "Wiki"
+        if wiki_dir.is_dir():
+            w_yaml = build_wiki_base_yaml()
+            problems.extend(f"wiki:{p}" for p in validate_base_yaml(w_yaml))
+            tool_obsidian_put("Wiki/_Wiki.base", w_yaml)
+            written.append("Wiki/_Wiki.base")
+
+        canvas_data = build_second_brain_canvas(vault, families)
+        problems.extend(validate_canvas_json(canvas_data))
+        tool_obsidian_put(
+            "_Second_Brain_Map.canvas",
+            json.dumps(canvas_data, ensure_ascii=False, indent=2) + "\n",
+        )
+        written.append("_Second_Brain_Map.canvas")
+        return {
+            "ok": not problems,
+            "written": written,
+            "canvas_nodes": len(canvas_data["nodes"]),
+            "canvas_edges": len(canvas_data["edges"]),
+            "problems": problems,
+        }
+    finally:
+        if prev is not None:
+            os.environ["SECOND_BRAIN_VAULT"] = prev
+        else:
+            os.environ.pop("SECOND_BRAIN_VAULT", None)

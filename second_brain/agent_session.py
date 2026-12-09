@@ -65,6 +65,31 @@ def _msg_chars(msg: dict[str, Any]) -> int:
     return n
 
 
+def _inject_prior_reasoning(openai_msgs: list[dict[str, Any]], messages: list[Any]) -> list[dict[str, Any]]:
+    """Attach readable [Prior reasoning] for cross-model handoff (OpenCode-style)."""
+    try:
+        from .llm import extract_reasoning_text
+    except Exception:  # noqa: BLE001
+        return openai_msgs
+    out: list[dict[str, Any]] = []
+    lc_idx = 0
+    for m in openai_msgs:
+        row = dict(m) if isinstance(m, dict) else {"role": "assistant", "content": str(m)}
+        if row.get("role") == "assistant" and lc_idx < len(messages):
+            while lc_idx < len(messages) and not isinstance(messages[lc_idx], AIMessage):
+                lc_idx += 1
+            if lc_idx < len(messages) and isinstance(messages[lc_idx], AIMessage):
+                reasoning = extract_reasoning_text(messages[lc_idx])
+                content = str(row.get("content") or "")
+                if reasoning and "[Prior reasoning]" not in content:
+                    prefix = f"[Prior reasoning]: {reasoning[:2000]}\n\n"
+                    row["content"] = prefix + content
+                    row["reasoning"] = reasoning[:4000]
+                lc_idx += 1
+        out.append(row)
+    return out
+
+
 def append_session_turn(
     session_id: str,
     messages: list[BaseMessage | dict[str, Any]],
@@ -74,7 +99,11 @@ def append_session_turn(
 ) -> Path:
     path = session_path(session_id, vault)
     path.parent.mkdir(parents=True, exist_ok=True)
-    openai_msgs = convert_to_openai_messages(messages) if messages and isinstance(messages[0], BaseMessage) else list(messages)
+    if messages and isinstance(messages[0], BaseMessage):
+        openai_msgs = convert_to_openai_messages(messages)
+        openai_msgs = _inject_prior_reasoning(openai_msgs, list(messages))
+    else:
+        openai_msgs = list(messages)
     row = {
         "ts": _utc(),
         "session_id": sanitize_session_id(session_id),
@@ -113,6 +142,13 @@ def load_session_messages(
         batch = list(row.get("messages") or [])
         if not batch:
             continue
+        # Prefer content that already includes [Prior reasoning] for model switches
+        for m in batch:
+            if isinstance(m, dict) and m.get("role") == "assistant":
+                reasoning = str(m.get("reasoning") or "").strip()
+                content = str(m.get("content") or "")
+                if reasoning and "[Prior reasoning]" not in content:
+                    m["content"] = f"[Prior reasoning]: {reasoning[:2000]}\n\n{content}"
         batch_chars = sum(_msg_chars(m) for m in batch if isinstance(m, dict))
         if collected and sum(_msg_chars(m) for m in collected) + batch_chars > budget:
             break
@@ -142,6 +178,58 @@ def load_session_messages(
                     )
                 )
         return out
+
+
+def session_ttl_hours() -> int:
+    raw = (os.environ.get("SECOND_BRAIN_SESSION_TTL_HOURS", "24") or "24").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 24
+
+
+def gc_agent_sessions(vault: Path | None = None, *, max_turns: int = 40) -> dict[str, Any]:
+    """Compact oversized session JSONL and delete expired sessions."""
+    root = sessions_dir(vault)
+    if not root.is_dir():
+        return {"ok": True, "compacted": 0, "deleted": 0}
+    ttl_sec = session_ttl_hours() * 3600
+    now = datetime.now(timezone.utc).timestamp()
+    compacted = 0
+    deleted = 0
+    for path in root.glob("*.jsonl"):
+        try:
+            age = now - path.stat().st_mtime
+            if age > ttl_sec:
+                path.unlink(missing_ok=True)
+                deleted += 1
+                continue
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if len(lines) <= max_turns:
+                continue
+            kept = lines[-max_turns:]
+            # Shrink old tool bodies in kept lines
+            rewritten: list[str] = []
+            for i, line in enumerate(kept):
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    rewritten.append(line)
+                    continue
+                msgs = list(row.get("messages") or [])
+                if i < max(0, len(kept) - 8):
+                    for m in msgs:
+                        if isinstance(m, dict) and m.get("role") == "tool":
+                            c = str(m.get("content") or "")
+                            if len(c) > 400:
+                                m["content"] = c[:200] + "\n[GC: compacted]\n" + c[-100:]
+                row["messages"] = msgs
+                rewritten.append(json.dumps(row, ensure_ascii=False))
+            path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+            compacted += 1
+        except OSError:
+            continue
+    return {"ok": True, "compacted": compacted, "deleted": deleted}
 
 
 def default_session_id(agent_name: str = "", run_id: str = "") -> str:
