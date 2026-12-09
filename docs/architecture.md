@@ -1,5 +1,7 @@
 # Архитектура
 
+Agent loop / middleware / sessions: **[harness.md](harness.md)**.
+
 ```mermaid
 flowchart TB
   incoming[Raw/incoming PDF DOCX] --> convert[incoming-convert]
@@ -31,7 +33,7 @@ flowchart TB
 ## Слои
 
 1. **CLI** — `scripts/second_brainctl.py`: белый список команд пайплайнов.
-2. **Харнес** — `second_brain.harness.run_agent_loop`: LangGraph-агент, Headroom middleware, история сессий, опциональное делегирование на роль `tools`.
+2. **Харнес** — `second_brain.harness.run_agent_loop`: LangGraph-агент, middleware (ToolBudget / Headroom / doom-loop), сессии, continuation. Детали: [harness.md](harness.md).
 3. **ModelBroker** — маршрутизация по ролям `decision` / `tools` / `vision`; при `swap_manage_vram: true` — сериализация GPU-фаз и ротация весов.
 4. **Пайплайны** — curation, wiki, thought, VLM, incoming convert, hybrid-планировщик, promote/graph/hubs.
 5. **Vault I/O** — Obsidian Local REST для заметок; файловая система для `Raw/_machine` и `Wiki/_machine`.

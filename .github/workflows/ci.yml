@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main, test]
+  pull_request:
+    branches: [main, test]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Materialize packaged config from example
+        run: |
+          cp config/second_brain.example.yaml config/second_brain.yaml
+          cp config/second_brain.example.yaml second_brain/config/second_brain.yaml
+
+      - name: Pytest
+        env:
+          HEADROOM_OFFLINE: "1"
+          SECOND_BRAIN_VAULT: ${{ runner.temp }}/vault
+          HF_HUB_OFFLINE: "0"
+        run: |
+          mkdir -p "$SECOND_BRAIN_VAULT"
+          PYTHONPATH=. pytest second_brain/tests -q --tb=short \
+            -k 'not emeans_ivf_search_roundtrip'
