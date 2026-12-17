@@ -99,7 +99,8 @@ pipelines:
   # Concurrent same-model chat (llama-server -np). Override: SECOND_BRAIN_CHAT_SLOTS=1..8
   chat_slots: 3
   curate_decide:
-    # JEV hints are a prior; decide agent-loops to read/regroup. Soft per-call timeout; 0 = 24h cap (opt-in only).
+    # JEV = prior/filter tool for decide; agent still reads notes and regroups.
+    # Soft per-call timeout: generous but finite, so a wedged slot self-recovers.
     max_steps: 16
     max_tokens: 8192
     timeout_sec: 1500
@@ -118,8 +119,9 @@ pipelines:
       - todowrite
       - todoread
   curate_stage:
-    max_steps: 32
-    max_tokens: 12288
+    # Batch stage loop is OFF by default (CURATION_INKLING_AGENT_LOOP=0). Cap kept low if re-enabled.
+    max_steps: 8
+    max_tokens: 8192
     tools:
       - sequentialthinking
       - wiki_toc
@@ -127,15 +129,10 @@ pipelines:
       - vault_rag
       - vault_grep
       - obsidian_search
-      - obsidian_get
       - obsidian_list
-      - web_search
-      - fetch_url
-      - scrape_site
       - list_skills
       - load_skill
       - calendar_now
-      - python_calc
       - todowrite
       - todoread
   curate_write:
@@ -158,6 +155,7 @@ pipelines:
       - vision_peek
       - transcribe_audio
       - delegate_to_inkling
+      - vault_deep_search
       - python_calc
       - todowrite
       - todoread
@@ -175,7 +173,6 @@ pipelines:
       - obsidian_search
       - list_skills
       - load_skill
-      - transcribe_audio
   wiki_write:
     timeout_sec: 1800
     max_steps: 4
@@ -194,6 +191,7 @@ pipelines:
       - token_budget_calc
       - transcribe_audio
       - delegate_to_inkling
+      - vault_deep_search
   thought_write:
     timeout_sec: 1800
     max_steps: 4
@@ -252,7 +250,7 @@ pipelines:
       - todowrite
       - todoread
   hybrid_planner:
-    # 0 = no client kill while planner thinks/tool-loops (OpenAI SDK still needs a finite cap → 24h).
+    # Soft timeout for MoE planner think; finite so a wedged slot is retried, not hung.
     timeout_sec: 1500
     max_steps: 24
     max_tokens: 4096
@@ -269,6 +267,9 @@ pipelines:
       - load_skill
       - todowrite
       - todoread
+      - plan_write_
+      - plan_update_
+      - plan_read_
       - python_calc
 
 vault:
@@ -282,8 +283,6 @@ vault:
   families:
     - Ideas
     - Creative
-    - Startups
-    - AI
     - Work-Dev
     - Pet-Projects
     - Homelab
