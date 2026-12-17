@@ -62,6 +62,12 @@ locale:
 maintain:
   max_delete_batch: 50
 
+# Wiki audit: min share of claims carrying a source marker. Override: SECOND_BRAIN_WIKI_PROVENANCE_MIN_RATIO
+wiki:
+  # Measured on a real vault written before the citation rule: 0.2 flags only the weakest pages;
+  # raise toward 0.6 as pages are regenerated under the new prompt.
+  provenance_min_ratio: 0.2
+
 harness:
   headroom_enabled: true
   headroom_mode: agent

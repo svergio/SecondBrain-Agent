@@ -29,3 +29,4 @@ Thumbs.db
 config/second_brain.yaml
 second_brain/config/second_brain.yaml
 data/
+eval/questions.local.yaml

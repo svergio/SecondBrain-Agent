@@ -40,7 +40,7 @@
 | `OBSIDIAN_PROTOCOL` / `OBSIDIAN_HOST` / `OBSIDIAN_PORT` | Сборка базового URL |
 | `OBSIDIAN_API_URL` | Полный URL REST (если задан явно) |
 | `VAULT_RAG_DB` | Путь к SQLite гибридного индекса |
-| `VAULT_RAG_EMBED_BACKEND` | `st` \| `openai` \| `auto` |
+| `VAULT_RAG_EMBED_BACKEND` | `st` \| `omlx` \| `auto` |
 | `VAULT_RAG_EMBED_MODEL` | Имя модели эмбеддингов |
 | `SEARXNG_URL` | SearXNG для `web_search` |
 
@@ -77,7 +77,7 @@
 
 ```yaml
 provider:
-  swap_manage_vram: true   # true для локального swap/Ollama; false для облака
+  swap_manage_vram: true   # зарезервирован: пакет его сейчас не читает
   probe_ttl_sec: 300
   outage_burst_rounds: 4
   outage_burst_sleep_sec: 20
@@ -195,7 +195,7 @@ models:
   vision: vl-model
 ```
 
-При `swap_manage_vram: true` **ModelBroker** сериализует фазы: не держит одновременно decision и tools в VRAM, ротирует веса между стадиями пайплайна и позволяет mid-batch делегирование на роль `tools` без сброса очереди.
+**ModelBroker** сериализует фазы (флаг `swap_manage_vram` на это не влияет): не держит одновременно decision и tools в VRAM, ротирует веса между стадиями пайплайна и позволяет mid-batch делегирование на роль `tools` без сброса очереди.
 
 ### Вариант В: OpenRouter / OpenAI / облако
 
