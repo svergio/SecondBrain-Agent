@@ -146,7 +146,9 @@ chunk: {chunk_i + 1}/{chunk_n}
 Identify the exact technical domain, stack, and architectural concepts in CLEANED_CHAT first to prime domain experts, then distill standalone knowledge cards.
 
 CLEANED_CHAT:
+<data source="{cleaned_rel}">
 {chunk}
+</data>
 """
     llm = make_chat_openai(
         model,
@@ -172,7 +174,9 @@ def _split_cards(blob: str) -> list[str]:
     for part in parts:
         if not H1_RE.search(part):
             continue
-        if "## Тип" not in part and "## Суть" not in part:
+        has_ru = "## Тип" in part or "## Суть" in part
+        has_en = "## Type" in part or "## Essence" in part
+        if not has_ru and not has_en:
             # soft accept if at least H1 + some body
             if len(part) < 40:
                 continue

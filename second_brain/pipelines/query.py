@@ -66,12 +66,13 @@ def run_query(
             else "Do NOT use web_search / fetch_url / scrape_site; vault only."
         )
         task = f"""User question:
+<data source="user">
 {question}
+</data>
 
-Vault root: {vault}
 {web_line}
 
-Return the answer with explicit vault note paths."""
+Return the answer with explicit vault note paths in backticks."""
         include = set(
             config.pipeline_tools(
                 "query",

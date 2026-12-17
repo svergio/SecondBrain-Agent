@@ -155,8 +155,7 @@ def load_session_messages(
         collected = batch + collected
         if sum(_msg_chars(m) for m in collected) >= budget:
             break
-    while collected and sum(_msg_chars(m) for m in collected) > budget:
-        collected.pop(0)
+    collected = _trim_history_to_budget(collected, budget)
     if not collected:
         return []
     try:
@@ -178,6 +177,26 @@ def load_session_messages(
                     )
                 )
         return out
+
+
+def _is_assistant_with_tools(msg: dict[str, Any]) -> bool:
+    return str(msg.get("role") or "") == "assistant" and bool(msg.get("tool_calls"))
+
+
+def _trim_history_to_budget(msgs: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
+    """Drop from the front in turn groups; never leave orphan ToolMessages."""
+    out = [m for m in msgs if isinstance(m, dict)]
+    while out and sum(_msg_chars(m) for m in out) > budget:
+        if _is_assistant_with_tools(out[0]):
+            i = 1
+            while i < len(out) and str(out[i].get("role") or "") == "tool":
+                i += 1
+            out = out[i:]
+        else:
+            out = out[1:]
+    while out and str(out[0].get("role") or "") == "tool":
+        out = out[1:]
+    return out
 
 
 def session_ttl_hours() -> int:

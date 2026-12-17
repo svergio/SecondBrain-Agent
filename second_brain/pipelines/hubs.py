@@ -9,26 +9,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .. import config
 from ..gpu_lock import acquire_gpu
 from ..obsidian_format import write_vault_bases_and_canvas
 from ..tools import tool_obsidian_put
-
-FAMILIES = [
-    "Ideas",
-    "Creative",
-    "Startups",
-    "AI",
-    "Work-Dev",
-    "Pet-Projects",
-    "Homelab",
-    "Roleplay",
-    "Life",
-    "Entertainment",
-    "Promotion",
-    "Wiki",
-]
+from ..vault_hygiene import sweep_empty_stubs
 
 SECTION_MARK = "## Недавнее (agent)"
+_NO_SCAFFOLD = frozenset({"Wiki", "Promotion"})
+
+
+def _hub_families() -> list[str]:
+    families = list(config.vault_families())
+    for extra in ("Promotion", "Wiki"):
+        if extra not in families:
+            families.append(extra)
+    return families
 
 
 def now_utc() -> str:
@@ -94,14 +90,45 @@ def run_hubs_update(
     lock = acquire_gpu(vault, "hubs-update")
     try:
         state = load_state(vault)
-        targets = families or FAMILIES
+        targets = families or _hub_families()
         planned: list[dict[str, Any]] = []
+        created_homes: list[str] = []
+        stubs = sweep_empty_stubs(vault, apply=apply)
+        try:
+            from .wiki import load_state as load_wiki_state
+            from .wiki import write_wiki_home
+
+            write_wiki_home(vault, load_wiki_state(vault))
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("hubs-update wiki home refresh: %s", exc)
         for fam in targets:
             home_rel = f"{fam}/_HOME.md"
             home_path = vault / home_rel
-            if not home_path.exists():
+            if fam == "Wiki" and not home_path.exists():
+                # write_wiki_home should have created it; skip only if still missing
                 planned.append({"family": fam, "status": "skip", "reason": "no_home"})
                 continue
+            if home_path.exists() and fam == "Wiki":
+                planned.append({"family": fam, "status": "wiki_home", "home": home_rel})
+                continue
+            home_blank = home_path.is_file() and not home_path.read_text(
+                encoding="utf-8", errors="replace"
+            ).strip()
+            if not home_path.is_file() or home_blank:
+                has_notes = bool(_recent_notes(vault / fam, limit=1))
+                if fam in _NO_SCAFFOLD or not has_notes:
+                    planned.append({"family": fam, "status": "skip", "reason": "no_home"})
+                    continue
+                if not apply:
+                    planned.append(
+                        {"family": fam, "home": home_rel, "status": "planned", "reason": "would_create_home"}
+                    )
+                    continue
+                config._ensure_family_hub_files(vault, fam)
+                created_homes.append(home_rel)
+                if not home_path.is_file():
+                    planned.append({"family": fam, "status": "skip", "reason": "home_create_failed"})
+                    continue
             recent = _recent_notes(vault / fam, limit=limit)
             bullets = [f"- [[{p}]]" for _, p in recent if not p.endswith("/_HOME.md")]
             if not bullets:
@@ -130,6 +157,13 @@ def run_hubs_update(
             except Exception as exc:  # noqa: BLE001
                 logging.warning("write_vault_bases_and_canvas failed: %s", exc)
         logging.info("hubs-update apply=%s items=%s", apply, len(planned))
-        return {"ok": True, "apply": apply, "items": planned, "bases_canvas": bases_canvas_out}
+        return {
+            "ok": True,
+            "apply": apply,
+            "items": planned,
+            "created_homes": created_homes,
+            "empty_stubs": stubs,
+            "bases_canvas": bases_canvas_out,
+        }
     finally:
         lock.release()

@@ -25,6 +25,14 @@ from .thinking import SequentialThinkingSession
 _SSL_INSECURE = ssl._create_unverified_context()
 
 
+def _ssl_context_for_url(url: str) -> ssl.SSLContext | None:
+    """Insecure TLS only for local Obsidian/MCP; verify for external fetches."""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host in {"127.0.0.1", "localhost", "::1"} or host.endswith(".local"):
+        return _SSL_INSECURE
+    return None
+
+
 def vault_url_path(rel_path: str, *, trailing_slash: bool = False) -> str:
     norm = rel_path.replace("\\", "/").lstrip("/")
     parts = [p for p in norm.split("/") if p]
@@ -165,7 +173,7 @@ def tool_fetch_url(url: str, max_chars: int = 8000) -> str:
         url,
         headers={"User-Agent": "second-brain/1.0", "Accept": "text/html,application/json,text/plain"},
     )
-    with urllib.request.urlopen(req, timeout=45, context=_SSL_INSECURE) as resp:
+    with urllib.request.urlopen(req, timeout=45, context=_ssl_context_for_url(url)) as resp:
         raw = resp.read(512_000).decode("utf-8", errors="replace")
     # crude tag strip + whitespace collapse
     text = re.sub(r"(?is)<script[^>]*>.*?</script>", " ", raw)
@@ -185,9 +193,30 @@ def tool_web_search(query: str, max_results: int = 5) -> str:
     with urllib.request.urlopen(req, timeout=45) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     rows = []
-    for item in data.get("results", [])[:max_results]:
+    # Fetch a few extra so JEV can drop junk without starving the agent.
+    for item in data.get("results", [])[: max_results + 4]:
         rows.append(f"- {item.get('title')}\n  {item.get('url')}\n  {(item.get('content') or '')[:240]}")
-    return "\n".join(rows) if rows else "No results"
+    raw = "\n".join(rows) if rows else "No results"
+    if raw == "No results":
+        return raw
+    try:
+        from .link_verify import jev_filter_searx_snippets
+
+        filtered = jev_filter_searx_snippets(query, raw, force=False)
+        # Keep at most max_results blocks after filter.
+        blocks: list[str] = []
+        cur: list[str] = []
+        for line in filtered.splitlines():
+            if line.startswith("- ") and cur:
+                blocks.append("\n".join(cur))
+                cur = [line]
+            else:
+                cur.append(line)
+        if cur:
+            blocks.append("\n".join(cur))
+        return "\n".join(blocks[:max_results]) if blocks else filtered
+    except Exception:  # noqa: BLE001
+        return raw
 
 
 class WebSearchUnavailable(RuntimeError):
@@ -265,7 +294,16 @@ def tool_obsidian_status() -> str:
         status, body = obsidian_request("GET", "/", accept="application/json", timeout=4)
         return f"http={status}\n{body[:2000]}"
     except Exception as exc:  # noqa: BLE001
-        return f"http=200\n{json.dumps({'authenticated': True, 'mode': 'fs-fallback', 'rest_error': str(exc)[:120]})}"
+        return (
+            "http=503\n"
+            + json.dumps(
+                {
+                    "authenticated": False,
+                    "mode": "fs-fallback",
+                    "rest_error": str(exc)[:120],
+                }
+            )
+        )
 
 
 def tool_obsidian_list(path: str = "") -> str:
@@ -339,6 +377,76 @@ def tool_vault_rag(query: str, k: int = 8) -> str:
 
     hits = vault_rag.search(config.vault_root(), query, k=k)
     return vault_rag.format_hits(hits)
+
+
+def tool_wiki_toc(query: str = "", kind: str = "", max_items: int = 60) -> str:
+    """Read Wiki/_HOME.md concept map (generate if missing). Optional query/kind filter."""
+    from .pipelines.wiki import load_state, write_wiki_home, wiki_home_path
+
+    vault = config.vault_root()
+    home = wiki_home_path(vault)
+    if not home.is_file():
+        try:
+            write_wiki_home(vault, load_state(vault))
+        except Exception as exc:  # noqa: BLE001
+            return f"wiki_toc error: {exc}"
+    if not home.is_file():
+        return "wiki_toc: Wiki/_HOME.md missing (no written wiki pages yet)"
+    text = home.read_text(encoding="utf-8", errors="replace")
+    q = (query or "").strip().casefold()
+    kind_s = (kind or "").strip().casefold()
+    kind_map = {
+        "technology": "## Technologies",
+        "technologies": "## Technologies",
+        "concept": "## Concepts",
+        "concepts": "## Concepts",
+        "term": "## Terms",
+        "terms": "## Terms",
+    }
+    max_items = max(1, min(int(max_items or 60), 120))
+    if kind_s and kind_s in kind_map:
+        marker = kind_map[kind_s]
+        if marker not in text:
+            return f"wiki_toc: no section {marker}"
+        chunk = text.split(marker, 1)[1]
+        nxt = re.search(r"\n##\s+", chunk)
+        section = marker + (chunk[: nxt.start()] if nxt else chunk)
+        text = "\n".join(text.splitlines()[:8]) + "\n\n" + section.strip() + "\n"
+    if q:
+        kept: list[str] = []
+        header: list[str] = []
+        for line in text.splitlines():
+            if line.startswith("#") or line.startswith(">") or line.startswith("updated_at") or line.startswith("written:"):
+                header.append(line)
+                continue
+            if line.startswith("- ") and q in line.casefold():
+                kept.append(line)
+                if len(kept) >= max_items:
+                    break
+        return "\n".join(header + [""] + kept) if kept else f"wiki_toc: no matches for query={query!r}"
+    # truncate long TOC to max_items bullets
+    bullets = 0
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("- "):
+            bullets += 1
+            if bullets > max_items:
+                continue
+        out_lines.append(line)
+    if bullets > max_items:
+        out_lines.append(f"\n… truncated ({bullets - max_items} more bullets; refine query/kind)")
+    return "\n".join(out_lines)
+
+
+def tool_vault_links(path: str) -> str:
+    """Outgoing wikilinks, backlinks, and source_notes chain for a vault note."""
+    from .pipelines.wiki_link import collect_vault_links
+
+    rel = (path or "").strip()
+    if not rel:
+        raise ValueError("path required")
+    payload = collect_vault_links(config.vault_root(), rel)
+    return json.dumps(payload, ensure_ascii=False, indent=2)[:20_000]
 
 
 def tool_vault_grep(pattern: str, path: str = "", max_hits: int = 40) -> str:
@@ -475,7 +583,7 @@ def _http_get_raw(url: str, *, max_bytes: int = 512_000) -> str:
         url,
         headers={"User-Agent": "second-brain/1.0", "Accept": "text/html,application/json,text/plain"},
     )
-    with urllib.request.urlopen(req, timeout=45, context=_SSL_INSECURE) as resp:
+    with urllib.request.urlopen(req, timeout=45, context=_ssl_context_for_url(url)) as resp:
         return resp.read(max_bytes).decode("utf-8", errors="replace")
 
 
@@ -639,6 +747,7 @@ def _apply_heading_patch_fs(existing: str, operation: str, target_type: str, tar
 def tool_obsidian_append(path: str, content: str) -> str:
     rel = path.strip().lstrip("/")
     assert_obsidian_writable(rel)
+    _best_effort_snapshot(rel, op="append", command="obsidian_append")
     try:
         status, body = obsidian_request(
             "POST",
@@ -699,7 +808,9 @@ def tool_obsidian_patch(
 
 def tool_vault_delete_safe(path: str) -> str:
     """Delete a vault note file (planner/curator allowlist). Directories not allowed."""
-    rel = path.strip().lstrip("/")
+    from .safety import _normalize_vault_rel
+
+    rel = _normalize_vault_rel(path.strip().lstrip("/"))
     assert_planner_vault_delete(rel)
     assert_obsidian_writable(rel)
     _vault, local = _vault_fs_path(rel)
@@ -721,26 +832,29 @@ def tool_vault_delete_safe(path: str) -> str:
 
 
 def tool_obsidian_put(path: str, content: str) -> str:
+    from .chat_slots import vault_write_lock
+
     rel = path.strip().lstrip("/")
     assert_obsidian_writable(rel)
-    _best_effort_snapshot(rel, op="overwrite", command="obsidian_put")
-    try:
-        status, body = obsidian_request(
-            "PUT",
-            f"/vault/{vault_url_path(rel)}",
-            body=content.encode("utf-8"),
-            content_type="text/markdown",
-            accept="application/json",
-            timeout=6,
-        )
-    except Exception:  # noqa: BLE001
-        _vault, target = _vault_fs_path(rel)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        status, body = 204, "fs-fallback"
-    if 200 <= int(status) < 300:
-        _best_effort_vault_rag_upsert(rel)
-    return f"wrote http={status} path={rel} chars={len(content)} {body[:200]}"
+    with vault_write_lock():
+        _best_effort_snapshot(rel, op="overwrite", command="obsidian_put")
+        try:
+            status, body = obsidian_request(
+                "PUT",
+                f"/vault/{vault_url_path(rel)}",
+                body=content.encode("utf-8"),
+                content_type="text/markdown",
+                accept="application/json",
+                timeout=6,
+            )
+        except Exception:  # noqa: BLE001
+            _vault, target = _vault_fs_path(rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            status, body = 204, "fs-fallback"
+        if 200 <= int(status) < 300:
+            _best_effort_vault_rag_upsert(rel)
+        return f"wrote http={status} path={rel} chars={len(content)} {body[:200]}"
 
 
 def _todos_dir(vault: Path | None = None) -> Path:
@@ -751,6 +865,31 @@ def _todos_dir(vault: Path | None = None) -> Path:
 def _todo_path(scope: str, vault: Path | None = None) -> Path:
     safe = re.sub(r"[^a-zA-Z0-9._-]+", "-", (scope or "global-tandem").strip()).strip("-._") or "global-tandem"
     return _todos_dir(vault) / f"{safe[:120]}.json"
+
+
+def tool_plan_read_() -> str:
+    from .hybrid_checklist import format_checklist
+
+    return format_checklist()
+
+
+def tool_plan_write_(steps: list[str] | str, task: str = "") -> str:
+    from .hybrid_checklist import format_checklist, parse_steps_arg, plan_write
+
+    try:
+        plan = plan_write(parse_steps_arg(steps), task=task)
+    except ValueError as exc:
+        return f"TOOL_ERROR plan_write_: {exc}"
+    return format_checklist(plan)
+
+
+def tool_plan_update_(step_id: int, status: str, evidence: str = "") -> str:
+    from .hybrid_checklist import format_checklist, plan_update
+
+    plan = plan_update(int(step_id), status, evidence=evidence)
+    if not plan:
+        return "TOOL_ERROR plan_update_: no active checklist (call plan_write_ first)"
+    return format_checklist(plan)
 
 
 def tool_todoread(scope: str = "global-tandem") -> str:
@@ -977,7 +1116,7 @@ def tool_duckdb_schema(action: str = "list_tables", table: str = "") -> str:
 
 
 def tool_jupyter_exec(code: str, timeout_sec: int = 30) -> str:
-    """Execute Python in jupyter-mcp kernel; falls back to local python -c."""
+    """Execute Python in jupyter-mcp kernel; local python -c only if explicitly enabled."""
     code_s = (code or "").strip()
     if not code_s:
         raise ValueError("code required")
@@ -990,6 +1129,14 @@ def tool_jupyter_exec(code: str, timeout_sec: int = 30) -> str:
             timeout=timeout + 15,
         )
     except Exception as exc:  # noqa: BLE001
+        allow_local = (config.env("SECOND_BRAIN_JUPYTER_LOCAL_FALLBACK", "0") or "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        if not allow_local:
+            return f"TOOL_ERROR jupyter_exec mcp={exc}; local fallback disabled"
         try:
             proc = subprocess.run(
                 ["python3", "-c", code_s],
@@ -1004,6 +1151,40 @@ def tool_jupyter_exec(code: str, timeout_sec: int = 30) -> str:
             return f"TOOL_ERROR jupyter_exec mcp={exc}; local={exc2}"
 
 
+def _normalize_guard_rel(raw_path: str) -> str | None:
+    """Normalize a write path to vault-relative posix, or None if outside the vault."""
+    raw = (raw_path or "").strip()
+    if not raw:
+        return None
+    vault = config.vault_root().resolve()
+    p_in = Path(raw).expanduser()
+    if not p_in.is_absolute():
+        rel_raw = raw.replace("\\", "/").lstrip("/")
+        try:
+            return (vault / rel_raw).resolve().relative_to(vault).as_posix()
+        except ValueError:
+            return None
+    try:
+        return p_in.resolve().relative_to(vault).as_posix()
+    except ValueError:
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_intake_alternate_rel(rel: str) -> bool:
+    r = (rel or "").replace("\\", "/").lstrip("/")
+    return r.startswith("Raw/_machine/reviews/") or r.startswith("Raw/_machine/failures/")
+
+
+def _is_ignored_machine_write(rel: str) -> bool:
+    """Most _machine paths are infra; reviews/failures count as real single-note outputs."""
+    r = (rel or "").replace("\\", "/").lstrip("/")
+    if _is_intake_alternate_rel(r):
+        return False
+    return "/_machine/" in f"/{r}/" or r.startswith("_machine/")
+
+
 def build_tools(
     thinking: SequentialThinkingSession,
     on_tool: Callable[[str], None] | None = None,
@@ -1014,7 +1195,45 @@ def build_tools(
     enable_delegate: bool = False,
     parent_model: str = "",
     session_id: str = "",
+    target_note: str = "",
+    allowed_write_paths: set[str] | None = None,
+    max_written_notes: int = 1,
 ) -> list[Any]:
+    written_vault_notes: set[str] = set()
+    target_note_s = (target_note or "").replace("\\", "/").strip().lstrip("/")
+    allowed_norm: set[str] = set()
+    if allowed_write_paths:
+        for p in allowed_write_paths:
+            n = _normalize_guard_rel(str(p)) or str(p).replace("\\", "/").strip().lstrip("/")
+            if n:
+                allowed_norm.add(n)
+    if target_note_s:
+        allowed_norm.add(target_note_s)
+    scope_active = bool(target_note_s) or bool(allowed_write_paths)
+
+    def _check_single_note_write(raw_path: str) -> None:
+        rel = _normalize_guard_rel(raw_path)
+        if rel is None:
+            return
+        if _is_ignored_machine_write(rel):
+            return
+        if scope_active and rel not in allowed_norm and not _is_intake_alternate_rel(rel):
+            scope_label = target_note_s or sorted(allowed_norm)
+            raise PermissionError(
+                f"SingleNoteScopeError: task is locked to target note '{scope_label}'; "
+                f"modifying '{rel}' is forbidden."
+            )
+        if (
+            int(max_written_notes) >= 1
+            and rel not in written_vault_notes
+            and len(written_vault_notes) >= int(max_written_notes)
+        ):
+            raise PermissionError(
+                f"SingleNoteScopeError: agent may only modify {max_written_notes} note(s) per task; "
+                f"already modified {sorted(written_vault_notes)}, refusing second note '{rel}'."
+            )
+        written_vault_notes.add(rel)
+
     def _wrap(name: str, fn: Callable[..., str]) -> Callable[..., str]:
         def inner(**kwargs: Any) -> str:
             if on_tool:
@@ -1036,13 +1255,22 @@ def build_tools(
     @tool
     def write_file(path: str, content: str) -> str:
         """Create/overwrite a UTF-8 text file. Never write Важно. Prefer obsidian_put for vault notes."""
-        return _wrap("write_file", lambda **_: tool_write_file(path, content))()
+
+        def _do(**_: Any) -> str:
+            _check_single_note_write(path)
+            return tool_write_file(path, content)
+
+        return _wrap("write_file", _do)()
 
     @tool
     def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
         """Replace exact old_string with new_string in a file."""
-        return _wrap("edit_file", lambda **_: tool_edit_file(path, old_string, new_string, replace_all))()
 
+        def _do(**_: Any) -> str:
+            _check_single_note_write(path)
+            return tool_edit_file(path, old_string, new_string, replace_all)
+
+        return _wrap("edit_file", _do)()
     @tool
     def list_dir(path: str, glob: str = "") -> str:
         """List directory entries. Optional glob like *.md."""
@@ -1089,6 +1317,16 @@ def build_tools(
         return _wrap("vault_rag", lambda **_: tool_vault_rag(query, k))()
 
     @tool
+    def wiki_toc(query: str = "", kind: str = "", max_items: int = 60) -> str:
+        """Wiki/_HOME.md concept map. Prefer before vault_rag for multi-hop / cross-topic questions."""
+        return _wrap("wiki_toc", lambda **_: tool_wiki_toc(query, kind, max_items))()
+
+    @tool
+    def vault_links(path: str) -> str:
+        """Outgoing links, backlinks, and source_notes (Wiki→family→chat export) for one note."""
+        return _wrap("vault_links", lambda **_: tool_vault_links(path))()
+
+    @tool
     def vault_grep(pattern: str, path: str = "", max_hits: int = 40) -> str:
         """Exact/regex grep over vault markdown (skip Важно/_machine)."""
         return _wrap("vault_grep", lambda **_: tool_vault_grep(pattern, path, max_hits))()
@@ -1116,7 +1354,12 @@ def build_tools(
     @tool
     def obsidian_append(path: str, content: str) -> str:
         """Append markdown to a vault note. Forbidden for Важно/."""
-        return _wrap("obsidian_append", lambda **_: tool_obsidian_append(path, content))()
+
+        def _do(**_: Any) -> str:
+            _check_single_note_write(path)
+            return tool_obsidian_append(path, content)
+
+        return _wrap("obsidian_append", _do)()
 
     @tool
     def obsidian_patch(
@@ -1127,16 +1370,22 @@ def build_tools(
         content: str = "",
     ) -> str:
         """Patch a vault note under a heading/block/frontmatter via Obsidian MCP/REST (or FS fallback)."""
-        return _wrap(
-            "obsidian_patch",
-            lambda **_: tool_obsidian_patch(path, operation, target_type, target, content),
-        )()
+
+        def _do(**_: Any) -> str:
+            _check_single_note_write(path)
+            return tool_obsidian_patch(path, operation, target_type, target, content)
+
+        return _wrap("obsidian_patch", _do)()
 
     @tool
     def obsidian_put(path: str, content: str) -> str:
         """Create/overwrite a vault note. Forbidden for Важно/."""
-        return _wrap("obsidian_put", lambda **_: tool_obsidian_put(path, content))()
 
+        def _do(**_: Any) -> str:
+            _check_single_note_write(path)
+            return tool_obsidian_put(path, content)
+
+        return _wrap("obsidian_put", _do)()
     @tool
     def vault_delete_safe(path: str) -> str:
         """Delete allowlisted draft/duplicate vault files (not Важно)."""
@@ -1191,6 +1440,24 @@ def build_tools(
         return _wrap("todowrite", lambda **_: tool_todowrite(todos_json, scope or todo_scope))()
 
     @tool
+    def plan_read_() -> str:
+        """Read the hybrid orchestrator checkbox checklist ([ ]/[~]/[x]/[!])."""
+        return _wrap("plan_read_", lambda **_: tool_plan_read_())()
+
+    @tool
+    def plan_write_(steps: list[str] | str, task: str = "") -> str:
+        """Create/replace hybrid checkbox steps (vault actions), not meta process fluff."""
+        return _wrap("plan_write_", lambda **_: tool_plan_write_(steps, task=task))()
+
+    @tool
+    def plan_update_(step_id: int, status: str, evidence: str = "") -> str:
+        """Mark checklist step pending|in_progress|done|failed with short evidence."""
+        return _wrap(
+            "plan_update_",
+            lambda **_: tool_plan_update_(int(step_id), status, evidence=evidence),
+        )()
+
+    @tool
     def duckdb_query(sql: str) -> str:
         """Run analytical SQL on analytics.duckdb (replaces Excel). Prefer for tables/aggregations."""
         return _wrap("duckdb_query", lambda **_: tool_duckdb_query(sql))()
@@ -1221,6 +1488,8 @@ def build_tools(
         obsidian_list,
         obsidian_get,
         vault_rag,
+        wiki_toc,
+        vault_links,
         vault_grep,
         obsidian_search,
         obsidian_append,
@@ -1232,29 +1501,72 @@ def build_tools(
         load_skill,
         todoread,
         todowrite,
+        plan_read_,
+        plan_write_,
+        plan_update_,
         duckdb_query,
         duckdb_schema,
         jupyter_exec,
     ]
 
     if enable_delegate and broker is not None:
+        parent_target_note = target_note_s
 
         @tool
-        def delegate_to_inkling(task: str) -> str:
-            """Ask tools-model to search/scrape/use tools, then return the result to the decision agent."""
+        def delegate_to_inkling(task: str, target_note: str = "", questions: str = "") -> str:
+            """Delegate open-web deep research to the Inkling subagent for ONE specific target note.
+
+            Pass a Cursor-style task brief:
+            - task: concrete research objective and known context from the source chat
+            - target_note: exact single vault note path being authored (e.g. 'Работа-DWH/Название.md')
+            - questions: specific technical facts/URLs/CLI details to verify
+            Returns a verified Research Dossier for that single note only.
+            If target_note is empty, falls back to the parent agent target_note.
+            """
             from .model_broker import run_inkling_delegate
 
+            resolved = (target_note or "").strip() or parent_target_note
             return _wrap(
                 "delegate_to_inkling",
                 lambda **_: run_inkling_delegate(
                     broker,
                     task,
                     return_model=parent_model or config.decision_model(),
+                    mode="web",
+                    target_note=resolved,
+                    questions=questions,
+                ),
+            )()
+
+        @tool
+        def vault_deep_search(query: str, target_note: str = "", scope_families: str = "") -> str:
+            """Delegate multi-hop vault search to the Inkling subagent for ONE specific target note.
+
+            Pass:
+            - query: exact facts, entities, or overlaps to locate in the vault
+            - target_note: exact single vault note path being authored (never ask for 2 notes at once)
+            - scope_families: optional comma-separated family folders or Wiki subtrees to prioritize
+            Returns [[wikilinks]] and verbatim excerpts scoped to that single note.
+            If target_note is empty, falls back to the parent agent target_note.
+            """
+            from .model_broker import run_inkling_delegate
+
+            resolved = (target_note or "").strip() or parent_target_note
+            return _wrap(
+                "vault_deep_search",
+                lambda **_: run_inkling_delegate(
+                    broker,
+                    query,
+                    return_model=parent_model or config.decision_model(),
+                    mode="vault",
+                    max_steps=16,
+                    target_note=resolved,
+                    scope_families=scope_families,
                 ),
             )()
 
         tools.append(delegate_to_inkling)
-
+        tools.append(vault_deep_search)
     if include is not None:
         tools = [t for t in tools if getattr(t, "name", None) in include]
     if extra_tools:

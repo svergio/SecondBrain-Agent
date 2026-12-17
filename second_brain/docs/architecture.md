@@ -17,7 +17,7 @@ flowchart TB
   sections --> thought[thought-prepare apply batch]
   wiki --> vaultRag[vault_rag FTS plus embeddings]
   thought --> vaultRag
-  hybrid["orchestrate-hybrid (роль tools)"] --> curate
+  hybrid["orchestrate-hybrid (роль decision)"] --> curate
   hybrid --> wiki
   hybrid --> thought
   hybrid --> convert
@@ -88,8 +88,8 @@ flowchart LR
 
 | Роль | Примеры использования |
 |---|---|
-| `decision` | decide, синтез заметок разделов, wiki draft |
-| `tools` | тяжёлые обходы тулов, hybrid plan, mid-batch делегирование |
+| `decision` | hybrid outer plan, decide, синтез заметок разделов, wiki draft |
+| `tools` | тяжёлые обходы тулов (Inkling hands), mid-batch делегирование, web/vault recon |
 | `vision` | `vlm-ingest`, слабый текст PDF |
 
 Брокер:
@@ -141,12 +141,28 @@ Machine-логи hybrid/curate лежат под `Raw/_machine/`.
 
 ### hybrid-оркестратор
 
-Планировщик на роли `tools` выбирает один whitelisted CLI-шаг за цикл по снимку vault (+ опциональный vision peek); исполняет; повторяет до idle / `HYBRID_MAX_CYCLES`.
+Планировщик на роли `decision` (Qwen) выбирает один whitelisted CLI-шаг за цикл по снимку vault (+ опциональный vision peek). Внутри шага роль `tools` (Inkling) делает tool/web hands; JEV валидирует где включено. Повтор до idle / `HYBRID_MAX_CYCLES`.
 
 ### wiki / thought
 
 Агентные циклы с vault-тулами. Wiki-путь может проходить JEV-гейт и проверку ссылок перед `obsidian_put`.
 
-### JEV
+### Parallel same-model chat (`chat_slots`)
 
-Опциональный TypeSafe Choice Score / Noul (`JEV_ENABLED=1`): оценка/гейтинг wiki-записей перед записью. Базовый URL и ключ — `JEV_BASE_URL` / `JEV_API_KEY`.
+MainW llama-server может держать N concurrent `/v1/chat/completions` на одной загруженной модели (`-np`). В коде:
+
+- `SECOND_BRAIN_CHAT_SLOTS` / `pipelines.chat_slots` (default 3) — семафор параллельных синтезов (curate PHASE3, wiki drafts).
+- Смена модели (`ModelBroker.rotate_to`, JEV, inkling) — exclusive: ждёт drain всех chat-слотов.
+- `obsidian_put` и shared state — `vault_write_lock`.
+- При `chat_slots > 1` mid-write `delegate_to_inkling` на фазе синтеза отключён (inkling prep для wiki остаётся serial).
+- Контекст на слот на стороне MainW уменьшается с ростом `-np` (`-c / np`) — это настройка оператора, не кода.
+
+### family-review
+
+Ревью атомарных заметок в папках семей (не Wiki): triage → миграция между семьями с рерайтом `[[wikilinks]]` и снапшотами в `Raw/_machine/revisions/` → self-heal слабых/битых заметок по скиллу `obsidian-markdown` → опциональный `{Family}/_Map.canvas` по скиллу `json-canvas` (LLM решает, нужен ли map). Команда CLI / hybrid: `family-review`.
+
+### JEV (OpenJev-2)
+
+Локальный классификатор на слоте `jev` / `openjev` в llama-swap через `/v1/chat/completions` (буквенный протокол A/B/C/D, `max_tokens: 4`, `temperature: 0`, `enable_thinking: false`). Фазово через `ModelBroker.run_jev_batch`, чтобы не выгружать Qwen/Inkling mid-ReAct.
+
+Используется для: wiki quality gate + link verify, wiki candidate triage, curate-raw pre-triage, intake family route, family-review hints, реранк `vault_rag` и фильтрация SearXNG. Legacy `/v1/systemone` — только при `JEV_MODE=systemone`.

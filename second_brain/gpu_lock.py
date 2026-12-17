@@ -6,6 +6,7 @@ Mac keeps only vault_rag embeddings (sentence-transformers) — no local chat/VL
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from .pidlock import PidLock, _pid_alive
@@ -70,20 +71,22 @@ def _locks_to_check(excluding: str | None) -> tuple[str, ...]:
 
 def assert_gpu_free(vault: Path, *, excluding: str | None = None) -> None:
     """Refuse if another MainW job holds a live PID."""
+    me = os.getpid()
     for name in _locks_to_check(excluding):
         if excluding and name == excluding:
             continue
         pid = _held(lock_path(vault, name))
-        if pid is not None:
+        if pid is not None and pid != me:
             raise RuntimeError(f"GPU busy: {name}.pid held by pid={pid}")
 
 
 def assert_mainw_free(vault: Path, *, excluding: str | None = None) -> None:
+    me = os.getpid()
     for name in MAINW_LOCKS:
         if excluding and name == excluding:
             continue
         pid = _held(lock_path(vault, name))
-        if pid is not None:
+        if pid is not None and pid != me:
             raise RuntimeError(f"MainW busy: {name}.pid held by pid={pid}")
 
 

@@ -139,15 +139,27 @@ def list_revisions(
     return items
 
 
+def _assert_under(base: Path, target: Path) -> Path:
+    base_r = base.resolve()
+    target_r = target.resolve()
+    try:
+        target_r.relative_to(base_r)
+    except ValueError as exc:
+        raise PermissionError(f"path escapes revisions dir: {target}") from exc
+    return target_r
+
+
 def load_revision(vault: Path, rev_id: str) -> tuple[dict[str, Any], str]:
     rid = (rev_id or "").strip()
     if rid.endswith(".md"):
         rid = rid[:-3]
     if rid.endswith(META_SUFFIX):
         rid = rid[: -len(META_SUFFIX)]
+    if not rid or "/" in rid or "\\" in rid or ".." in rid:
+        raise PermissionError(f"invalid revision id: {rev_id}")
     rev_dir = revisions_dir(vault)
-    meta_path = rev_dir / f"{rid}{META_SUFFIX}"
-    md_path = rev_dir / f"{rid}.md"
+    meta_path = _assert_under(rev_dir, rev_dir / f"{rid}{META_SUFFIX}")
+    md_path = _assert_under(rev_dir, rev_dir / f"{rid}.md")
     if not meta_path.is_file() or not md_path.is_file():
         raise FileNotFoundError(f"revision not found: {rid}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -172,11 +184,17 @@ def restore_revision(
         meta, body = load_revision(vault, str(items[0]["id"]))
     else:
         raise ValueError("restore requires --id or --rel")
-    target_rel = str(meta.get("rel") or "")
+    target_rel = str(meta.get("rel") or "").replace("\\", "/").lstrip("/")
     if not target_rel:
         raise ValueError("revision meta missing rel")
     if is_protected_vault_rel(target_rel):
         raise PermissionError(f"restore forbidden for protected path: {target_rel}")
+    vault_r = vault.resolve()
+    target_abs = (vault_r / target_rel).resolve()
+    try:
+        target_abs.relative_to(vault_r)
+    except ValueError as exc:
+        raise PermissionError(f"restore path outside vault: {target_rel}") from exc
     out: dict[str, Any] = {
         "ok": True,
         "dry_run": not apply,

@@ -11,15 +11,17 @@ class PidLock:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._held = False
+        self._depth = 0
 
     def acquire(self, *, steal: bool = False) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        me = os.getpid()
         if self.path.exists():
             try:
                 old = int(self.path.read_text(encoding="utf-8").strip() or "0")
             except ValueError:
                 old = 0
-            if old and _pid_alive(old) and old != os.getpid():
+            if old and _pid_alive(old) and old != me:
                 if not steal:
                     raise RuntimeError(f"Another process holds {self.path} (pid={old})")
                 try:
@@ -33,12 +35,22 @@ class PidLock:
                     os.kill(old, 9)
                 except ProcessLookupError:
                     pass
-        self.path.write_text(str(os.getpid()) + "\n", encoding="utf-8")
+            elif old == me and self._held:
+                self._depth += 1
+                return
+        tmp = self.path.with_suffix(self.path.suffix + f".{me}.tmp")
+        tmp.write_text(str(me) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+        if not self._held:
+            atexit.register(self.release)
         self._held = True
-        atexit.register(self.release)
+        self._depth = max(1, self._depth + 1)
 
     def release(self) -> None:
         if not self._held:
+            return
+        self._depth = max(0, self._depth - 1)
+        if self._depth > 0:
             return
         try:
             if self.path.exists():

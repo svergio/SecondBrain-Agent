@@ -56,10 +56,13 @@ def _append_section(parts: list[str], title: str, body: str, budget: int) -> int
 
 def build_planner_context(vault: Path, *, metrics: dict | None = None) -> str:
     """Assemble vault context text within HYBRID_PLANNER_CTX_CHARS."""
-    budget = _env_int("HYBRID_PLANNER_CTX_CHARS", 380_000)
-    log_tail_kb = _env_int("HYBRID_PLANNER_LOG_TAIL_KB", 96)
-    rag_k = _env_int("HYBRID_PLANNER_RAG_K", 8)
+    budget = _env_int("HYBRID_PLANNER_CTX_CHARS", 96_000)
+    log_tail_kb = _env_int("HYBRID_PLANNER_LOG_TAIL_KB", 24)
+    rag_k = _env_int("HYBRID_PLANNER_RAG_K", 6)
     parts: list[str] = ["# Planner context bundle"]
+    from ..vault_grounding import VAULT_QUIRKS
+
+    budget = _append_section(parts, "Vault quirks (read first)", VAULT_QUIRKS, budget)
 
     pipe_log = vault / "Raw" / "_machine" / "log" / "current" / "pipeline.log"
     budget = _append_section(
@@ -78,10 +81,10 @@ def build_planner_context(vault: Path, *, metrics: dict | None = None) -> str:
     )
 
     live = vault / "Wiki" / "Pipeline — live.md"
-    if live.is_file():
+    if live.is_file() and budget > 2000:
         try:
             live_body = live.read_text(encoding="utf-8", errors="replace")
-            cap = min(len(live_body), 48_000, budget)
+            cap = min(len(live_body), 8_000, budget)
             budget = _append_section(parts, "Pipeline — live.md", live_body[:cap], budget)
         except OSError:
             pass
@@ -99,6 +102,49 @@ def build_planner_context(vault: Path, *, metrics: dict | None = None) -> str:
             mini = json.dumps(metrics, ensure_ascii=False, indent=2)
             budget = _append_section(parts, "Metrics snapshot", mini, min(budget, 12_000))
         except (TypeError, ValueError):
+            pass
+
+    if budget > 400:
+        try:
+            from ..hybrid_checklist import format_checklist
+
+            budget = _append_section(
+                parts,
+                "Hybrid checklist",
+                format_checklist(vault=vault),
+                min(budget, 6_000),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        hint = vault / "Raw" / "_machine" / "hybrid-checklist.hint"
+        if hint.is_file():
+            try:
+                budget = _append_section(
+                    parts,
+                    "Checklist anti-loop hint",
+                    hint.read_text(encoding="utf-8", errors="replace")[:2000],
+                    min(budget, 2_500),
+                )
+            except OSError:
+                pass
+
+    if budget > 800:
+        try:
+            from .user_bio import profile_excerpt, timeline_excerpt
+
+            budget = _append_section(
+                parts,
+                "User profile (Promotion/_User_Profile.md)",
+                profile_excerpt(vault, max_chars=min(6000, budget)),
+                min(budget, 7_000),
+            )
+            budget = _append_section(
+                parts,
+                "Priorities timeline (Promotion/_Priorities_Timeline.md)",
+                timeline_excerpt(vault, max_chars=min(4000, budget)),
+                min(budget, 5_000),
+            )
+        except Exception:  # noqa: BLE001
             pass
 
     if budget > 800:
@@ -120,17 +166,31 @@ def build_planner_context(vault: Path, *, metrics: dict | None = None) -> str:
             from .wiki import load_state
 
             state = load_state(vault)
-            pending = [
-                (v.get("name") or k)
-                for k, v in (state.get("items") or {}).items()
-                if (v.get("status") or "") in ("pending", "failed")
-            ]
-            pending = sorted(set(str(n) for n in pending if n))[:15]
-            if pending:
+            pending_names: list[str] = []
+            failed_names: list[str] = []
+            for k, v in (state.get("items") or {}).items():
+                name = str(v.get("name") or k)
+                if not name:
+                    continue
+                st = (v.get("status") or "").strip()
+                if st == "pending":
+                    pending_names.append(name)
+                elif st == "failed":
+                    failed_names.append(name)
+            pending_names = sorted(set(pending_names))[:15]
+            failed_names = sorted(set(failed_names))[:10]
+            if pending_names:
                 budget = _append_section(
                     parts,
                     "Wiki pending (names)",
-                    "\n".join(f"- {n}" for n in pending),
+                    "\n".join(f"- {n}" for n in pending_names),
+                    budget,
+                )
+            if failed_names:
+                budget = _append_section(
+                    parts,
+                    "Wiki failed (names — not pending)",
+                    "\n".join(f"- {n}" for n in failed_names),
                     budget,
                 )
         except Exception:
@@ -167,7 +227,7 @@ def build_planner_context(vault: Path, *, metrics: dict | None = None) -> str:
             )
 
     text = "".join(parts)
-    max_chars = _env_int("HYBRID_PLANNER_CTX_CHARS", 380_000)
+    max_chars = _env_int("HYBRID_PLANNER_CTX_CHARS", 96_000)
     if len(text) > max_chars:
         text = text[: max_chars - 24] + "\n…[bundle truncated]\n"
     return text
@@ -190,6 +250,7 @@ def slim_metrics(snapshot: dict) -> dict:
         "planner_model",
         "planner_base",
         "vlm_inbox_count",
+        "curate_failed_attempts",
     )
     out = {k: snapshot[k] for k in keys if k in snapshot}
     return out

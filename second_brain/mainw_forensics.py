@@ -280,10 +280,10 @@ def end_request(
     error: str = "",
     usage: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
-) -> None:
+) -> int | None:
     paths = _paths()
     if paths is None or not req_id:
-        return
+        return None
     req_path, inflight_path, suspect_path = paths
     t0 = (_inflight_local.get(req_id) or {}).get("t0") or time.time()
     wall_ms = int((time.time() - float(t0)) * 1000)
@@ -336,6 +336,7 @@ def end_request(
         wall_ms,
         (error or "")[:120],
     )
+    return wall_ms
 
 
 def log_event(kind: str, **fields: Any) -> None:
@@ -385,13 +386,18 @@ def _looks_like_host_kill(error: str) -> bool:
     )
 
 
+def forensics_active() -> bool:
+    return bool(_enabled and _dir is not None)
+
+
 def forensics_callback() -> Any:
-    """LangChain callback: auto-log every ChatOpenAI invoke."""
+    """LangChain callback: auto-log every ChatOpenAI invoke + usage ledger."""
     from langchain_core.callbacks import BaseCallbackHandler
 
     class _Handler(BaseCallbackHandler):
         def __init__(self) -> None:
             self._run_to_req: dict[str, str] = {}
+            self._run_to_model: dict[str, str] = {}
 
         def on_llm_start(self, serialized: dict[str, Any], prompts: list[str], **kwargs: Any) -> None:
             inv = kwargs.get("invocation_params") or {}
@@ -418,10 +424,12 @@ def forensics_callback() -> Any:
             )
             if req and run_id:
                 self._run_to_req[run_id] = req
+                self._run_to_model[run_id] = model
 
         def on_llm_end(self, response: Any, **kwargs: Any) -> None:
             run_id = str(kwargs.get("run_id") or "")
             req = self._run_to_req.pop(run_id, None)
+            model = self._run_to_model.pop(run_id, "") or "unknown"
             usage = None
             try:
                 gens = getattr(response, "generations", None) or []
@@ -433,11 +441,29 @@ def forensics_callback() -> Any:
                         usage = _extract_usage(msg)
             except Exception:  # noqa: BLE001
                 usage = None
-            end_request(req, ok=True, usage=usage)
+            wall = end_request(req, ok=True, usage=usage)
+            if usage is not None and req:
+                try:
+                    from .llm_usage import record_usage_row
+
+                    snap = snapshot_call_context()
+                    record_usage_row(
+                        model=model,
+                        phase=str(snap.get("phase") or ""),
+                        command=str(snap.get("command") or ""),
+                        prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                        completion_tokens=int(usage.get("completion_tokens") or 0),
+                        total_tokens=int(usage.get("total_tokens") or 0),
+                        wall_ms=wall,
+                        extra={"req_id": req, "source": "forensics"},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("[mainw-forensics] usage ledger failed: %s", exc)
 
         def on_llm_error(self, error: BaseException, **kwargs: Any) -> None:
             run_id = str(kwargs.get("run_id") or "")
             req = self._run_to_req.pop(run_id, None)
+            self._run_to_model.pop(run_id, None)
             end_request(req, ok=False, error=str(error))
 
     return _Handler()

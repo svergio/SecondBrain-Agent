@@ -52,9 +52,10 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 | `wiki-search` / `wiki-write` / `wiki-link` / `wiki-audit` | Wiki-пайплайн |
 | `vault-rag-reindex` / `vault-rag-search` | Гибридный индекс |
 | `vault-rag-rebuild-vec` | Пересборка FAISS IVF (если `vec_index: faiss_ivf`) |
-| `orchestrate-hybrid` | Планировщик (роль `tools`) выбирает один шаг за цикл |
+| `orchestrate-hybrid` | Планировщик (роль `decision` / Qwen) выбирает один CLI-шаг за цикл; Inkling (`tools`) — hands внутри шагов |
 | `orchestrate --apply` | Фиксированная лестница шагов |
 | `promote` / `promote-queued` | Высокая уверенность → `Promotion/` |
+| `family-review` | Перегруппировка семей, heal слабых заметок, `{Family}/_Map.canvas` |
 
 Переопределение корня vault: `--vault-root /path`. Где поддерживается — `--dry-run`.
 

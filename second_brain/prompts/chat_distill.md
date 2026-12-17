@@ -9,15 +9,14 @@ Hard rules:
 - Capture durable thoughts, ideas, architectural decisions, project descriptions, howto workflows, research conclusions, and open questions.
 - No Raw/… links as required content (cite source under ## Source / ## Источник).
 - Never write under Важно/.
-- {note_language_instruction}
-- Card language follows the dialogue when it differs from note_language; otherwise use note_language.
+- Card body language: note_language ({note_language}), regardless of the dialogue language.
 
-Format for EACH card (use these English headings; body language per note_language):
+Format for EACH card (body language per note_language). Prefer Russian section headings when note_language=ru:
 
 # {title}
-## Type
+## Тип
 {idea|decision|project-doc|howto|research|life}
-## Essence
+## Суть
 - …
 ## Key takeaways
 - …
@@ -25,7 +24,7 @@ Format for EACH card (use these English headings; body language per note_languag
 - … (or "- (none)")
 ## Open questions
 - … (or "- (none)")
-## Source
+## Источник
 - platform: {platform}
 - chat_id: {chat_id}
 - cleaned: `{cleaned_rel}`

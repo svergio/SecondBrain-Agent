@@ -24,7 +24,11 @@ from . import config
 
 log = logging.getLogger(__name__)
 
-# Keep in sync with config.vault_families() / intake — avoid importing intake (pulls LangGraph).
+def _rag_families() -> tuple[str, ...]:
+    return tuple(config.vault_families())
+
+
+# Backward-compatible snapshot; prefer _rag_families() at call sites.
 FAMILIES = tuple(config.DEFAULT_VAULT_FAMILIES)
 
 SCHEMA_VERSION = 1
@@ -156,9 +160,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
 
 def iter_corpus(vault: Path) -> Iterable[Path]:
     vault = vault.resolve()
-    allow_roots = set(FAMILIES) | {"Wiki"}
-    # Family notes
-    for fam in FAMILIES:
+    families = _rag_families()
+    # Family notes (dynamic Russian+tech folders included via vault_families())
+    for fam in families:
         root = vault / fam
         if not root.is_dir():
             continue
@@ -178,6 +182,16 @@ def iter_corpus(vault: Path) -> Iterable[Path]:
             if "/_machine/" in f"/{rel}/" or path.name.startswith("_"):
                 continue
             yield path
+    # Flat Raw chats + compact raw-index for cross-file grouping in curate-decide
+    raw_dir = vault / "Raw"
+    if raw_dir.is_dir():
+        for path in raw_dir.glob("*.md"):
+            if path.name.startswith("_"):
+                continue
+            yield path
+        index_md = raw_dir / "_machine" / "raw-index.md"
+        if index_md.is_file():
+            yield index_md
     # Distilled knowledge cards
     distilled = vault / "Raw" / "_machine" / "distilled"
     if distilled.is_dir():
@@ -511,11 +525,90 @@ def _rrf(rank_lists: list[list[int]], k: int = 60) -> dict[int, float]:
     return scores
 
 
-def search(vault: Path | None, query: str, *, k: int = DEFAULT_K) -> list[dict[str, Any]]:
+def jev_rerank_rag_hits(
+    query: str,
+    hits: list[dict[str, Any]],
+    *,
+    keep: int | None = None,
+    force: bool = False,
+) -> list[dict[str, Any]]:
+    """Rerank hybrid hits with OpenJev scores (0..3). Drops score==0 unless all zero."""
+    if not hits:
+        return []
+    if not force:
+        if not config.jev_rerank_enabled():
+            return hits
+        from . import jev_client
+
+        if not jev_client.jev_enabled():
+            return hits
+        if not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
+            # Avoid unloading Qwen/Inkling mid-ReAct; caller can force in a JEV phase.
+            return hits
+
+    from . import jev_client
+
+    q = (query or "").strip()
+    keep_n = max(1, int(keep or len(hits)))
+    lines = [f"Query: {q}", "Candidate chunks:"]
+    for i, h in enumerate(hits[:16]):
+        snip = re.sub(r"\s+", " ", str(h.get("snippet") or ""))[:280]
+        lines.append(f"[{i}] path={h.get('path')} heading={h.get('heading')}\n{snip}")
+    state = "\n".join(lines)
+    questions: dict[str, Any] = {}
+    for i, _h in enumerate(hits[:16]):
+        questions[f"h{i}"] = {
+            "type": "score",
+            "instructions": (
+                f"How relevant is candidate [{i}] to answering the Query? "
+                "0=irrelevant, 1=tangential, 2=useful context, 3=direct answer."
+            ),
+            "criteria": [
+                "Irrelevant / wrong topic",
+                "Tangential mention only",
+                "Useful supporting context",
+                "Directly answers the query",
+            ],
+        }
+    try:
+        resp = jev_client.ask_many(state, questions)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("jev_rerank_rag_hits failed: %s", exc)
+        return hits[:keep_n]
+    if resp.get("disabled"):
+        return hits[:keep_n]
+    answers = resp.get("answers") or {}
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for i, h in enumerate(hits[:16]):
+        ans = answers.get(f"h{i}") or {}
+        try:
+            jscore = float(ans.get("score")) if ans.get("score") is not None else 1.0
+        except (TypeError, ValueError):
+            jscore = 1.0
+        row = dict(h)
+        row["jev_score"] = jscore
+        row["score"] = round(float(h.get("score") or 0.0) + (jscore * 0.5), 6)
+        scored.append((jscore, row))
+    for h in hits[16:]:
+        scored.append((1.0, dict(h)))
+    non_zero = [row for jscore, row in scored if jscore > 0]
+    pool = non_zero if non_zero else [row for _, row in scored]
+    pool.sort(key=lambda r: (float(r.get("jev_score") or 0.0), float(r.get("score") or 0.0)), reverse=True)
+    return pool[:keep_n]
+
+
+def search(
+    vault: Path | None,
+    query: str,
+    *,
+    k: int = DEFAULT_K,
+    rerank: bool | None = None,
+) -> list[dict[str, Any]]:
     q = (query or "").strip()
     if not q:
         return []
     k = max(1, min(int(k or DEFAULT_K), 20))
+    fetch_n = k * 2 if (rerank is not False and config.jev_rerank_enabled()) else k
     conn = connect()
     try:
         fts_ids: list[int] = []
@@ -527,7 +620,7 @@ def search(vault: Path | None, query: str, *, k: int = DEFAULT_K) -> list[dict[s
                 ORDER BY rank
                 LIMIT ?
                 """,
-                (_fts_query(q), k * 3),
+                (_fts_query(q), fetch_n * 3),
             ).fetchall()
             fts_ids = [int(r["id"]) for r in rows]
         except sqlite3.OperationalError:
@@ -542,7 +635,7 @@ def search(vault: Path | None, query: str, *, k: int = DEFAULT_K) -> list[dict[s
             log.warning("vault-rag query embed failed: %s", exc)
 
         if q_vec is not None:
-            vec_ids = _vec_search_ids(conn, q_vec, k * 3)
+            vec_ids = _vec_search_ids(conn, q_vec, fetch_n * 3)
 
         fused = _rrf([fts_ids, vec_ids])
         # if only one channel populated, keep its order
@@ -552,7 +645,7 @@ def search(vault: Path | None, query: str, *, k: int = DEFAULT_K) -> list[dict[s
             ordered_ids = [cid for cid, _ in sorted(fused.items(), key=lambda kv: kv[1], reverse=True)]
 
         results: list[dict[str, Any]] = []
-        for cid in ordered_ids[:k]:
+        for cid in ordered_ids[:fetch_n]:
             row = conn.execute(
                 "SELECT c.id, c.path, c.heading, c.text, c.chunk_index FROM chunks c WHERE c.id = ?",
                 (cid,),
@@ -577,7 +670,10 @@ def search(vault: Path | None, query: str, *, k: int = DEFAULT_K) -> list[dict[s
                     "source": "+".join(src) if src else "unknown",
                 }
             )
-        return results
+        do_rerank = config.jev_rerank_enabled() if rerank is None else bool(rerank)
+        if do_rerank and results:
+            return jev_rerank_rag_hits(q, results, keep=k, force=False)
+        return results[:k]
     finally:
         conn.close()
 

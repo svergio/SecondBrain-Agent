@@ -19,8 +19,10 @@ from typing import Any
 from .. import config
 from ..gpu_lock import acquire_gpu
 from ..model_broker import ModelBroker
-from ..obsidian_format import ensure_frontmatter
+from ..obsidian_format import ensure_frontmatter, today_iso
 from ..omlx_models import fetch_running_models, model_is_ready
+from ..temporal import embed_screenshot_into_note, find_family_project_note
+from ..thought_parse import extract_source_date
 from ..tools import tool_obsidian_put
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
@@ -393,14 +395,16 @@ def validate_vlm_extraction(
         "По описанию (без повторной загрузки картинки) верни ТОЛЬКО валидный JSON с ключами:\n"
         '{\n'
         '  "verdict": "keep" | "delete_noise",\n'
-        '  "family": "AI" | "Work-Dev" | "Homelab" | "Pet-Projects" | "Startups" | "Ideas" | "Creative" | "Life" | "Entertainment",\n'
+        '  "family": "live vault family name (e.g. Работа-DWH, Homelab, AI-Lab, Проекты-и-код) — never Startups or bare AI",\n'
         '  "topic_key": "короткий_ключ_темы_для_группировки_похожих_скринов (например: superset_docker, cursor_mcp, openwebui_models)",\n'
         '  "title": "Concrete topical note title (vault note language)",\n'
         '  "summary": "Проверенное резюме того, что на скриншоте (1-3 предложения)",\n'
-        '  "corrected_points": ["точный факт 1", "точный факт 2"]\n'
+        '  "corrected_points": ["точный факт 1", "точный факт 2"],\n'
+        '  "target_note_hint": "имя/ключ существующей проектной заметки если очевидно, иначе пусто"\n'
         '}\n'
         'Ставь "delete_noise", только если скриншот пустой, случайный (рабочий стол без контента, капча, пустое окно) или не несёт знания.'
     )
+    source_date = extract_source_date(path=image_path) or today_iso()
     try:
         if with_image:
             resp_text = _chat_vision(prompt, image_path, model=vmodel, max_tokens=500, thinking=False)
@@ -413,16 +417,34 @@ def validate_vlm_extraction(
         verdict = str(data.get("verdict") or "keep").strip().lower()
         if verdict not in ("keep", "delete_noise"):
             verdict = "keep"
+        family = str(data.get("family") or "Homelab").strip()
+        if family in {"AI", "Startups"}:
+            family = "AI-Lab" if family == "AI" else "Проекты-и-код"
+        topic_key = (
+            re.sub(r"[^a-zA-Z0-9а-яА-Я_-]+", "_", str(data.get("topic_key") or "general").lower()).strip("_")
+            or "general"
+        )
+        title = str(data.get("title") or f"Скриншот {image_path.stem}").strip()
+        hint = str(data.get("target_note_hint") or "").strip()
+        vault = config.vault_root()
+        target_note = find_family_project_note(
+            vault,
+            family,
+            topic_key=hint or topic_key,
+            title=title,
+        )
         return {
             "ok": True,
             "validator_model": vmodel,
             "mode": "vision" if with_image else "text",
             "verdict": verdict,
-            "family": str(data.get("family") or "AI").strip(),
-            "topic_key": re.sub(r"[^a-zA-Z0-9а-яА-Я_-]+", "_", str(data.get("topic_key") or "general").lower()).strip("_") or "general",
-            "title": str(data.get("title") or f"Скриншот {image_path.stem}").strip(),
+            "family": family,
+            "topic_key": topic_key,
+            "title": title,
             "summary": str(data.get("summary") or "").strip(),
             "corrected_points": [str(x) for x in (data.get("corrected_points") or []) if str(x).strip()],
+            "source_date": source_date,
+            "target_note": target_note,
         }
     except Exception as exc:  # noqa: BLE001
         logging.warning("vlm validation fallback (%s): %s", vmodel, exc)
@@ -433,11 +455,13 @@ def validate_vlm_extraction(
             "validator_model": vmodel,
             "mode": "heuristic",
             "verdict": "delete_noise" if _is_noisy_vlm(raw_extraction) else "keep",
-            "family": "AI",
+            "family": "Homelab",
             "topic_key": "general",
             "title": f"Разбор скриншота {image_path.stem}",
             "summary": "",
             "corrected_points": [],
+            "source_date": source_date,
+            "target_note": None,
         }
 
 
@@ -536,11 +560,13 @@ def run_vlm_ingest(
                 "validator_model": "heuristic",
                 "mode": "heuristic",
                 "verdict": "delete_noise" if _is_noisy_vlm(raw_text) else "keep",
-                "family": "AI",
+                "family": "Homelab",
                 "topic_key": re.sub(r"[^a-zA-Z0-9а-яА-Я_-]+", "_", img.stem[:24].lower()).strip("_") or "general",
                 "title": f"Разбор скриншота {img.stem}",
                 "summary": "",
                 "corrected_points": [],
+                "source_date": extract_source_date(path=img) or today_iso(),
+                "target_note": None,
             }
 
         # PHASE 2 (opt-in): rotate once to qwen4, text-only classify whole batch (no images)
@@ -612,14 +638,50 @@ def run_vlm_ingest(
                 except OSError as move_exc:
                     logging.warning("vlm archive %s: %s", img.name, move_exc)
 
-        # Write 1 grouped markdown note per topic_key
+        # Write into existing project notes when target_note is known; else vlm-inbox note
+        embedded_into: list[str] = []
         for topic_key, items in groups.items():
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             first_val = items[0]["validation"]
-            family = first_val.get("family") or "AI"
+            family = first_val.get("family") or "Homelab"
+            if family in {"AI", "Startups"}:
+                family = "AI-Lab" if family == "AI" else "Проекты-и-код"
             title = first_val.get("title") or f"VLM разбор — {items[0]['img'].name}"
             if len(items) > 1:
                 title = f"{title} ({len(items)} скриншота)"
+            source_date = first_val.get("source_date") or extract_source_date(path=items[0]["img"]) or today_iso()
+            target_note = first_val.get("target_note")
+            if not target_note:
+                target_note = find_family_project_note(
+                    vault, family, topic_key=str(topic_key), title=title
+                )
+
+            patched_any = False
+            if target_note:
+                for it in items:
+                    img_p: Path = it["img"]
+                    v = it["validation"]
+                    embed_target = f"Raw/скрины/{img_p.name}"
+                    # Prefer archived/done image name under Raw/скрины if present
+                    screens = vault / "Raw" / "скрины" / img_p.name
+                    if screens.is_file():
+                        embed_target = f"Raw/скрины/{img_p.name}"
+                    res = embed_screenshot_into_note(
+                        vault,
+                        str(target_note),
+                        image_rel=embed_target,
+                        summary=str(v.get("summary") or ""),
+                        points=list(v.get("corrected_points") or []),
+                        source_date=str(v.get("source_date") or source_date),
+                    )
+                    if res.get("ok") and not res.get("skipped"):
+                        patched_any = True
+                        embedded_into.append(str(target_note))
+                        logging.info("vlm-ingest embedded %s -> %s", embed_target, target_note)
+                if patched_any:
+                    written.append(str(target_note))
+                    continue
+
             name = f"vlm-{stamp}-{_slug(topic_key)}.md"
             rel = f"Raw/_machine/vlm-inbox/{name}"
 
@@ -629,13 +691,14 @@ def run_vlm_ingest(
                 "> [!abstract] Сводка VLM + Валидация",
                 f"> - Первичная VLM: `{chosen}` · Валидатор: `{first_val.get('validator_model')}`",
                 f"> - Семейство: `{family}` · Сгруппировано скриншотов: `{len(items)}`",
+                f"> - source_date: `{source_date}`",
             ]
             if first_val.get("summary"):
                 sections.append(f"> - **Суть**: {first_val['summary']}")
             sections.append("")
 
             for idx, it in enumerate(items, start=1):
-                img_p: Path = it["img"]
+                img_p = it["img"]
                 v = it["validation"]
                 embed_target = f"Raw/скрины/{img_p.name}"
                 sections.append(f"## Скриншот {idx}: {img_p.name}")
@@ -664,6 +727,10 @@ def run_vlm_ingest(
                 status="active",
                 tags=[family.lower(), "vlm", "screenshot"],
                 sources=[f"Raw/скрины/{it['img'].name}" for it in items],
+                source_date=source_date,
+                as_of=source_date,
+                provenance="ai-inferred",
+                priority="p2",
             )
             tool_obsidian_put(rel, md)
             written.append(rel)
@@ -675,6 +742,7 @@ def run_vlm_ingest(
             "validator_model": vmodel if validate else None,
             "api": vision_api_base(),
             "written": written,
+            "embedded_into": embedded_into,
             "rejected_noise": rejected,
             "errors": errors,
             "count": len(written),

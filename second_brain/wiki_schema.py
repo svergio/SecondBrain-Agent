@@ -18,6 +18,37 @@ REQUIRED_HEADINGS: dict[str, list[str]] = {
 }
 
 
+# Agent progress reports saved as the page (mentions headings in backticks, asks for confirmation).
+AGENT_REPORT_RE = re.compile(
+    r"(?im)^(?:#{1,3}\s*)?(?:"
+    r"summary of work completed|remaining tasks|not yet completed|next steps|"
+    r"please confirm|i (?:have )?completed the|i(?:'ll| will) (?:now )?(?:produce|write|synthesi[sz]e)|"
+    r"here(?:'s| is) what (?:i|was)|"
+    r"web dossier \(inkling\)|vault context verified"
+    r")\b"
+)
+
+
+def _has_heading_line(text: str, heading: str) -> bool:
+    wanted = (heading or "").strip()
+    if not wanted:
+        return True
+    level = len(wanted) - len(wanted.lstrip("#"))
+    label = wanted.lstrip("#").strip()
+    prefix = "#" * level if level else "#{1,6}"
+    return bool(
+        re.search(rf"(?m)^{prefix}\s+{re.escape(label)}\s*$", text or "")
+    )
+
+
+def agent_report_hits(body: str) -> list[str]:
+    hits: list[str] = []
+    m = AGENT_REPORT_RE.search(body or "")
+    if m:
+        hits.append(f"agent_report:{m.group(0).strip()[:40].lower()}")
+    return hits
+
+
 def verify_wiki_markdown(kind: str, name: str, content: str, *, lang: str | None = None) -> list[str]:
     """Return list of schema problems (empty = ok)."""
     problems: list[str] = []
@@ -35,15 +66,16 @@ def verify_wiki_markdown(kind: str, name: str, content: str, *, lang: str | None
         # soft check — title may be slug-normalized
         pass
     for heading in required_headings(kind, lang):
-        if not re.search(rf"^##\s+{re.escape(heading.lstrip('#').strip())}\s*$", text, re.MULTILINE):
-            # also accept exact heading line
-            if heading not in text:
-                problems.append(f"missing:{heading}")
+        if not _has_heading_line(text, heading):
+            problems.append(f"missing:{heading}")
     sources_h2 = labels["sources_h2"]
     vault_h3 = labels["sources_vault"]
     web_h3 = labels["sources_web"]
-    if sources_h2 in text and vault_h3 not in text and web_h3 not in text:
+    if _has_heading_line(text, sources_h2) and not (
+        _has_heading_line(text, vault_h3) or _has_heading_line(text, web_h3)
+    ):
         problems.append("missing:sources subsections")
+    problems.extend(agent_report_hits(body))
     # reject garbage like "## kind" / "## name" meta dumps
     bad_meta = ("## kind", "## name", "## aliases", "## domain_hint", "## why_seen")
     if any(b in text for b in bad_meta):

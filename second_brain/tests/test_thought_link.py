@@ -23,7 +23,11 @@ from second_brain.pipelines.wiki_link import link_markdown
 from second_brain.pipelines.wiki_search import screen_candidate, stage_candidates
 from second_brain.skills import discover_skills, load_skill, with_skills
 from second_brain.thought_parse import parse_export
-from second_brain.thought_schema import is_junk_wiki_link, verify_thought_markdown
+from second_brain.thought_schema import (
+    ensure_thought_scaffold,
+    is_junk_wiki_link,
+    verify_thought_markdown,
+)
 from second_brain.tools import build_tools
 from second_brain.thinking import SequentialThinkingSession
 from second_brain.wiki_schema import verify_wiki_markdown
@@ -50,6 +54,53 @@ def test_parse_github_export() -> None:
     assert parsed["code_blocks"]
     assert all("<grok:render" not in turn["text_clean"] for turn in parsed["turns"])
     assert len(raw_text) > 6000 or True
+
+
+def test_ensure_thought_scaffold_passes_structural_verify() -> None:
+    bare = "какой-то текст без заголовков и секций"
+    once = ensure_thought_scaffold(bare, title="Адаптация делового письма")
+    assert verify_thought_markdown(once, code_blocks=[], allowed_urls=[], required_links=[]) == []
+    twice = ensure_thought_scaffold(once, title="Адаптация делового письма")
+    assert verify_thought_markdown(twice, code_blocks=[], allowed_urls=[], required_links=[]) == []
+    assert "## Задача" in twice and "## Источники" in twice
+    assert "### Заметки" in twice and "### Web" in twice
+    assert twice.lstrip().startswith("# Адаптация делового письма")
+
+
+def test_repair_missing_sections_scaffold_survives_empty_llm(monkeypatch, tmp_path) -> None:
+    from second_brain.pipelines import curation as cur
+
+    monkeypatch.setattr(cur, "run_agent_loop", lambda *a, **k: {"ok": False, "error": "skip"})
+    monkeypatch.setattr(cur, "_oneshot_text", lambda **k: "")
+    out = cur.repair_missing_sections(
+        tmp_path,
+        "мусор без структуры",
+        {"title": "Test Note", "family": "Creative"},
+        problems=["missing_h1", "missing:## Задача", "missing:## Вывод"],
+        all_urls=[],
+    )
+    assert verify_thought_markdown(out, code_blocks=[], allowed_urls=[], required_links=[]) == []
+
+
+def test_evidence_includes_failed_problems() -> None:
+    from second_brain.hybrid_checklist import evidence_from_cycle_result
+
+    ev = evidence_from_cycle_result(
+        "curate-raw",
+        {
+            "ok": False,
+            "written": [],
+            "deleted_noise": [],
+            "failed": [
+                {
+                    "dest_rel": "Creative/x.md",
+                    "problems": ["missing_h1", "missing:## Задача"],
+                }
+            ],
+        },
+    )
+    assert "failed=1" in ev
+    assert "missing_h1" in ev
 
 
 def test_schema_rejects_extra_url_and_missing_code() -> None:
@@ -248,10 +299,12 @@ def test_skills_loader_and_harness_tools() -> None:
     skills = discover_skills()
     names = {s["name"] for s in skills}
     assert "obsidian-markdown" in names
-    assert "duckdb-analytics" in names
-    assert "jupyter-python" in names
     assert "obsidian-bases" in names
     assert "json-canvas" in names
+    assert "pstack-principles" in names
+    assert "pstack-clean-code" in names
+    assert "duckdb-analytics" not in names
+    assert "jupyter-python" not in names
     body = load_skill("obsidian-markdown", max_chars=4000)
     assert "wikilink" in body.lower() or "Wikilink" in body or "[[Note" in body
     ref = load_skill("obsidian-markdown", ref="PROPERTIES.md", max_chars=2000)
@@ -274,6 +327,11 @@ def test_parse_wikilink_table_escape_and_sanitize() -> None:
     assert alias2 == "MCP"
     assert heading2 == "Install"
     assert not is_junk_wiki_link(r"Homelab/Test\|Display")
+    # Russian+tech organic families must not be treated as junk wiki.
+    from second_brain import config as _cfg
+
+    _cfg.discover_or_register_family("Работа-DWH")
+    assert not is_junk_wiki_link("Работа-DWH/Адаптация делового письма")
 
     dirty = (
         "# Note\n\n"

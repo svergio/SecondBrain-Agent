@@ -44,6 +44,7 @@ from second_brain.pipelines.intake import load_state as load_raw_state  # noqa: 
 from second_brain.pipelines.intake import run_intake  # noqa: E402
 from second_brain.pipelines.graph_lint import run_graph_lint  # noqa: E402
 from second_brain.pipelines.hubs import run_hubs_update  # noqa: E402
+from second_brain.pipelines.family_review import run_family_review  # noqa: E402
 from second_brain.pipelines.maintain import (  # noqa: E402
     run_contradict_scan,
     run_maintain_mass_delete,
@@ -60,6 +61,7 @@ from second_brain.pipelines.promote import (  # noqa: E402
     run_promote_enqueue,
     run_promote_queued,
 )
+from second_brain.pipelines.user_bio import run_user_bio  # noqa: E402
 from second_brain.pipelines.query import run_query  # noqa: E402
 from second_brain.pipelines.thought import (  # noqa: E402
     apply_merge,
@@ -238,6 +240,7 @@ def main() -> int:
             "thought-write",
             "query",
             "hubs-update",
+            "family-review",
             "contradict-scan",
             "refactor-apply",
             "maintain-revisions",
@@ -250,6 +253,7 @@ def main() -> int:
             "promote",
             "promote-enqueue",
             "promote-queued",
+            "user-bio",
             "vlm-ingest",
             "incoming-convert",
             "audio-ingest",
@@ -278,7 +282,7 @@ def main() -> int:
     parser.add_argument(
         "--planner-model",
         default="",
-        help="orchestrate-hybrid only: planner id (default LOCAL_TOOLS_MODEL / resolve inkling)",
+        help="orchestrate-hybrid only: planner id (default LOCAL_PLANNER_MODEL / decision=Qwen; tools=Inkling hands)",
     )
     parser.add_argument("--max-files", type=int, default=0)
     parser.add_argument("--max-items", type=int, default=20)
@@ -303,7 +307,16 @@ def main() -> int:
     parser.add_argument("--pause-ms", type=int, default=2000)
     parser.add_argument("--loop", action="store_true")
     parser.add_argument("--sleep-seconds", type=int, default=15)
-    parser.add_argument("--dry-run", action="store_true", help="wiki-audit: judge only, no writes")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="wiki-audit / family-review: judge/plan only, no writes",
+    )
+    parser.add_argument(
+        "--family",
+        default="",
+        help="family-review: limit to one family folder (e.g. Homelab)",
+    )
     parser.add_argument(
         "--only-empty-web",
         action="store_true",
@@ -430,14 +443,9 @@ def main() -> int:
         print(json.dumps(stats, ensure_ascii=False, indent=2))
         return 0 if stats.get("ok") else 1
     if args.command == "vault-reset":
-        # Default dry-run; require --force to actually wipe generated content
+        # Admin hygiene only. Prefer scripts/vault_hygiene_reset.sh
         dry = bool(args.dry_run) or not bool(args.force)
-        stats = run_vault_reset(
-            vault,
-            dry_run=dry,
-            restore_exports=True,
-            max_exports=args.max_files or 0,
-        )
+        stats = run_vault_reset(vault, dry_run=dry)
         print(json.dumps(stats, ensure_ascii=False, indent=2))
         return 0 if stats.get("ok") else 1
     if args.command == "intake":
@@ -681,6 +689,28 @@ def main() -> int:
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    if args.command == "family-review":
+        try:
+            result = run_family_review(
+                vault,
+                family=str(args.family or "").strip(),
+                max_notes=max(5, int(args.max_items or 20)),
+                dry_run=bool(args.dry_run),
+                model=args.model,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 2
+    if args.command == "user-bio":
+        try:
+            result = run_user_bio(vault, dry_run=bool(args.dry_run))
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 2
     if args.command == "contradict-scan":
         try:
             result = run_contradict_scan(vault, max_pairs=max(5, args.max_items))

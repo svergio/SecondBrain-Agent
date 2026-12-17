@@ -156,6 +156,17 @@ def judge_intake_route(*, family: str, summary: str, title: str) -> dict[str, An
     if not jev_client.jev_enabled():
         return {"decision": "pass", "disabled": True, "suggested_family": family}
 
+    from . import config
+
+    families = config.vault_families()
+    family_criteria = {fam: f"notes belonging under {fam}/" for fam in families[:16]}
+    if not family_criteria:
+        family_criteria = {
+            "Ideas": "reusable ideas/frameworks",
+            "AI": "AI practice/agents/models",
+            "Work-Dev": "employer/client engineering",
+        }
+
     state = f"title={title}\nfamily_proposed={family}\nsummary={summary[:2000]}"
     questions = {
         "should_write": {
@@ -165,18 +176,7 @@ def judge_intake_route(*, family: str, summary: str, title: str) -> dict[str, An
         "family": {
             "type": "choice",
             "instructions": "Best second-brain family for this note:",
-            "criteria": {
-                "Ideas": "reusable ideas/frameworks",
-                "Creative": "creative worlds/scenes",
-                "Startups": "product/market",
-                "AI": "AI practice/agents/models",
-                "Work-Dev": "employer/client engineering",
-                "Pet-Projects": "personal builds",
-                "Homelab": "self-host/hardware",
-                "Roleplay": "live play materials",
-                "Life": "personal ops (non-sensitive)",
-                "Entertainment": "media/games taste",
-            },
+            "criteria": family_criteria,
         },
     }
     try:
