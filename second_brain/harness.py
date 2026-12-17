@@ -182,6 +182,34 @@ def _canonical_tool_args(args: Any) -> str:
     return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+# Read-only tools whose `path` names a vault page. Excluded on purpose: obsidian_list
+# (path is a folder) and write tools (repeating a write is not a read loop).
+_PAGE_PATH_TOOLS = frozenset({"obsidian_get", "vault_links", "vault_grep"})
+
+
+def _normalize_page_path(raw: str) -> str:
+    p = raw.strip().replace("\\", "/")
+    if p.startswith("[["):
+        p = p[2:]
+    if p.endswith("]]"):
+        p = p[:-2]
+    p = p.split("|", 1)[0].split("#", 1)[0]
+    p = p.strip().strip("/").strip()
+    if p.casefold().endswith(".md"):
+        p = p[:-3]
+    return p.strip("/").casefold()
+
+
+def canonical_call_signature(name: str, args: Any) -> str:
+    if name in _PAGE_PATH_TOOLS and isinstance(args, dict) and isinstance(args.get("path"), str):
+        page = _normalize_page_path(args["path"])
+        if page:
+            rest = {k: v for k, v in args.items() if k != "path"}
+            sig = f"{name}:page:{page}"
+            return f"{sig}:{_canonical_tool_args(rest)}" if rest else sig
+    return f"{name}:{_canonical_tool_args(args)}"
+
+
 class ToolBudgetMiddleware(AgentMiddleware):
     """Soft-land after max tool steps or doom-loop; keep tool schemas for KV-cache."""
 
@@ -194,7 +222,7 @@ class ToolBudgetMiddleware(AgentMiddleware):
 
     def note_tool_call(self, name: str, args: Any = None) -> bool:
         """Record a tool call; return True if doom-loop tripped (3 identical)."""
-        sig = f"{name}:{_canonical_tool_args(args)}"
+        sig = canonical_call_signature(name, args)
         self._call_sigs.append(sig)
         if len(self._call_sigs) >= 3 and self._call_sigs[-1] == self._call_sigs[-2] == self._call_sigs[-3]:
             self.counter["doom_loop"] = 1
@@ -246,7 +274,7 @@ class ToolBudgetMiddleware(AgentMiddleware):
         for m in msgs:
             if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
                 for call in m.tool_calls or []:
-                    sigs.append(f"{call.get('name') or ''}:{_canonical_tool_args(call.get('args'))}")
+                    sigs.append(canonical_call_signature(call.get("name") or "", call.get("args")))
         self._call_sigs = sigs
         doom = False
         if len(sigs) >= 3 and sigs[-1] == sigs[-2] == sigs[-3]:

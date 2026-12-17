@@ -8,6 +8,10 @@
 | [installation.md](installation.md) | Python-зависимости, Obsidian REST, SearXNG |
 | [configuration.md](configuration.md) | `.env` vs `config/second_brain.yaml`, профили провайдеров |
 | [architecture.md](architecture.md) | Пайплайны, ReAct-харнес, ToolMessage, ModelBroker, Headroom |
+| [vault-rag.md](vault-rag.md) | Гибридный поиск: FTS5 + эмбеддинги, RRF, IVF, rerank |
+| [model-broker.md](model-broker.md) | Фазы, ротация моделей, chat slots, калькулятор токенов |
+| [skills.md](skills.md) | Встроенные skills, allowlist, `list_skills` / `load_skill` |
+| [wiki-navigation.md](wiki-navigation.md) | `_HOME.md`, `wiki_toc`, `vault_links`, инкрементальное обновление |
 | [paths.md](paths.md) | Структура папок хранилища |
 | [obsidian.md](obsidian.md) | Тематические разделы, `_HOME` (MOC), bases, canvases, защищённые папки |
 

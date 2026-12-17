@@ -1816,6 +1816,16 @@ def maintain_max_delete_batch() -> int:
         return 50
 
 
+def wiki_provenance_min_ratio() -> float:
+    raw = env("SECOND_BRAIN_WIKI_PROVENANCE_MIN_RATIO")
+    if not raw:
+        raw = str(yaml_get("wiki", "provenance_min_ratio", default=0.2))
+    try:
+        return min(1.0, max(0.0, float(raw)))
+    except ValueError:
+        return 0.2
+
+
 def thought_headings_block(lang: str | None = None) -> str:
     h2, h3 = required_thought_headings(lang)
     return "\n".join([*h2, *h3])

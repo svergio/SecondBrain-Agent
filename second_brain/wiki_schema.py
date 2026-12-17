@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from . import config
 from .obsidian_format import strip_frontmatter
@@ -47,6 +48,98 @@ def agent_report_hits(body: str) -> list[str]:
     if m:
         hits.append(f"agent_report:{m.group(0).strip()[:40].lower()}")
     return hits
+
+
+@dataclass(frozen=True)
+class Provenance:
+    total_claims: int
+    cited_claims: int
+
+    @property
+    def ratio(self) -> float:
+        if self.total_claims == 0:
+            return 1.0
+        return self.cited_claims / self.total_claims
+
+
+MIN_CLAIM_WORDS = 4
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_CALLOUT_RE = re.compile(r"^\[![\w-]+\][+-]?\s*")
+_CITATION_RE = re.compile(r"\[\[[^\]]+\]\]|https?://\S+|\[\^?\d+\]")
+
+
+def _sources_labels(lang: str | None) -> set[str]:
+    langs = {lang, "ru", "en"} if lang else {None, "ru", "en"}
+    labels: set[str] = set()
+    for code in langs:
+        raw = config.wiki_locale_labels(code)["sources_h2"]
+        labels.add(raw.lstrip("#").strip().casefold())
+    return labels
+
+
+def _claim_units(md: str, lang: str | None) -> list[str]:
+    text = _HTML_COMMENT_RE.sub("", strip_frontmatter(md or ""))
+    sources = _sources_labels(lang)
+    units: list[str] = []
+    current: list[str] = []
+    in_fence = False
+    skip_level = 0
+    in_bullet = False
+
+    def flush() -> None:
+        nonlocal in_bullet
+        in_bullet = False
+        if current:
+            units.append(" ".join(current))
+            current.clear()
+
+    for line in text.splitlines():
+        if _FENCE_RE.match(line):
+            flush()
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        heading = _HEADING_RE.match(line)
+        if heading:
+            flush()
+            level = len(heading.group(1))
+            if skip_level and level <= skip_level:
+                skip_level = 0
+            if not skip_level and heading.group(2).strip().casefold() in sources:
+                skip_level = level
+            continue
+        if skip_level:
+            continue
+        stripped = line.strip()
+        if not stripped or _TABLE_SEP_RE.match(line):
+            flush()
+            continue
+        if stripped.startswith(">"):
+            stripped = _CALLOUT_RE.sub("", stripped.lstrip("> ").strip())
+            if not stripped:
+                continue
+        bullet = _BULLET_RE.match(line)
+        if bullet:
+            flush()
+            current.append(bullet.group(1).strip())
+            in_bullet = True
+        else:
+            if in_bullet and line[:1] not in (" ", "\t"):
+                flush()
+            current.append(stripped)
+    flush()
+    return units
+
+
+def provenance_report(md: str, *, lang: str | None = None) -> Provenance:
+    claims = [u for u in _claim_units(md, lang) if len(u.replace("|", " ").split()) >= MIN_CLAIM_WORDS]
+    cited = sum(1 for c in claims if _CITATION_RE.search(c))
+    return Provenance(total_claims=len(claims), cited_claims=cited)
 
 
 def verify_wiki_markdown(kind: str, name: str, content: str, *, lang: str | None = None) -> list[str]:
