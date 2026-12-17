@@ -86,14 +86,12 @@ def test_pipeline_tools_and_steps_from_yaml() -> None:
     assert "todoread" in decide
 
     stage = config.pipeline_tools("curate_stage")
-    assert "web_search" in stage
-    assert "scrape_site" in stage
     assert "vault_rag" in stage
     assert "obsidian_put" not in stage
-    assert "duckdb_query" in stage
-    assert "jupyter_exec" in stage
-    assert config.pipeline_max_steps("curate_stage") == 32
-    assert config.pipeline_max_tokens("curate_stage") == 12288
+    assert "vault_delete_safe" not in stage
+    assert "todowrite" in stage
+    assert config.pipeline_max_steps("curate_stage") == 8
+    assert config.pipeline_max_tokens("curate_stage") == 8192
 
     for write_pipe in ("curate_write", "wiki_write", "thought_write"):
         tools = config.pipeline_tools(write_pipe)
@@ -113,6 +111,9 @@ def test_pipeline_tools_and_steps_from_yaml() -> None:
     assert "query" in (config.load_yaml_config().get("pipelines") or {})
     assert "duckdb_query" in config.pipeline_tools("hybrid_planner")
     assert "todowrite" in config.pipeline_tools("hybrid_planner")
+    assert "plan_write_" in config.pipeline_tools("hybrid_planner")
+    assert "plan_update_" in config.pipeline_tools("hybrid_planner")
+    assert "plan_read_" in config.pipeline_tools("hybrid_planner")
 
 
 def test_second_brain_config_override(tmp_path: Path, monkeypatch) -> None:
@@ -164,7 +165,7 @@ def test_example_yaml_exists() -> None:
     assert "curate_decide" in data["pipelines"]
     assert "curate_stage" in data["pipelines"]
     stage = data["pipelines"]["curate_stage"]
-    assert int(stage.get("max_steps") or 0) >= 16
+    assert int(stage.get("max_steps") or 0) >= 8
     write_tools = set(data["pipelines"]["wiki_write"].get("tools") or [])
     assert "web_search" not in write_tools
     assert "delegate_to_inkling" in write_tools

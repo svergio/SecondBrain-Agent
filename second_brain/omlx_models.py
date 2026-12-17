@@ -47,7 +47,7 @@ def _post_on_base(
     if key:
         headers["Authorization"] = f"Bearer {key}"
     if "ngrok" in base.lower():
-        headers["ngrok-skip-browser-warning"] = "true"
+        headers["ngrok-skip-browser-warning"] = "1"
     req = urllib.request.Request(url, data=b"{}", headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -94,7 +94,7 @@ def _get_on_root(
     if key:
         headers["Authorization"] = f"Bearer {key}"
     if "ngrok" in url.lower():
-        headers["ngrok-skip-browser-warning"] = "true"
+        headers["ngrok-skip-browser-warning"] = "1"
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -163,10 +163,11 @@ def list_available_models(
     base_url: str = "",
     api_key: str = "",
     timeout: float = 8.0,
-    retries: int = 4,
-    retry_sleep_sec: float = 1.5,
+    retries: int = 3,
+    retry_sleep_sec: float = 0.8,
 ) -> dict[str, Any]:
     """GET /v1/models — configured ids (does not load weights). Retries ngrok blips."""
+    import random
     import time
 
     v1 = config.normalize_api_base(base_url or config.api_base())
@@ -178,9 +179,9 @@ def list_available_models(
     if key:
         headers["Authorization"] = f"Bearer {key}"
     if "ngrok" in url.lower():
-        headers["ngrok-skip-browser-warning"] = "true"
+        headers["ngrok-skip-browser-warning"] = "1"
     last_err = "unknown"
-    attempts = max(1, int(retries))
+    attempts = max(1, min(3, int(retries)))
     for i in range(attempts):
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
@@ -196,7 +197,8 @@ def list_available_models(
         except Exception as exc:  # noqa: BLE001
             last_err = str(exc)
         if i + 1 < attempts:
-            time.sleep(max(0.2, float(retry_sleep_sec)))
+            base = max(0.2, float(retry_sleep_sec)) * (2**i)
+            time.sleep(base + random.uniform(0.0, 0.35))
     return {"ok": False, "error": last_err, "ids": [], "retries": attempts}
 
 def model_is_ready(
@@ -204,15 +206,16 @@ def model_is_ready(
     *,
     base_url: str = "",
     api_key: str = "",
-    retries: int = 4,
-    retry_sleep_sec: float = 1.5,
+    retries: int = 3,
+    retry_sleep_sec: float = 0.8,
 ) -> dict[str, Any]:
     """Check VRAM via GET /running with short retries (ngrok blips)."""
+    import random
     import time
 
     mid = (model_id or "").strip()
     last_running: dict[str, Any] = {}
-    attempts = max(1, int(retries))
+    attempts = max(1, min(3, int(retries)))
     for i in range(attempts):
         running = fetch_running_models(base_url=base_url, api_key=api_key)
         last_running = running
@@ -230,7 +233,8 @@ def model_is_ready(
                 "retries": i,
             }
         if i + 1 < attempts:
-            time.sleep(max(0.2, float(retry_sleep_sec)))
+            base = max(0.2, float(retry_sleep_sec)) * (2**i)
+            time.sleep(base + random.uniform(0.0, 0.35))
     return {"ok": False, "ready": False, "model": mid, "running": last_running, "retries": attempts}
 
 

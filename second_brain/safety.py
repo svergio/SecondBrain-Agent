@@ -69,11 +69,22 @@ def _planner_delete_raw_machine_ok() -> bool:
     }
 
 
+def _normalize_vault_rel(rel_path: str) -> str:
+    """Resolve .. and return vault-relative posix path; reject escapes."""
+    raw = (rel_path or "").replace("\\", "/").lstrip("/")
+    if not raw or raw.endswith("/"):
+        raise PermissionError("delete requires a file path")
+    vault = config.vault_root().resolve()
+    target = (vault / raw).resolve()
+    try:
+        return target.relative_to(vault).as_posix()
+    except ValueError as exc:
+        raise PermissionError(f"path outside vault: {rel_path}") from exc
+
+
 def assert_planner_vault_delete(rel_path: str) -> None:
     """Planner/curator delete: Raw noise/duplicates and allowlisted drafts only."""
-    norm = rel_path.replace("\\", "/").lstrip("/")
-    if not norm or norm.endswith("/"):
-        raise PermissionError("delete requires a file path")
+    norm = _normalize_vault_rel(rel_path)
     if is_protected_vault_rel(norm) and (
         any(
             norm == f or norm.startswith(f"{f}/") or f"/{f}/" in f"/{norm}/"
@@ -96,3 +107,28 @@ def assert_planner_vault_delete(rel_path: str) -> None:
         f"delete not allowlisted for planner: {rel_path} "
         f"(allowed prefixes: {', '.join(PLANNER_DELETE_PREFIXES)})"
     )
+
+
+def assert_family_note_rel(rel_path: str, *, allow_promotion: bool = False) -> str:
+    """Normalize and verify a vault-relative path is under a writable family root."""
+    norm = (rel_path or "").replace("\\", "/").lstrip("/")
+    if not norm or not norm.endswith(".md"):
+        raise PermissionError(f"family note must be a .md file: {rel_path}")
+    if is_protected_vault_rel(norm):
+        raise PermissionError(f"family note path is protected: {rel_path}")
+    if norm.startswith("Экспорты") or norm.startswith("Raw/") or norm.startswith("Wiki/"):
+        raise PermissionError(f"not a family note path: {rel_path}")
+    top = norm.split("/", 1)[0]
+    families = set(config.vault_families())
+    if allow_promotion:
+        families.add("Promotion")
+    if top not in families:
+        raise PermissionError(f"path not under vault family roots: {rel_path}")
+    if Path(norm).name.startswith("_"):
+        raise PermissionError(f"hub/index notes are not movable via family-review: {rel_path}")
+    return norm
+
+
+def assert_family_move_delete(rel_path: str) -> str:
+    """Allow deleting the source file after a successful family-review move (snapshot required upstream)."""
+    return assert_family_note_rel(rel_path, allow_promotion=False)

@@ -60,7 +60,9 @@
 | `SECOND_BRAIN_INCOMING_CONVERT` | `1` — автоконверт в начале curate/hybrid |
 | `INCOMING_PDF_USE_VLM` / `INCOMING_PDF_FORCE_VLM` | VLM-fallback для PDF |
 | `INCOMING_PDF_VISION_MIN_CHARS` | Порог «силы» текста на страницу |
-| `JEV_ENABLED` / `JEV_BASE_URL` / `JEV_API_KEY` | Опциональный гейт wiki |
+| `JEV_ENABLED` / `JEV_MODEL` / `JEV_MODE` | OpenJev-2 на llama-swap (`chat_completions` по умолчанию; `systemone` — legacy) |
+| `JEV_RERANK` / `jev.rerank_enabled` | Реранк vault_rag + фильтр SearXNG |
+| `JEV_BASE_URL` / `JEV_API_KEY` | Только для `JEV_MODE=systemone` |
 | `LOCAL_STT_MODEL` / `LOCAL_STT_LANG` / `LOCAL_STT_PROMPT` | Перекрытие YAML `models.stt` / `audio.*` |
 | `LOCAL_AUDIO_BASE_URL` / `LOCAL_AUDIO_API_KEY` | Отдельный endpoint для `/audio/transcriptions` |
 | `VAULT_RAG_VEC_INDEX` | `bruteforce` (default) \| `faiss_ivf` |

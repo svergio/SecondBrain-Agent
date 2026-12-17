@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import re
+from pathlib import Path
 from typing import Any
 
 FENCE_RE = re.compile(r"```md\s*\n(.*?)```", re.DOTALL)
@@ -96,6 +98,83 @@ def extract_sys_meta(raw: str) -> dict[str, str]:
         if key:
             meta[key] = val
     return meta
+
+
+_ISO_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+_COMPACT_TS_RE = re.compile(r"(?<!\d)(\d{4})(\d{2})(\d{2})T\d{6}Z?(?!\d)")
+_FILENAME_DATE_RE = re.compile(r"(?<!\d)(\d{4})[-_](\d{2})[-_](\d{2})(?!\d)")
+
+
+def _normalize_iso_date(raw: str) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    m = _ISO_DATE_RE.search(text)
+    if m:
+        candidate = m.group(1)
+        try:
+            dt.date.fromisoformat(candidate)
+            return candidate
+        except ValueError:
+            pass
+    compact = _COMPACT_TS_RE.search(text)
+    if not compact:
+        digits = re.sub(r"[^0-9TZ]", "", text.upper())
+        compact = _COMPACT_TS_RE.search(digits)
+    if compact:
+        try:
+            return dt.date(int(compact.group(1)), int(compact.group(2)), int(compact.group(3))).isoformat()
+        except ValueError:
+            return None
+    cleaned = text.replace("Z", "+0000")
+    for fmt, slice_n in (
+        ("%Y-%m-%dT%H:%M:%S%z", 24),
+        ("%Y-%m-%dT%H:%M:%S", 19),
+        ("%Y-%m-%d %H:%M:%S", 19),
+        ("%Y/%m/%d", 10),
+    ):
+        try:
+            return dt.datetime.strptime(cleaned[:slice_n], fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def extract_source_date(
+    *,
+    meta: dict[str, str] | None = None,
+    path: str | Path | None = None,
+    raw_text: str | None = None,
+) -> str | None:
+    """Resolve source_date: sys meta → filename → file mtime.
+
+    Priority: meta chat_mtime / exported → date in filename → path.stat().st_mtime.
+    """
+    info = dict(meta or {})
+    if raw_text and not info:
+        info = extract_sys_meta(raw_text)
+    for key in ("chat_mtime", "exported", "source_date", "created"):
+        val = info.get(key) or ""
+        iso = _normalize_iso_date(val)
+        if iso:
+            return iso
+
+    p: Path | None = Path(path) if path else None
+    if p is not None:
+        name = p.name
+        for rx in (_FILENAME_DATE_RE, _COMPACT_TS_RE):
+            m = rx.search(name)
+            if m:
+                try:
+                    return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+                except ValueError:
+                    pass
+        try:
+            if p.is_file():
+                return dt.datetime.fromtimestamp(p.stat().st_mtime, tz=dt.timezone.utc).date().isoformat()
+        except OSError:
+            pass
+    return None
 
 
 def rebuild_export_markdown(meta: dict[str, str], turns: list[dict[str, Any]]) -> str:

@@ -12,23 +12,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .. import config
 from ..gpu_lock import acquire_gpu
 from ..obsidian_format import ensure_frontmatter, strip_frontmatter
 from ..safety import assert_obsidian_writable
 from ..tools import tool_obsidian_put
-
-FAMILIES = (
-    "Ideas",
-    "Creative",
-    "Startups",
-    "AI",
-    "Work-Dev",
-    "Pet-Projects",
-    "Homelab",
-    "Roleplay",
-    "Life",
-    "Entertainment",
-)
 
 TITLE_RE = re.compile(r"^#\s+(.+)$", re.M)
 BLOCK_RE = re.compile(
@@ -91,7 +79,7 @@ def _normalize_rel(rel: str) -> str:
 def _assert_family_source(rel: str) -> None:
     if rel.startswith("Важно/") or rel.startswith("Promotion/"):
         raise PermissionError("promote source must be a family note, not Важно/ or already Promotion/")
-    if not any(rel.startswith(f"{f}/") for f in FAMILIES):
+    if not any(rel.startswith(f"{f}/") for f in config.vault_families()):
         raise PermissionError(f"promote source must be under family roots: {rel}")
 
 
@@ -171,16 +159,26 @@ def _read_queue(vault: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def _write_queue(vault: Path, body: str) -> None:
+def _write_queue(vault: Path, body: str, *, locked: bool = False) -> None:
     import os
+
+    from ..file_lock import flock_exclusive
 
     rel = "Promotion/_queue.md"
     text = body if body.endswith("\n") else body + "\n"
     assert_obsidian_writable(rel)
     prev = os.environ.get("SECOND_BRAIN_VAULT")
     os.environ["SECOND_BRAIN_VAULT"] = str(vault)
-    try:
+
+    def _put() -> None:
         tool_obsidian_put(rel, text)
+
+    try:
+        if locked:
+            _put()
+        else:
+            with flock_exclusive(queue_path(vault)):
+                _put()
     finally:
         if prev is not None:
             os.environ["SECOND_BRAIN_VAULT"] = prev
@@ -188,12 +186,12 @@ def _write_queue(vault: Path, body: str) -> None:
             os.environ.pop("SECOND_BRAIN_VAULT", None)
 
 
-def _ensure_queue_skeleton(vault: Path) -> str:
+def _ensure_queue_skeleton(vault: Path, *, locked: bool = False) -> str:
     body = _read_queue(vault)
     if body.strip():
         if "## Open" not in body:
             body = body.rstrip() + "\n\n## Open\n"
-            _write_queue(vault, body)
+            _write_queue(vault, body, locked=locked)
         return body
     skeleton = """# Promotion queue
 
@@ -211,7 +209,7 @@ Staging для promote / contradict / refactor. Агенты дописываю�
 
 ## Open
 """
-    _write_queue(vault, skeleton)
+    _write_queue(vault, skeleton, locked=locked)
     return skeleton
 
 
@@ -289,32 +287,40 @@ def run_promote_enqueue(
 ) -> dict[str, Any]:
     """Append a kind:promote queued block. Does not promote."""
     rel = _normalize_rel(rel)
+    if "/" not in rel:
+        logging.info(
+            "promote-enqueue skip %s: need Family/note.md, not a bare folder name",
+            rel,
+        )
+        return {"ok": False, "enqueued": False, "reason": "bare_folder_not_note", "source": rel}
     _assert_family_source(rel)
     src = vault / rel
     if not src.is_file():
+        logging.info("promote-enqueue FileNotFound: %s", rel)
         raise FileNotFoundError(rel)
     body_src = src.read_text(encoding="utf-8", errors="replace")
     m = TITLE_RE.search(body_src)
     note_title = (title or (m.group(1) if m else Path(rel).stem)).strip()
-    # de-dupe: already queued same source
-    body = _ensure_queue_skeleton(vault)
-    for item in parse_promote_queued(body):
-        if item["source"] == rel:
-            return {"ok": True, "enqueued": False, "reason": "already_queued", "source": rel}
-    day = now_utc()[:10]
-    block = (
-        f"## {day} — promote — {note_title}\n"
-        f"- kind: promote\n"
-        f"- source: `{rel}`\n"
-        f"- reason: {reason}\n"
-        f"- status: queued\n"
-    )
-    if "## Open" in body:
-        # append after ## Open header content (end of file is fine)
-        new_body = body.rstrip() + "\n\n" + block + "\n"
-    else:
-        new_body = body.rstrip() + "\n\n## Open\n\n" + block + "\n"
-    _write_queue(vault, new_body)
+    from ..file_lock import flock_exclusive
+
+    with flock_exclusive(queue_path(vault)):
+        body = _ensure_queue_skeleton(vault, locked=True)
+        for item in parse_promote_queued(body):
+            if item["source"] == rel:
+                return {"ok": True, "enqueued": False, "reason": "already_queued", "source": rel}
+        day = now_utc()[:10]
+        block = (
+            f"## {day} — promote — {note_title}\n"
+            f"- kind: promote\n"
+            f"- source: `{rel}`\n"
+            f"- reason: {reason}\n"
+            f"- status: queued\n"
+        )
+        if "## Open" in body:
+            new_body = body.rstrip() + "\n\n" + block + "\n"
+        else:
+            new_body = body.rstrip() + "\n\n## Open\n\n" + block + "\n"
+        _write_queue(vault, new_body, locked=True)
     logging.info("promote-enqueue %s", rel)
     return {"ok": True, "enqueued": True, "source": rel, "title": note_title}
 
@@ -327,44 +333,47 @@ def run_promote_queued(
     only_sources: list[str] | None = None,
 ) -> dict[str, Any]:
     """Drain only kind:promote + status:queued. Never touch contradict/graph-lint."""
-    body = _read_queue(vault)
-    if not body.strip():
-        return {"ok": True, "promoted": 0, "skipped": 0, "items": []}
-    candidates = parse_promote_queued(body)
-    if only_sources:
-        want = {_normalize_rel(s) for s in only_sources if (s or "").strip()}
-        candidates = [c for c in candidates if c["source"] in want]
-    candidates = candidates[: max(0, max_items)]
-    results: list[dict[str, Any]] = []
-    promoted = skipped = 0
-    # Apply status updates from end to start so offsets stay valid
-    new_body = body
-    for item in reversed(candidates):
-        source = item["source"]
-        try:
-            out = run_promote(vault, source, force=force)
-        except Exception as exc:  # noqa: BLE001
-            out = {"ok": False, "error": str(exc), "rel": source}
-        if out.get("ok"):
-            status = "done"
-            reason = ""
-            promoted += 1
-        else:
-            status = "skipped"
-            reason = ",".join(out.get("problems") or []) or str(out.get("error") or "failed")
-            skipped += 1
-        updated_block = _set_block_status(item["full"], status, reason=reason)
-        new_body = new_body[: item["start"]] + updated_block + new_body[item["end"] :]
-        results.append({"source": source, "status": status, "result": out})
-    if candidates:
-        _write_queue(vault, new_body)
-    # results chronological
-    results.reverse()
-    logging.info("promote-queued promoted=%s skipped=%s", promoted, skipped)
-    return {
-        "ok": True,
-        "promoted": promoted,
-        "skipped": skipped,
-        "considered": len(candidates),
-        "items": results,
-    }
+    from ..file_lock import flock_exclusive
+
+    with flock_exclusive(queue_path(vault)):
+        body = _read_queue(vault)
+        if not body.strip():
+            return {"ok": True, "promoted": 0, "skipped": 0, "items": []}
+        candidates = parse_promote_queued(body)
+        if only_sources:
+            want = {_normalize_rel(s) for s in only_sources if (s or "").strip()}
+            candidates = [c for c in candidates if c["source"] in want]
+        candidates = candidates[: max(0, max_items)]
+        results: list[dict[str, Any]] = []
+        promoted = skipped = 0
+        # Apply status updates from end to start so offsets stay valid
+        new_body = body
+        for item in reversed(candidates):
+            source = item["source"]
+            try:
+                out = run_promote(vault, source, force=force)
+            except Exception as exc:  # noqa: BLE001
+                out = {"ok": False, "error": str(exc), "rel": source}
+            if out.get("ok"):
+                status = "done"
+                reason = ""
+                promoted += 1
+            else:
+                status = "skipped"
+                reason = ",".join(out.get("problems") or []) or str(out.get("error") or "failed")
+                skipped += 1
+            updated_block = _set_block_status(item["full"], status, reason=reason)
+            new_body = new_body[: item["start"]] + updated_block + new_body[item["end"] :]
+            results.append({"source": source, "status": status, "result": out})
+        if candidates:
+            _write_queue(vault, new_body, locked=True)
+        # results chronological
+        results.reverse()
+        logging.info("promote-queued promoted=%s skipped=%s", promoted, skipped)
+        return {
+            "ok": promoted > 0 if candidates else True,
+            "promoted": promoted,
+            "skipped": skipped,
+            "considered": len(candidates),
+            "items": results,
+        }

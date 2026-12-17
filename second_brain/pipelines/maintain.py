@@ -61,22 +61,15 @@ def _delete_vault_note(vault: Path, rel: str) -> None:
 
     _with_vault_env(vault, _run)
 
-FAMILY_ROOTS = (
-    "Ideas",
-    "Creative",
-    "Startups",
-    "AI",
-    "Work-Dev",
-    "Pet-Projects",
-    "Homelab",
-    "Roleplay",
-    "Life",
-    "Entertainment",
-    "Wiki",
-    "Promotion",
-)
-
 TITLE_RE = re.compile(r"^#\s+(.+)$", re.M)
+
+
+def _family_roots() -> tuple[str, ...]:
+    roots = list(config.vault_families())
+    for extra in ("Wiki", "Promotion"):
+        if extra not in roots:
+            roots.append(extra)
+    return tuple(roots)
 
 
 def now_utc() -> str:
@@ -95,7 +88,7 @@ def reviews_dir(vault: Path) -> Path:
 
 def _iter_knowledge_md(vault: Path) -> list[Path]:
     out: list[Path] = []
-    for root_name in FAMILY_ROOTS:
+    for root_name in _family_roots():
         root = vault / root_name
         if not root.is_dir():
             continue

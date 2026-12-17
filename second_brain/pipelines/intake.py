@@ -2,19 +2,32 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import inspect
 import json
 import logging
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .. import config
 from ..harness import run_agent_loop
 from ..jev_judge import judge_intake_route
 from ..tools import tool_obsidian_get, tool_obsidian_put, tool_vault_rag
 
-# Module-level snapshot; prefer config.vault_families() for live YAML values.
+
+def _compat_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    params = inspect.signature(fn).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    return fn(*args, **{k: v for k, v in kwargs.items() if k in params})
+
+
+def live_families() -> list[str]:
+    return list(config.vault_families())
+
+
+# Backward-compatible snapshot for older imports.
 FAMILIES = list(config.DEFAULT_VAULT_FAMILIES)
 
 
@@ -160,39 +173,33 @@ def note_exists(rel: str) -> bool:
 
 
 def _guess_family_from_answer(answer: str) -> str | None:
-    for fam in FAMILIES:
+    for fam in live_families():
         if re.search(rf"\b{re.escape(fam)}\b", answer or ""):
             return fam
     return None
 
 
-_PATH_ROOTS = (
-    "Ideas",
-    "Creative",
-    "Startups",
-    "AI",
-    "Work-Dev",
-    "Pet-Projects",
-    "Homelab",
-    "Roleplay",
-    "Life",
-    "Entertainment",
+_EXTRA_PATH_ROOTS = (
     "Raw/_machine/reviews",
     "Raw/_machine/failures",
 )
-_PATH_ROOTS_RE = "|".join(re.escape(r) for r in _PATH_ROOTS)
-# Allow spaces / unicode dashes in titles; stop at newline or backtick.
-_PATH_RE = re.compile(
-    rf"(?:PATH\s*[:=]\s*`?)?((?:{_PATH_ROOTS_RE})/[^\n`]+?\.md)`?",
-    re.I,
-)
+
+
+def _path_re() -> re.Pattern[str]:
+    roots = [*live_families(), *_EXTRA_PATH_ROOTS]
+    roots_re = "|".join(re.escape(r) for r in roots)
+    return re.compile(
+        rf"(?:PATH\s*[:=]\s*`?)?((?:{roots_re})/[^\n`]+?\.md)`?",
+        re.I,
+    )
 
 
 def _guess_path_from_answer(answer: str) -> str | None:
-    m = _PATH_RE.search(answer or "")
-    if not m:
+    matches = list(_path_re().finditer(answer or ""))
+    if not matches:
         return None
-    return m.group(1).strip().strip("`").strip()
+    # Prefer last PATH: line so earlier mentions of existing notes do not hijack.
+    return matches[-1].group(1).strip().strip("`").strip()
 
 
 def _guess_path_from_trace(trace: list[dict[str, Any]] | None) -> str | None:
@@ -260,10 +267,14 @@ source_rel={rel}
 sha1={digest}
 
 PREFETCHED_VAULT_RAG:
+<data source="vault_rag">
 {rag_hits}
+</data>
 
 CONTENT:
+<data source="{rel}">
 {excerpt}
+</data>
 
 If the note is noisy/low-confidence — should_write=false and write a review to
 Raw/_machine/reviews/{slugify_title(path.stem)}.md via obsidian_put.
@@ -307,10 +318,11 @@ End with family and PATH lines.
                     continue
 
                 suggested = pre.get("suggested_family") if not pre.get("disabled") else None
-                if suggested and suggested in FAMILIES:
+                if suggested and suggested in live_families():
                     task += f"\n\nJEV_HINT_FAMILY={suggested}\n"
 
-                result = run_agent_loop(
+                result = _compat_call(
+                    run_agent_loop,
                     task=task,
                     model=model,
                     max_steps=step_budget,
@@ -318,6 +330,8 @@ End with family and PATH lines.
                     system_prompt=system,
                     agent_name="intake",
                     include_tools=set(_intake_tools()),
+                    max_written_notes=1,
+                    thinking=True,
                 )
                 answer = result.get("answer") or ""
                 out_path = _guess_path_from_answer(answer) or _guess_path_from_trace(

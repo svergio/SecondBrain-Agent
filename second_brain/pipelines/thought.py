@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import datetime as dt
 
@@ -23,7 +24,7 @@ from ..skills import WRITE_PRELOAD_DEFAULT, with_skills
 from ..thought_parse import URL_RE, parse_export
 from ..thought_schema import is_full_thought, is_thin_intake, verify_thought_markdown
 from ..tools import tool_obsidian_put, tool_obsidian_search, tool_vault_rag
-from .intake import FAMILIES, load_state as load_intake_state
+from .intake import live_families, load_state as load_intake_state
 from .intake import sha1_text, slugify_title
 
 WIKI_DIRS = ("Technologies", "Terms", "Concepts")
@@ -32,26 +33,34 @@ def _thought_write_tools() -> frozenset[str]:
     return config.pipeline_tools("thought_write")
 
 
+def _compat_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    params = inspect.signature(fn).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    return fn(*args, **{k: v for k, v in kwargs.items() if k in params})
+
+
 THOUGHT_WRITE_TOOLS = _thought_write_tools()
 
 # Raw taxonomy folder (under Raw/) → family note root
+# Raw taxonomy folder (under Raw/) → preferred family note root (resolved against live vault_families).
 RAW_FOLDER_TO_FAMILY: dict[str, str] = {
-    "AI": "AI",
-    "Data": "Work-Dev",
-    "Career": "Work-Dev",
-    "Dev": "Work-Dev",
+    "AI": "AI-Lab",
+    "Data": "Работа-DWH",
+    "Career": "Карьера-и-Переписка",
+    "Dev": "Проекты-и-код",
     "Homelab": "Homelab",
     "Games": "Entertainment",
     "Media": "Entertainment",
     "Writing": "Creative",
-    "Business": "Startups",
+    "Business": "Проекты-и-код",
     "Life": "Life",
     "Food": "Life",
     "Shopping": "Life",
     "Finance": "Life",
-    "Health": "Life",
+    "Health": "Здоровье-и-Фарма",
     "Society": "Life",
-    "Security": "Life",
+    "Security": "Сеть-и-VPN",
     "Unsorted": "Life",
     "Queues": "Life",
 }
@@ -109,9 +118,14 @@ def _family_from_rel(rel: str) -> str | None:
     if len(parts) < 2 or parts[0] != "Raw":
         return None
     folder = parts[1]
-    if folder in FAMILIES:
+    live = list(live_families())
+    live_cf = {f.casefold(): f for f in live}
+    if folder in live:
         return folder
-    return RAW_FOLDER_TO_FAMILY.get(folder)
+    mapped = RAW_FOLDER_TO_FAMILY.get(folder)
+    if not mapped:
+        return None
+    return live_cf.get(mapped.casefold()) or (mapped if mapped in live else None)
 
 
 def _resolve_export_source(vault: Path, rel: str) -> str | None:
@@ -129,7 +143,7 @@ def _export_cite(text: str, turns: list[Any]) -> bool:
 
 
 def _suggested_target(family: str | None, intake: dict[str, Any], rel: str) -> str | None:
-    if not family or family not in FAMILIES:
+    if not family or family not in live_families():
         return None
     title = str(intake.get("title") or "").strip()
     if not title:
@@ -303,7 +317,7 @@ def prepare_one(vault: Path, rel: str) -> dict[str, Any]:
     text = path.read_text(encoding="utf-8", errors="replace")
     parsed = parse_export(text)
     intake = load_intake_state(vault).get("items", {}).get(rel) or {}
-    family = intake.get("family") if intake.get("family") in FAMILIES else _family_from_rel(rel)
+    family = intake.get("family") if intake.get("family") in live_families() else _family_from_rel(rel)
     artifact = _usable_artifact(intake.get("artifact"))
     existing_text = ""
     target_mode = "create"
@@ -539,7 +553,7 @@ def apply_one(
     if not dest:
         raise ValueError("destination path is required when intake has no family note")
     assert_obsidian_writable(dest)
-    if not dest.startswith(tuple(f"{fam}/" for fam in FAMILIES)):
+    if not dest.startswith(tuple(f"{fam}/" for fam in live_families())):
         raise PermissionError(f"thought destination must be a family note: {dest}")
     draft = draft_path.read_text(encoding="utf-8")
     required = list(dossier.get("required_links") or [])
@@ -697,6 +711,9 @@ def draft_thought_llm(
         "code_blocks": compact_codes,
     }
     headings = config.thought_headings_block()
+    h2, h3 = config.required_thought_headings()
+    req_headings = [*h2, *h3]
+    target_path = str(dossier.get("target_path") or "")
     user = f"""\
 Assemble the full thought document.
 
@@ -724,7 +741,8 @@ Return ONLY document markdown (no fences), with required headings exactly:
     else:
         tools.discard("delegate_to_inkling")
     try:
-        loop_res = run_agent_loop(
+        loop_res = _compat_call(
+            run_agent_loop,
             user,
             model=model,
             max_steps=config.pipeline_max_steps("thought_write", default=4),
@@ -733,10 +751,16 @@ Return ONLY document markdown (no fences), with required headings exactly:
             include_tools=tools,
             agent_name="thought-write",
             session_id=sid,
-            enable_history=True,
+            enable_history=False,
             enable_grounding=True,
             enable_delegate=want_delegate,
             broker=broker if want_delegate else None,
+            target_note=target_path,
+            allowed_write_paths={target_path} if target_path else None,
+            max_written_notes=1,
+            required_headings=req_headings,
+            max_continuations=2,
+            thinking=True,
         )
         if loop_res.get("ok"):
             content = str(loop_res.get("answer") or "").strip()
@@ -747,7 +771,7 @@ Return ONLY document markdown (no fences), with required headings exactly:
             model,
             temperature=0.2,
             max_tokens=max_tokens,
-            timeout=config.provider_timeout_sec(),
+            timeout=config.pipeline_timeout_sec("thought_write"),
             max_retries=1,
         )
         resp = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
