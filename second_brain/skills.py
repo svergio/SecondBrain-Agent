@@ -10,17 +10,53 @@ _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 _NAME_RE = re.compile(r"(?m)^name:\s*[\"']?([^\"'\n]+)[\"']?\s*$")
 _DESC_RE = re.compile(r"(?m)^description:\s*[\"']?(.+?)[\"']?\s*$")
 
-WRITE_PRELOAD_DEFAULT = ("obsidian-markdown",)
-HUBS_PRELOAD = ("obsidian-bases", "json-canvas")
+# Obsidian Second Brain only — never Jupyter/DuckDB/Telegram/coding packs.
+SECOND_BRAIN_SKILLS_ALLOWLIST = frozenset(
+    {
+        "agent-tool-discipline",
+        "pstack-principles",
+        "pstack-clean-code",
+        "second-brain-pkm",
+        "epistemic-temporal-memory",
+        "obsidian-markdown",
+        "obsidian-bases",
+        "json-canvas",
+    }
+)
+
+SkillRef = str | tuple[str, str] | list[str]
+
+WRITE_PRELOAD_DEFAULT: tuple[SkillRef, ...] = (
+    "obsidian-markdown",
+    "pstack-clean-code",
+    "epistemic-temporal-memory",
+    "second-brain-pkm",
+)
+PLANNER_PRELOAD_DEFAULT: tuple[SkillRef, ...] = (
+    "agent-tool-discipline",
+    "pstack-principles",
+    "epistemic-temporal-memory",
+    "second-brain-pkm",
+)
+DECIDE_PRELOAD_DEFAULT: tuple[SkillRef, ...] = (
+    "agent-tool-discipline",
+    "pstack-principles",
+    "second-brain-pkm",
+)
+SUBAGENT_PRELOAD_DEFAULT: tuple[SkillRef, ...] = (
+    "agent-tool-discipline",
+    "pstack-principles",
+)
+HUBS_PRELOAD: tuple[SkillRef, ...] = ("obsidian-bases", "json-canvas")
 
 
 def skills_root() -> Path:
     override = config.env("SECOND_BRAIN_SKILLS_ROOT", "")
     if override:
         return Path(override).expanduser().resolve()
-    # Standalone SecondBrain-Agent: <repo>/.agents/skills
-    # Nested under BibLLMsteak/local-llm-agent/tools: BibLLMsteak/.agents/skills
+    # In-package first (standalone clone + nested BibLLMsteak host).
     candidates = [
+        (config.PACKAGE_ROOT / ".agents" / "skills").resolve(),
         (config.REPO_ROOT / ".agents" / "skills").resolve(),
         (config.REPO_ROOT.parent / ".agents" / "skills").resolve(),
     ]
@@ -40,7 +76,6 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     nm = _NAME_RE.search(block)
     if nm:
         meta["name"] = nm.group(1).strip()
-    # description may be multi-line YAML folded; take first line after key if simple
     for line in block.splitlines():
         if line.startswith("description:"):
             raw = line.split(":", 1)[1].strip().strip("\"'")
@@ -58,6 +93,8 @@ def discover_skills() -> list[dict[str, Any]]:
         text = skill_md.read_text(encoding="utf-8", errors="replace")
         meta, _ = _parse_frontmatter(text)
         name = meta.get("name") or skill_md.parent.name
+        if name not in SECOND_BRAIN_SKILLS_ALLOWLIST:
+            continue
         out.append(
             {
                 "name": name,
@@ -73,7 +110,9 @@ def _skill_dir(name: str) -> Path | None:
     root = skills_root()
     direct = root / name
     if (direct / "SKILL.md").is_file():
-        return direct
+        if name in SECOND_BRAIN_SKILLS_ALLOWLIST:
+            return direct
+        return None
     for info in discover_skills():
         if info["name"] == name:
             return Path(info["dir"])
@@ -91,12 +130,13 @@ def load_skill(name: str, *, ref: str = "", max_chars: int = 24_000) -> str:
     skill_name = (name or "").strip()
     if not skill_name:
         raise ValueError("skill name required")
+    if skill_name not in SECOND_BRAIN_SKILLS_ALLOWLIST:
+        raise FileNotFoundError(f"skill not in SecondBrain allowlist: {skill_name}")
     d = _skill_dir(skill_name)
     if d is None:
         raise FileNotFoundError(f"skill not found: {skill_name}")
     ref_name = (ref or "").strip().lstrip("./")
     if ref_name:
-        # only under references/ or skill dir basename
         candidates = [
             d / "references" / ref_name,
             d / ref_name,
@@ -104,7 +144,6 @@ def load_skill(name: str, *, ref: str = "", max_chars: int = 24_000) -> str:
         path = next((p for p in candidates if p.is_file()), None)
         if path is None:
             raise FileNotFoundError(f"skill ref not found: {skill_name}/{ref_name}")
-        # path traversal guard
         try:
             path.resolve().relative_to(d.resolve())
         except ValueError as exc:
@@ -142,15 +181,31 @@ def skills_catalog_block(names: list[str] | None = None) -> str:
     return "\n".join(lines)
 
 
-def with_skills(system: str, names: list[str] | tuple[str, ...], *, max_chars: int = 12_000) -> str:
+def _normalize_skill_item(item: Any) -> tuple[str, str]:
+    if isinstance(item, (tuple, list)) and item:
+        name = str(item[0]).strip()
+        ref = str(item[1]).strip() if len(item) > 1 else ""
+        return name, ref
+    return str(item).strip(), ""
+
+
+def with_skills(
+    system: str,
+    names: list[Any] | tuple[Any, ...],
+    *,
+    max_chars: int = 12_000,
+) -> str:
     base = (system or "").rstrip()
     chunks: list[str] = []
     remaining = max_chars
-    for name in names:
+    for item in names:
         if remaining <= 200:
             break
+        name, ref = _normalize_skill_item(item)
+        if not name or name not in SECOND_BRAIN_SKILLS_ALLOWLIST:
+            continue
         try:
-            body = load_skill(name, max_chars=remaining)
+            body = load_skill(name, ref=ref, max_chars=remaining)
         except (FileNotFoundError, ValueError, PermissionError):
             continue
         chunks.append(body)
@@ -163,7 +218,7 @@ def with_skills(system: str, names: list[str] | tuple[str, ...], *, max_chars: i
 def tool_list_skills() -> str:
     skills = list_skills()
     if not skills:
-        return "(no skills under .agents/skills)"
+        return "(no skills under second_brain/.agents/skills)"
     lines = [f"{s['name']}\t{s.get('description') or ''}" for s in skills]
     return "\n".join(lines)
 

@@ -6,9 +6,12 @@ import re
 from typing import Any
 
 from . import config
-from .obsidian_format import parse_wikilink, strip_frontmatter
+from .obsidian_format import FRONTMATTER_RE, parse_wikilink, strip_frontmatter
 from .thought_parse import URL_RE
 from .wiki_junk import JUNK_WIKI_EXACT, JUNK_WIKI_LEAVES, is_junk_wiki_path
+
+# >=40 chars so verify_thought_markdown does not emit thin:## …
+_SECTION_PLACEHOLDER = "(черновик секции — заполнить содержанием из исходного Raw.)"
 
 
 def _thought_headings(lang: str | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -33,13 +36,19 @@ PROMPT_LEAK_MARKERS: tuple[str, ...] = (
     "Ответ сразу. Если чат не сошёлся",
     "если досье говорит keep-existing",
     "документ нужен только как черновик для проверки",
+    "Do NOT copy this instruction text",
+    "exhaustive, unabridged",
+    "Final answer: ONLY the markdown",
+    "You are the MoE synthesis author",
+    "Text inside <data>",
+    "ZERO artificial numeric caps",
 )
 
 PLACEHOLDER_H1_RE = re.compile(r"^#\s*Смысловый заголовок\s*$", re.MULTILINE | re.IGNORECASE)
 EMPTY_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*\)")
 WIKI_LINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
-# Family / wiki roots that count as real vault paths.
+# Legacy English prefixes kept as soft allowlist; prefer config.vault_families() at runtime.
 _GOOD_WIKI_PREFIXES: tuple[str, ...] = (
     "Wiki/",
     "AI/",
@@ -56,6 +65,7 @@ _GOOD_WIKI_PREFIXES: tuple[str, ...] = (
     "Life/",
     "Ideas/",
     "Pet-Projects/",
+    "Promotion/",
 )
 
 _JUNK_WIKI_EXACT = JUNK_WIKI_EXACT
@@ -88,6 +98,11 @@ def _wiki_target_stem(raw: str) -> str:
     return target.replace("\\", "/")
 
 
+def _family_wiki_prefixes() -> tuple[str, ...]:
+    dyn = tuple(f"{fam}/" for fam in config.vault_families() if fam)
+    return tuple(dict.fromkeys([*dyn, *_GOOD_WIKI_PREFIXES, "Wiki/"]))
+
+
 def is_junk_wiki_link(raw: str) -> bool:
     """True for invented/bare wiki links that are not real vault paths."""
     stem = _wiki_target_stem(raw)
@@ -99,7 +114,8 @@ def is_junk_wiki_link(raw: str) -> bool:
     # Raw hub links and machine paths must never land in finished thoughts.
     if low.startswith("raw/") or "/_machine/" in f"/{low}/" or low.startswith("важно/"):
         return True
-    if any(stem.startswith(p) or low.startswith(p.lower()) for p in _GOOD_WIKI_PREFIXES):
+    prefixes = _family_wiki_prefixes()
+    if any(stem.startswith(p) or low.startswith(p.lower()) for p in prefixes):
         # Still junk: one-letter / tiny Wiki/Terms/T-style noise under Wiki/
         leaf = stem.rsplit("/", 1)[-1]
         leaf_low = leaf.lower().removesuffix(".md").strip()
@@ -130,6 +146,60 @@ def prompt_leak_hits(text: str) -> list[str]:
             continue
         hits.append(f"prompt_leak:{marker[:48]}")
     return hits
+
+
+def ensure_thought_scaffold(text: str, *, title: str = "", lang: str | None = None) -> str:
+    """Idempotent: ensure H1 + required H2/H3 with non-thin placeholders."""
+    raw = (text or "").lstrip("\ufeff")
+    fm = ""
+    body = raw
+    m = FRONTMATTER_RE.match(raw)
+    if m:
+        fm = raw[: m.end()]
+        body = raw[m.end() :].lstrip("\n")
+
+    h2, h3 = _thought_headings(lang)
+    labels = config.thought_locale_labels(lang)
+    title_clean = (title or "").strip() or "Заметка"
+    if title_clean.casefold() == "смысловый заголовок":
+        title_clean = "Заметка"
+
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    first = lines[0] if lines else ""
+    has_h1 = bool(re.match(r"^#\s+\S", first)) and not first.startswith("##")
+    if not has_h1:
+        body = f"# {title_clean}\n\n{body.lstrip()}"
+
+    for heading in h2:
+        line_set = {ln.strip() for ln in body.splitlines() if ln.strip()}
+        if heading not in line_set:
+            body = body.rstrip() + f"\n\n{heading}\n\n{_SECTION_PLACEHOLDER}\n"
+            continue
+        if len(_section(body, heading)) >= 40:
+            continue
+        pat = re.compile(rf"(^{re.escape(heading)}\s*\n)", re.MULTILINE)
+        body, n = pat.subn(rf"\1\n{_SECTION_PLACEHOLDER}\n", body, count=1)
+        if n == 0:
+            body = body.rstrip() + f"\n\n{heading}\n\n{_SECTION_PLACEHOLDER}\n"
+
+    sources_h2 = labels["sources_h2"]
+    sources = _section(body, sources_h2)
+    body_lines = {ln.strip() for ln in body.splitlines() if ln.strip()}
+    sources_lines = {ln.strip() for ln in sources.splitlines() if ln.strip()}
+    missing_h3 = [h for h in h3 if h not in sources_lines and h not in body_lines]
+    if missing_h3:
+        block = "\n".join(f"{h}\n\n{_SECTION_PLACEHOLDER}\n" for h in missing_h3)
+        if sources_h2 in body_lines:
+            # Append under Источники before next sibling H2 (none after last).
+            pat = re.compile(rf"(^{re.escape(sources_h2)}\s*\n)", re.MULTILINE)
+            body, n = pat.subn(rf"\1\n{block}", body, count=1)
+            if n == 0:
+                body = body.rstrip() + f"\n\n{sources_h2}\n\n{block}"
+        else:
+            body = body.rstrip() + f"\n\n{sources_h2}\n\n{block}"
+
+    out = ((fm + ("\n" if fm and not fm.endswith("\n") else "")) + body.lstrip("\n")).rstrip() + "\n"
+    return out
 
 
 def verify_thought_markdown(

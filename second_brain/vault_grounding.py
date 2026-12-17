@@ -6,54 +6,60 @@ from typing import Any
 
 from . import config
 
-_FAMILIES = (
-    "Ideas",
-    "Creative",
-    "Startups",
-    "AI",
-    "Work-Dev",
-    "Pet-Projects",
-    "Homelab",
-    "Roleplay",
-    "Life",
-    "Entertainment",
-)
 
-_FAMILY_ALIASES = {
-    "homelab": "Homelab",
-    "хоумлаб": "Homelab",
-    "home lab": "Homelab",
-    "work-dev": "Work-Dev",
-    "workdev": "Work-Dev",
-    "работа": "Work-Dev",
-    "pet": "Pet-Projects",
-    "pet-projects": "Pet-Projects",
-    "ideas": "Ideas",
-    "идеи": "Ideas",
-    "wiki": "Wiki",
-    "ai": "AI",
-    "life": "Life",
-    "жизнь": "Life",
-    "startups": "Startups",
-    "creative": "Creative",
-    "roleplay": "Roleplay",
-    "entertainment": "Entertainment",
+def _families() -> tuple[str, ...]:
+    return tuple(config.vault_families())
+
+
+# Alias → preferred live family names (resolved only if present in vault_families()).
+_FAMILY_ALIASES: dict[str, tuple[str, ...]] = {
+    "homelab": ("Homelab", "Homelab-и-GPU"),
+    "хоумлаб": ("Homelab", "Homelab-и-GPU"),
+    "home lab": ("Homelab", "Homelab-и-GPU"),
+    "work-dev": ("Work-Dev", "Работа-DWH"),
+    "workdev": ("Work-Dev", "Работа-DWH"),
+    "работа": ("Работа-DWH", "Work-Dev"),
+    "dwh": ("Работа-DWH", "Work-Dev"),
+    "pet": ("Pet-Projects", "Проекты-и-код"),
+    "pet-projects": ("Pet-Projects", "Проекты-и-код"),
+    "ideas": ("Ideas",),
+    "идеи": ("Ideas",),
+    "wiki": ("Wiki",),
+    "ai-lab": ("AI-Lab", "AI-Агенты-и-MCP"),
+    "ai lab": ("AI-Lab", "AI-Агенты-и-MCP"),
+    "life": ("Life", "Здоровье-и-Фарма"),
+    "жизнь": ("Life", "Здоровье-и-Фарма"),
+    "creative": ("Creative",),
+    "roleplay": ("Roleplay",),
+    "entertainment": ("Entertainment",),
 }
 
 
 def guess_families(task: str, *, limit: int = 2) -> list[str]:
     text = (task or "").casefold()
+    live = list(_families())
+    live_cf = {f.casefold(): f for f in live}
     found: list[str] = []
-    for fam in _FAMILIES:
-        if fam.casefold() in text and fam not in found:
-            found.append(fam)
+
+    def _add(name: str) -> None:
+        if not name or name == "Wiki" or name in found:
+            return
+        resolved = live_cf.get(name.casefold())
+        if resolved and resolved not in found:
+            found.append(resolved)
+
+    for fam in live:
+        if fam.casefold() in text:
+            _add(fam)
         if len(found) >= limit:
             return found
-    for alias, fam in _FAMILY_ALIASES.items():
-        if alias in text and fam not in found and fam != "Wiki":
-            found.append(fam)
-        if len(found) >= limit:
-            break
+    for alias, candidates in _FAMILY_ALIASES.items():
+        if alias not in text:
+            continue
+        for cand in candidates:
+            _add(cand)
+            if len(found) >= limit:
+                return found
     return found[:limit]
 
 
@@ -107,14 +113,25 @@ def _home_pointers(families: list[str]) -> list[str]:
     return rows
 
 
+VAULT_QUIRKS = (
+    "Obsidian quirks (NOT pipeline failures): following or clicking an unresolved `[[wikilink]]` makes "
+    "Obsidian create a 0-byte `.md` at that path (e.g. `Wiki/Terms/SDC.md`). A 0-byte note is a stub "
+    "for a missing page, not data loss or a failed write: do not retry, stop, or alert on it; treat the "
+    "term as not yet written (hubs-update sweeps these stubs). A missing or empty `<Family>/_HOME.md` is "
+    "created by `hubs-update` with apply; do not hand-write hubs or loop `wiki-link` waiting for them."
+)
+
+
 def build_vault_grounding(task: str, *, rag_k: int = 2) -> str:
     """Short navigational snapshot injected at agent start (not full vault dump)."""
     vault = config.vault_root()
     families = guess_families(task)
+    live = ", ".join(_families()) or "(none yet)"
     lines = [
         "## Vault grounding",
         f"- vault: `{vault}`",
         f"- now: {_calendar_line()}",
+        f"- live_families: {live}",
     ]
     if families:
         lines.append(f"- guessed families: {', '.join(families)}")
@@ -134,6 +151,7 @@ def build_vault_grounding(task: str, *, rag_k: int = 2) -> str:
     lines.append(
         "- Prefer vault_rag → obsidian_get/_HOME/hubs → vault_grep; never write Важно/."
     )
+    lines.append(f"- {VAULT_QUIRKS}")
     return "\n".join(lines)
 
 

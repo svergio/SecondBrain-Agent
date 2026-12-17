@@ -12,6 +12,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
@@ -21,6 +22,7 @@ from langchain_core.messages import HumanMessage
 
 from . import config
 from .agent_session import gc_agent_sessions
+from .chat_slots import rotate_exclusive
 from .gpu_lock import acquire_gpu
 from .llm import extract_message_text, make_chat_openai
 from .llm_usage import configure_usage_log
@@ -89,6 +91,7 @@ class ModelBroker:
         self.swap_cooldown_sec = float(swap_cooldown_sec)
         self.backoffs = tuple(backoffs) or DEFAULT_BACKOFFS
         self.persist = persist
+        self._queue_corrupt = False
         self._state = self._load()
         self._rotate_times: list[float] = list(self._state.get("rotate_times") or [])
         self._blip_streak = int(self._state.get("blip_streak") or 0)
@@ -203,15 +206,28 @@ class ModelBroker:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
-                return _empty_state()
+                raise ValueError("broker queue root must be object")
             data.setdefault("version", 1)
             data.setdefault("queues", {})
+            self._queue_corrupt = False
             return data
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logging.error(
+                "[model-broker] queue parse failed (%s) — refuse empty overwrite of %s",
+                exc,
+                path,
+            )
+            self._queue_corrupt = True
+            prev = getattr(self, "_state", None)
+            if isinstance(prev, dict) and (prev.get("queues") or prev.get("active_model")):
+                return prev
             return _empty_state()
 
     def _save(self) -> None:
         if not self.persist:
+            return
+        if getattr(self, "_queue_corrupt", False):
+            logging.error("[model-broker] save skipped — queue file marked corrupt")
             return
         path = broker_queue_path(self.vault)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -251,6 +267,31 @@ class ModelBroker:
         queues[mid] = []
         self._save()
         return n
+
+    def stash_model_queue(self, model: str) -> list[dict[str, Any]]:
+        """Detach queued jobs so PHASE0 (e.g. Jev) can rotate; caller must restore."""
+        mid = (model or "").strip()
+        if not mid:
+            return []
+        queues: dict[str, list[dict[str, Any]]] = self._state.setdefault("queues", {})
+        stashed = list(queues.get(mid) or [])
+        if stashed:
+            queues[mid] = []
+            self._save()
+            logging.info("[model-broker] stash_model_queue model=%s n=%s", mid, len(stashed))
+        return stashed
+
+    def restore_model_queue(self, model: str, jobs: list[dict[str, Any]]) -> int:
+        mid = (model or "").strip()
+        if not mid or not jobs:
+            return 0
+        queues: dict[str, list[dict[str, Any]]] = self._state.setdefault("queues", {})
+        existing = list(queues.get(mid) or [])
+        # Prefer original order: stashed first, then anything enqueued meanwhile.
+        queues[mid] = [*jobs, *existing]
+        self._save()
+        logging.info("[model-broker] restore_model_queue model=%s restored=%s total=%s", mid, len(jobs), len(queues[mid]))
+        return len(jobs)
 
     def pending_by_model(self) -> dict[str, int]:
         queues: dict[str, list[dict[str, Any]]] = self._state.get("queues") or {}
@@ -311,13 +352,15 @@ class ModelBroker:
                 logging.warning("[model-broker] gc_shared_context failed: %s", exc)
 
         # Mid-batch delegate skips phase-boundary queue checks; still allow_swap for VRAM.
-        return self.switch_active_model(
-            target,
-            lock_name=lock_name,
-            skip_lock=skip_lock,
-            allow_swap=True,
-            require_phase_boundary=not allow_mid_batch,
-        )
+        # Drain in-flight same-model chats before any VRAM swap.
+        with rotate_exclusive():
+            return self.switch_active_model(
+                target,
+                lock_name=lock_name,
+                skip_lock=skip_lock,
+                allow_swap=True,
+                require_phase_boundary=not allow_mid_batch,
+            )
 
     def switch_active_model(
         self,
@@ -560,6 +603,89 @@ class ModelBroker:
                 self.rotate_to(model, lock_name=lock_name, skip_lock=skip_lock)
         return fn()
 
+    def run_jev_batch(
+        self,
+        fn: Callable[[], Any],
+        *,
+        lock_name: str = "jev-phase",
+        skip_lock: bool = False,
+        return_model: str = "",
+        allow_mid_batch: bool = False,
+        stash_parent_queue: bool = True,
+    ) -> Any:
+        """Rotate to OpenJev slot, run a batch of classifications, optionally rotate back."""
+        from . import jev_client
+
+        mid = config.jev_model()
+        parent = (return_model or str(self._state.get("active_model") or "")).strip()
+        if parent and (parent == mid or mid in parent or parent in mid):
+            parent = ""
+        stashed: list[dict[str, Any]] = []
+        if stash_parent_queue and parent and self.queue_size(parent):
+            stashed = self.stash_model_queue(parent)
+        log_event(
+            "jev_phase",
+            phase="start",
+            model=mid,
+            parent=parent or None,
+            stashed=len(stashed),
+            allow_mid_batch=allow_mid_batch,
+        )
+        set_call_context(phase="jev-batch", command="run_jev_batch", model=mid)
+        try:
+            # rotate_to already takes rotate_exclusive; keep JEV fn inside another exclusive
+            # window so no parallel chat sneaks between rotate-in and classify.
+            with rotate_exclusive():
+                if not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
+                    try:
+                        self.rotate_to(
+                            mid,
+                            lock_name=lock_name,
+                            skip_lock=skip_lock,
+                            allow_mid_batch=allow_mid_batch,
+                        )
+                    except RuntimeError as exc:
+                        msg = str(exc)
+                        if "Refuse rotate" in msg and not allow_mid_batch:
+                            logging.warning(
+                                "[jev-phase] rotate refused (%s) — retry allow_mid_batch=True",
+                                msg[:200],
+                            )
+                            self.rotate_to(
+                                mid,
+                                lock_name=f"{lock_name}-mid",
+                                skip_lock=skip_lock,
+                                allow_mid_batch=True,
+                            )
+                            logging.info("[jev-phase] jev mid-batch rotate ok model=%s", mid)
+                        else:
+                            raise
+                with jev_client.allowing_vram_swap():
+                    out = fn()
+            log_event("jev_phase", phase="done", model=mid, ok=True)
+            return out
+        except Exception as exc:  # noqa: BLE001
+            log_event("jev_phase", phase="error", model=mid, error=str(exc)[:400])
+            raise
+        finally:
+            if parent:
+                try:
+                    self.rotate_to(
+                        parent,
+                        lock_name=f"{lock_name}-return",
+                        skip_lock=skip_lock,
+                        allow_mid_batch=True,
+                    )
+                    log_event("jev_phase", phase="rotated_back", parent_model=parent)
+                except Exception as exc:  # noqa: BLE001
+                    logging.error("[jev-phase] rotate back to %s failed: %s", parent, exc)
+                    log_event("jev_phase", phase="rotate_back_failed", error=str(exc)[:400])
+            if stashed and parent:
+                try:
+                    self.restore_model_queue(parent, stashed)
+                except Exception as exc:  # noqa: BLE001
+                    logging.error("[jev-phase] restore queue %s failed: %s", parent, exc)
+
     def drain_model_queue(
         self,
         model: str,
@@ -793,9 +919,26 @@ DELEGATE_INKLING_TOOLS = frozenset(
     }
 )
 
+INKLING_VAULT_RESEARCH_TOOLS = frozenset(
+    {
+        "sequentialthinking",
+        "wiki_toc",
+        "vault_links",
+        "vault_rag",
+        "vault_grep",
+        "obsidian_search",
+        "obsidian_list",
+        "obsidian_get",
+        "todowrite",
+        "todoread",
+    }
+)
+
 VAULT_HANDS_INKLING_TOOLS = frozenset(
     {
         "sequentialthinking",
+        "wiki_toc",
+        "vault_links",
         "vault_rag",
         "vault_grep",
         "obsidian_get",
@@ -817,6 +960,78 @@ VAULT_HANDS_INKLING_TOOLS = frozenset(
 )
 
 
+def _resolve_single_target_note(target_note: str) -> tuple[str, str | None]:
+    """Return (resolved_path, error). Refuse when 2+ .md paths are listed."""
+    raw = (target_note or "").strip()
+    if not raw:
+        return "", None
+    comma_chunks = [c.strip().strip("'\"") for c in re.split(r"[,;]+", raw) if c.strip()]
+    md_comma = [c for c in comma_chunks if c.endswith(".md")]
+    if len(md_comma) >= 2:
+        return (
+            "",
+            "TOOL_ERROR SingleNoteScopeError: delegate_to_inkling accepts only 1 "
+            f"target_note per call; got {md_comma[:5]}",
+        )
+    ws_mds = [t.strip("'\"") for t in re.split(r"\s+", raw) if t.strip().endswith(".md")]
+    if len(ws_mds) >= 2:
+        return (
+            "",
+            "TOOL_ERROR SingleNoteScopeError: delegate_to_inkling accepts only 1 "
+            f"target_note per call; got {ws_mds[:5]}",
+        )
+    if len(md_comma) == 1:
+        return md_comma[0].replace("\\", "/").lstrip("/"), None
+    return raw.replace("\\", "/").lstrip("/"), None
+
+
+def format_subagent_task_envelope(
+    task: str,
+    *,
+    mode: str,
+    target_note: str = "",
+    questions: str = "",
+    scope_families: str = "",
+    parent_model: str = "",
+    inkling_model: str = "",
+) -> str:
+    """Cursor/OpenCode-style subagent brief: one target note, think then parallel tools."""
+    mode_s = (mode or "web").strip().lower()
+    mode_label = "vault deep search" if mode_s == "vault" else "open-web deep research"
+    resolved = (target_note or "").strip() or "(unspecified — keep research scoped to the parent note)"
+    families = (scope_families or "").strip() or "all relevant vault families"
+    q = (questions or "").strip()
+    lines = [
+        "<cursor_subagent_task>",
+        f"SUBAGENT_ROLE: {mode_label} ({inkling_model or config.agent_model()})",
+        f"DELEGATED_BY: {parent_model or config.decision_model()}",
+        f"SINGLE_TARGET_NOTE: {resolved}",
+        f"SCOPE_FAMILIES: {families}",
+        "STRICT_SINGLE_NOTE_RULE:",
+        f"- This task is scoped to EXACTLY ONE target note (`{resolved}`).",
+        "- Do NOT research, combine, or propose edits for a second note.",
+        "- You are READ-ONLY with respect to vault notes: never call obsidian_put, "
+        "obsidian_patch, or obsidian_append.",
+        "- Workflow (OpenCode style): Think first (<think> / sequentialthinking) -> "
+        "run independent search/fetch tools in parallel -> verify primary sources -> "
+        "emit the structured dossier.",
+        "<worker_contract>",
+        "- Verify every claim with tools (`wiki_toc`, `vault_links`, `obsidian_get`, "
+        "`vault_rag`, or web fetch) before stating it; never guess vault paths or frontmatter.",
+        "- Surface root-cause blockers (`missing_source`, `ambiguous_entity`, `contradiction`) "
+        "instead of papering over gaps.",
+        "- Keep tool calls bounded and parallel; end with a dense evidence summary citing "
+        "exact vault paths, `source_notes`, and dates.",
+        "- If a fact cannot be verified in budget, one line under `## COULD_NOT_VERIFY` and stop.",
+        "</worker_contract>",
+    ]
+    if q:
+        lines.append(f"QUESTIONS:\n{q}")
+    lines.append("</cursor_subagent_task>")
+    body = (task or "").strip()
+    return "\n".join(lines) + ("\n\n" + body if body else "")
+
+
 def run_inkling_delegate(
     broker: ModelBroker,
     task: str,
@@ -827,26 +1042,66 @@ def run_inkling_delegate(
     max_answer_chars: int = 24000,
     max_tokens: int = 12288,
     allow_mid_batch_delegate: bool = True,
+    mode: str = "web",
+    target_note: str = "",
+    questions: str = "",
+    scope_families: str = "",
 ) -> str:
     """Rotate to inkling, run a DeepSearch tool loop, rotate back, return dossier.
 
+    mode: "web" (open-web dossier) or "vault" (wikilink/excerpt dossier for qwen).
     allow_mid_batch_delegate: skip queue-clear refusal so qwen can hand off mid
     synthesize-note batch (pending jobs stay queued).
     """
     from .harness import run_agent_loop
+    from .skills import SUBAGENT_PRELOAD_DEFAULT, with_skills
 
     parent = (return_model or config.decision_model()).strip()
     inkling = (inkling_model or config.agent_model()).strip()
     task_s = (task or "").strip()
     if not task_s:
         return "TOOL_ERROR ValueError: task required"
+    resolved_target, target_err = _resolve_single_target_note(target_note)
+    if target_err:
+        return target_err
+    mode_s = (mode or "web").strip().lower()
+    if mode_s not in {"web", "vault"}:
+        mode_s = "web"
+    if mode_s == "vault":
+        include_tools = set(INKLING_VAULT_RESEARCH_TOOLS)
+        prompt_name = "inkling_vault_deep_search.md"
+        agent_name = "delegate-inkling-vault"
+        command = "vault_deep_search"
+        step_cap = max(1, min(int(max_steps), 16))
+    else:
+        include_tools = set(DELEGATE_INKLING_TOOLS)
+        prompt_name = "inkling_deep_search.md"
+        agent_name = "delegate-inkling"
+        command = "delegate_to_inkling"
+        step_cap = max(1, min(int(max_steps), 40))
+    subagent_system = with_skills(
+        config.load_prompt(prompt_name),
+        SUBAGENT_PRELOAD_DEFAULT,
+        max_chars=6000,
+    )
+    enveloped = format_subagent_task_envelope(
+        task_s,
+        mode=mode_s,
+        target_note=resolved_target,
+        questions=questions,
+        scope_families=scope_families,
+        parent_model=parent,
+        inkling_model=inkling,
+    )
     log_event(
         "delegate_inkling",
         phase="start",
         parent_model=parent,
         inkling_model=inkling,
         task=task_s[:400],
+        target_note=resolved_target[:200],
         allow_mid_batch=allow_mid_batch_delegate,
+        mode=mode_s,
     )
     rotate_out: dict[str, Any] = {}
     rotate_back: dict[str, Any] = {}
@@ -864,22 +1119,55 @@ def run_inkling_delegate(
             from_model=str(rotate_out.get("from") or ""),
             to_model=str(rotate_out.get("to") or inkling),
             via=str(rotate_out.get("via") or ""),
+            mode=mode_s,
         )
-        set_call_context(phase="delegate-inkling", command="delegate_to_inkling", model=inkling)
-        result = run_agent_loop(
-            task_s,
-            model=inkling,
-            max_steps=max(1, min(int(max_steps), 40)),
-            max_tokens=max_tokens,
-            system_prompt=config.load_prompt("inkling_deep_search.md"),
-            include_tools=set(DELEGATE_INKLING_TOOLS),
-            agent_name="delegate-inkling",
-            session_id="",
-            enable_history=False,
-            enable_grounding=False,
-            enable_delegate=False,
-            broker=None,
+        set_call_context(phase="delegate-inkling", command=command, model=inkling)
+        delegate_timeout = config.adaptive_chat_timeout_sec(
+            pipeline="wiki_write" if mode_s == "vault" else "curate_write",
+            steps=step_cap,
+            input_chars=len(subagent_system) + len(enveloped),
         )
+        loop_kwargs: dict[str, Any] = {
+            "model": inkling,
+            "max_steps": step_cap,
+            "max_tokens": max_tokens,
+            "system_prompt": subagent_system,
+            "include_tools": include_tools,
+            "agent_name": agent_name,
+            "session_id": "",
+            "enable_history": False,
+            "enable_grounding": False,
+            "enable_delegate": False,
+            "broker": None,
+            "target_note": resolved_target,
+            "max_written_notes": 0,
+            "thinking": True,
+            "max_continuations": 2,
+            "timeout": delegate_timeout,
+        }
+        try:
+            result = run_agent_loop(enveloped, **loop_kwargs)
+        except TypeError:
+            # Agent 1 may not have landed new kwargs yet — retry with known-safe set.
+            safe = {
+                k: v
+                for k, v in loop_kwargs.items()
+                if k
+                in {
+                    "model",
+                    "max_steps",
+                    "max_tokens",
+                    "system_prompt",
+                    "include_tools",
+                    "agent_name",
+                    "session_id",
+                    "enable_history",
+                    "enable_grounding",
+                    "enable_delegate",
+                    "broker",
+                }
+            }
+            result = run_agent_loop(enveloped, **safe)
         answer = str(result.get("answer") or "").strip()
         answer = answer[: max(500, int(max_answer_chars))]
         trace = result.get("trace") or []
@@ -911,12 +1199,12 @@ def run_inkling_delegate(
                 error=str(err)[:400],
             )
             return (
-                f"TOOL_ERROR delegate_to_inkling: weak_research "
+                f"TOOL_ERROR {command}: weak_research "
                 f"loop_ok={loop_ok} answer_chars={len(answer)} tools={tools_used} "
                 f"error={err}"
             )[:1200]
         payload = (
-            f"inkling_ok=True steps={summary['steps']} tools={tools_used}\n"
+            f"inkling_ok=True mode={mode_s} steps={summary['steps']} tools={tools_used}\n"
             f"{answer}"
         )
         log_event(
@@ -926,11 +1214,12 @@ def run_inkling_delegate(
             steps=summary["steps"],
             answer_chars=len(answer),
             tools=tools_used,
+            mode=mode_s,
         )
         return payload[: max(500, int(max_answer_chars)) + 400]
     except Exception as exc:  # noqa: BLE001
-        log_event("delegate_inkling", phase="error", error=str(exc)[:500])
-        return f"TOOL_ERROR delegate_to_inkling: {type(exc).__name__}: {exc}"
+        log_event("delegate_inkling", phase="error", error=str(exc)[:500], mode=mode_s)
+        return f"TOOL_ERROR {command}: {type(exc).__name__}: {exc}"
     finally:
         try:
             rotate_back = broker.rotate_to(
@@ -944,8 +1233,9 @@ def run_inkling_delegate(
                 phase="rotated_back",
                 parent_model=parent,
                 via=str(rotate_back.get("via") or ""),
+                mode=mode_s,
             )
-            set_call_context(phase="delegate-return", command="delegate_to_inkling", model=parent)
+            set_call_context(phase="delegate-return", command=command, model=parent)
         except Exception as exc:  # noqa: BLE001
             logging.error("[delegate] rotate back to %s failed: %s", parent, exc)
             log_event("delegate_inkling", phase="rotate_back_failed", error=str(exc)[:500])

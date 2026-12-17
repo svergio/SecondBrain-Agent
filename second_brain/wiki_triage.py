@@ -1,7 +1,8 @@
-"""Local triage without Jev: skip medicine/lifestyle junk + fix wrong wiki kind."""
+"""Local triage + optional OpenJev batch triage for wiki candidates."""
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -214,3 +215,73 @@ def kind_after_schema_fail(item: dict[str, Any], problems: list[str]) -> str | N
             return "term"
         return "concept"
     return None
+
+
+def jev_triage_candidates(
+    items: list[dict[str, Any]],
+    *,
+    max_items: int = 24,
+    force: bool = False,
+) -> list[dict[str, Any]]:
+    """Batch OpenJev triage: is_worthy + kind. Mutates items; returns skip reports."""
+    from . import jev_client
+
+    if not items:
+        return []
+    if not jev_client.jev_enabled():
+        return []
+    if not force and not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
+        return []
+
+    batch = items[: max(1, int(max_items))]
+    lines = ["Wiki candidate triage for second-brain atoms.", "Candidates:"]
+    for i, item in enumerate(batch):
+        name = str(item.get("name") or "")
+        kind = str(item.get("kind") or "term")
+        why = str(item.get("why_seen") or "")[:180]
+        lines.append(f"[{i}] name={name!r} kind={kind} why={why}")
+    state = "\n".join(lines)
+    questions: dict[str, Any] = {}
+    for i, item in enumerate(batch):
+        name = str(item.get("name") or "")
+        questions[f"w{i}"] = {
+            "type": "noul",
+            "instructions": (
+                f"Is candidate [{i}] ({name!r}) worthy of a durable encyclopedic wiki card "
+                "(not medicine/lifestyle, not chat residue, not a vague generic phrase)?"
+            ),
+            "criteria": {
+                "true": "Durable wiki atom for IT/creative/work knowledge",
+                "false": "Junk, lifestyle, chat noise, or too generic",
+            },
+        }
+        questions[f"k{i}"] = {
+            "type": "choice",
+            "instructions": f"Best wiki kind for candidate [{i}] ({name!r}):",
+            "criteria": {
+                "technology": "Installable product, language, framework, CLI, DB, protocol",
+                "term": "Acronym or short named notion",
+                "concept": "Genre, class, abstraction, pattern",
+            },
+        }
+    try:
+        resp = jev_client.ask_many(state, questions)
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("jev_triage_candidates failed: %s", exc)
+        return []
+    if resp.get("disabled"):
+        return []
+    answers = resp.get("answers") or {}
+    skipped: list[dict[str, Any]] = []
+    for i, item in enumerate(batch):
+        worth = float((answers.get(f"w{i}") or {}).get("noul") or 1.0)
+        kind = (answers.get(f"k{i}") or {}).get("choice")
+        item["jev_worthy"] = worth
+        if kind in {"technology", "term", "concept"}:
+            apply_kind(item, kind)
+            item["jev_kind"] = kind
+        if worth < 0.4:
+            reason = f"jev_skip:not_worthy={worth:.2f}"
+            item["jev_skip"] = reason
+            skipped.append({"name": item.get("name"), "reason": reason})
+    return skipped

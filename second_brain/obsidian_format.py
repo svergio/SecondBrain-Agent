@@ -10,6 +10,10 @@ from typing import Any
 from .wiki_junk import is_junk_wiki_path
 
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n+", re.DOTALL)
+# Model sometimes emits `# Title` then a second `---` YAML block; strip that too.
+EMBEDDED_FM_RE = re.compile(
+    r"(?ms)\A((?:#\s+[^\n]+\n+)+)---\s*\n(.*?)\n---\s*\n+",
+)
 H1_LINE_RE = re.compile(r"(?m)^#\s+(.+)$")
 WIKILINK_FIND_RE = re.compile(r"\[\[([^\]]+)\]\]")
 ABS_PATH_RE = re.compile(
@@ -29,12 +33,39 @@ def today_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
 
 
+def _dedupe_leading_h1(body: str) -> str:
+    """Keep a single leading `# Title` when the model repeated it after FM strip."""
+    text = (body or "").lstrip("\n")
+    lines = text.splitlines()
+    if not lines:
+        return text
+    first = lines[0].strip()
+    if not first.startswith("# ") or first.startswith("##"):
+        return text
+    title = first[2:].strip().casefold()
+    i = 1
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    if i < len(lines) and lines[i].strip().startswith("# ") and not lines[i].strip().startswith("##"):
+        if lines[i].strip()[2:].strip().casefold() == title:
+            rest = lines[i + 1 :]
+            return first + ("\n" + "\n".join(rest) if rest else "") + ("\n" if text.endswith("\n") else "")
+    return text
+
+
 def strip_frontmatter(text: str) -> str:
     body = (text or "").lstrip("\ufeff")
     m = FRONTMATTER_RE.match(body)
     if m:
-        return body[m.end() :].lstrip("\n")
-    return body
+        body = body[m.end() :].lstrip("\n")
+    emb = EMBEDDED_FM_RE.match(body)
+    if emb:
+        yaml_blob = emb.group(2) or ""
+        # Only strip when it looks like real frontmatter (title/type/tags), not an HR.
+        if re.search(r"(?m)^(title|type|tags|aliases|sources)\s*:", yaml_blob):
+            body = (emb.group(1) or "") + body[emb.end() :]
+            body = body.lstrip("\n")
+    return _dedupe_leading_h1(body)
 
 
 def has_frontmatter(text: str) -> bool:
@@ -200,6 +231,84 @@ def infer_epistemic_tags(text: str, *, limit: int = 2) -> list[str]:
     return found
 
 
+_PRIORITY_RE = re.compile(r"^p[0-3]$", re.IGNORECASE)
+_PROVENANCE_OK = frozenset({"originated", "endorsed", "encountered", "ai-inferred"})
+
+
+def normalize_priority(value: str | None) -> str | None:
+    raw = (value or "").strip().lower()
+    if not raw:
+        return None
+    if raw.startswith("priority/"):
+        raw = raw.split("/", 1)[1]
+    if _PRIORITY_RE.match(raw):
+        return raw.lower()
+    return None
+
+
+def normalize_provenance(value: str | None) -> str | None:
+    raw = (value or "").strip().lower().replace("_", "-")
+    if raw in _PROVENANCE_OK:
+        return raw
+    return None
+
+
+def _parse_existing_frontmatter(text: str) -> dict[str, Any]:
+    """Best-effort scalar/list fields from an existing --- block for merge."""
+    body = (text or "").lstrip("\ufeff")
+    m = FRONTMATTER_RE.match(body)
+    if not m:
+        return {}
+    fm = m.group(1) or ""
+    out: dict[str, Any] = {}
+
+    def _scalar(key: str) -> str:
+        mm = re.search(rf'(?m)^{re.escape(key)}:\s*[\"\']?([^\"\'\n]*)[\"\']?\s*$', fm)
+        return (mm.group(1).strip() if mm else "")
+
+    for key in (
+        "title",
+        "family",
+        "type",
+        "status",
+        "created",
+        "updated",
+        "source_date",
+        "as_of",
+        "source_span",
+        "priority",
+        "provenance",
+    ):
+        val = _scalar(key)
+        if val:
+            out[key] = val
+
+    def _list_block(key: str) -> list[str]:
+        block = re.search(rf"(?ms)^{re.escape(key)}:\s*\n((?:[ \t]*-[ \t].+\n?)*)", fm)
+        if not block:
+            return []
+        items: list[str] = []
+        for line in block.group(1).splitlines():
+            lm = re.match(r"^[ \t]*-[ \t]+(.+)$", line)
+            if not lm:
+                continue
+            item = lm.group(1).strip().strip("\"'")
+            if item:
+                items.append(item)
+        return items
+
+    tags = _list_block("tags")
+    if tags:
+        out["tags"] = tags
+    aliases = _list_block("aliases")
+    if aliases:
+        out["aliases"] = aliases
+    sources = _list_block("sources")
+    if sources:
+        out["sources"] = sources
+    return out
+
+
 def ensure_frontmatter(
     text: str,
     *,
@@ -210,18 +319,49 @@ def ensure_frontmatter(
     tags: list[str] | None = None,
     aliases: list[str] | None = None,
     sources: list[str] | None = None,
+    source_date: str | None = None,
+    source_span: str | None = None,
+    as_of: str | None = None,
+    priority: str | None = None,
+    provenance: str | None = None,
+    created: str | None = None,
+    updated: str | None = None,
 ) -> str:
     raw = escape_table_wikilinks((text or "").strip())
-    if has_frontmatter(raw):
-        return raw + "\n"
-
+    existing = _parse_existing_frontmatter(raw)
     body = strip_frontmatter(raw)
-    resolved_title = (title or extract_h1_title(body, "Note")).strip()
+    resolved_title = (
+        title or str(existing.get("title") or "") or extract_h1_title(body, "Note")
+    ).strip()
+    family = (family or str(existing.get("family") or "")).strip()
+    note_type = (note_type or str(existing.get("type") or "thought") or "thought").strip()
+    status = (status or str(existing.get("status") or "active") or "active").strip()
+    pri = normalize_priority(priority or str(existing.get("priority") or "") or None)
+    prov = normalize_provenance(provenance or str(existing.get("provenance") or "") or None)
+    merged_tags = list(existing.get("tags") or [])
+    if tags is not None:
+        for t in tags:
+            if t not in merged_tags:
+                merged_tags.append(t)
+    merged_aliases = list(existing.get("aliases") or [])
+    if aliases is not None:
+        for a in aliases:
+            if a not in merged_aliases:
+                merged_aliases.append(a)
+    merged_sources = list(existing.get("sources") or [])
+    if sources is not None:
+        for s in sources:
+            if s not in merged_sources:
+                merged_sources.append(s)
     tag_list: list[str] = []
-    for candidate in [family.lower() if family else "", note_type, *(tags or [])]:
+    for candidate in [family.lower() if family else "", note_type, *merged_tags]:
         t = _sanitize_tag(candidate)
         if t and t not in tag_list:
             tag_list.append(t)
+    if pri:
+        pri_tag = f"priority/{pri}"
+        if pri_tag not in tag_list:
+            tag_list.append(pri_tag)
     if not any(t in EPISTEMIC_TAGS for t in tag_list):
         for epi in infer_epistemic_tags(body):
             if epi not in tag_list:
@@ -229,13 +369,36 @@ def ensure_frontmatter(
     if not tag_list:
         tag_list.append("second-brain")
 
-    date_str = today_iso()
+    today = today_iso()
+    created_str = (
+        created or str(existing.get("created") or "") or source_date or today
+    ).strip() or today
+    updated_str = (updated or today).strip() or today
+    source_str = (
+        source_date or str(existing.get("source_date") or "") or created_str
+    ).strip() or created_str
+    as_of_str = (
+        as_of or str(existing.get("as_of") or "") or source_str or today
+    ).strip() or today
+    if source_span is None and existing.get("source_span"):
+        source_span = str(existing.get("source_span"))
+    aliases = merged_aliases
+    sources = merged_sources
+
     fm_lines = [
         "---",
         f"title: {_yaml_quote(resolved_title)}",
-        f"created: {date_str}",
-        f"updated: {date_str}",
+        f"created: {created_str}",
+        f"updated: {updated_str}",
+        f"source_date: {source_str}",
+        f"as_of: {as_of_str}",
     ]
+    if source_span and str(source_span).strip():
+        fm_lines.append(f"source_span: {_yaml_quote(str(source_span).strip())}")
+    if pri:
+        fm_lines.append(f"priority: {pri}")
+    if prov:
+        fm_lines.append(f"provenance: {_yaml_quote(prov)}")
     if family:
         fm_lines.append(f"family: {_yaml_quote(family)}")
     if note_type:
@@ -243,7 +406,7 @@ def ensure_frontmatter(
     if status:
         fm_lines.append(f"status: {_yaml_quote(status)}")
     fm_lines.append("tags:")
-    for t in tag_list[:8]:
+    for t in tag_list[:10]:
         fm_lines.append(f"  - {t}")
     if aliases:
         clean_aliases = [str(a).strip() for a in aliases if str(a).strip()]
@@ -284,6 +447,14 @@ properties:
     displayName: "Type"
   note.status:
     displayName: "Status"
+  note.priority:
+    displayName: "Priority"
+  note.source_date:
+    displayName: "Source Date"
+  note.as_of:
+    displayName: "As Of"
+  note.provenance:
+    displayName: "Provenance"
   formula.days_since_update:
     displayName: "Days Old"
   formula.size_kb:
@@ -301,6 +472,8 @@ views:
       - note.family
       - note.type
       - note.status
+      - note.priority
+      - note.source_date
       - formula.size_kb
       - formula.days_since_update
 
@@ -316,7 +489,24 @@ views:
       - file.name
       - note.type
       - note.status
+      - note.priority
       - formula.size_kb
+
+  - type: table
+    name: "By Priority & Timeline"
+    sort:
+      - property: note.priority
+        direction: ASC
+      - property: note.source_date
+        direction: DESC
+    order:
+      - note.priority
+      - note.source_date
+      - note.as_of
+      - file.name
+      - note.family
+      - note.provenance
+      - note.status
 
   - type: kanban
     name: "Knowledge Lifecycle"

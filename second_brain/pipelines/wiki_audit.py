@@ -354,6 +354,11 @@ def audit_one(
         tool_obsidian_put(page, new_md)
         state_item["audit_status"] = "reject"
         state_item["audit_at"] = now_utc()
+        rejects = int(state_item.get("audit_rejects") or 0) + 1
+        state_item["audit_rejects"] = rejects
+        # One requeue so a bad draft is not marked written forever; second reject stays failed.
+        state_item["status"] = "pending" if rejects < 2 else "failed"
+        state_item["attempts"] = 0 if rejects < 2 else int(state_item.get("attempts") or 0)
         append_audit_report(
             vault,
             {

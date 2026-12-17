@@ -405,7 +405,7 @@ def test_run_inkling_delegate_allows_max_steps_above_8() -> None:
     assert seen_steps[1] == 40  # hard ceiling, not 8
 
 
-def test_gc_turn_drops_dupes_without_rewriting_bodies() -> None:
+def test_gc_turn_compacts_dupes_without_deleting() -> None:
     from second_brain.context_compress import gc_turn_messages
 
     fat = "payload-" + ("x" * 400)
@@ -420,20 +420,24 @@ def test_gc_turn_drops_dupes_without_rewriting_bodies() -> None:
         AIMessage(content="end"),
     ]
     once = gc_turn_messages(msgs, protect_recent=2)
-    # oldest duplicate dropped; surviving tool body unchanged
+    # Both ToolMessages kept (no orphan tool_call_id); older duplicate compacted
     tools = [m for m in once if isinstance(m, ToolMessage)]
-    assert len(tools) == 1
-    assert tools[0].content == fat
-    assert "[GC:" not in tools[0].content
+    assert len(tools) == 2
+    assert tools[0].tool_call_id == "a"
+    assert tools[0].content == "[gc: duplicate tool output omitted]"
+    assert tools[1].tool_call_id == "b"
+    assert tools[1].content == fat
 
     grown = once + [
         AIMessage(content="", tool_calls=[{"id": "c", "name": "obsidian_get", "args": {}}]),
         ToolMessage(content="other", tool_call_id="c", name="obsidian_get"),
     ]
     twice = gc_turn_messages(grown, protect_recent=2)
-    kept = [m for m in twice if isinstance(m, ToolMessage) and m.content == fat]
-    assert kept
-    assert kept[0].content == fat
+    ids = {getattr(m, "tool_call_id", None) for m in twice if isinstance(m, ToolMessage)}
+    assert ids == {"a", "b", "c"}
+    kept_fat = [m for m in twice if isinstance(m, ToolMessage) and m.content == fat]
+    assert kept_fat
+    assert kept_fat[0].tool_call_id == "b"
 
 
 def test_gc_drop_from_head_preserves_tail_bodies() -> None:
@@ -488,17 +492,328 @@ def test_compress_does_not_mid_stub_tool_bodies() -> None:
     assert all("[GC:" not in c for c in tool_bodies)
 
 
+def test_resolve_thinking_for_write_and_subagents() -> None:
+    from second_brain.harness import _resolve_thinking
+
+    with patch.dict(os.environ, {"SECOND_BRAIN_AGENT_THINKING": ""}, clear=False):
+        for name in (
+            "curate-write",
+            "wiki-write",
+            "thought-write",
+            "delegate-inkling",
+            "delegate-inkling-vault",
+            "family-heal",
+        ):
+            assert _resolve_thinking(name, None) is True, name
+        assert _resolve_thinking("unknown-agent", None) is False
+        assert _resolve_thinking("curate-write", False) is False
+        assert _resolve_thinking("unknown-agent", True) is True
+
+
+def test_prior_reasoning_injected_in_tool_budget_middleware() -> None:
+    from second_brain.harness import ToolBudgetMiddleware
+
+    counter = {"n": 0}
+    mw = ToolBudgetMiddleware(max_tool_steps=5, counter=counter)
+    model = FakeListChatModel(responses=["ok"])
+    ai = AIMessage(
+        content="",
+        additional_kwargs={"reasoning_content": "I should search the vault first for ZeroTier."},
+        tool_calls=[{"id": "c1", "name": "vault_rag", "args": {"query": "zerotier"}}],
+    )
+    captured: dict[str, Any] = {}
+
+    def handler(request: ModelRequest) -> ModelResponse:
+        captured["messages"] = list(request.messages or [])
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    req = ModelRequest(
+        model=model,
+        messages=[
+            HumanMessage(content="find zerotier"),
+            ai,
+            ToolMessage(content="Homelab/Zerotier.md", tool_call_id="c1"),
+        ],
+        tools=[],
+    )
+    mw.wrap_model_call(req, handler)
+    ai_out = next(m for m in captured["messages"] if isinstance(m, AIMessage))
+    text = str(ai_out.content)
+    assert "[Prior reasoning]:" in text
+    assert "search the vault" in text
+
+    # Idempotent: do not double-inject
+    mw.wrap_model_call(
+        ModelRequest(model=model, messages=list(captured["messages"]), tools=[]),
+        handler,
+    )
+    ai2 = next(m for m in captured["messages"] if isinstance(m, AIMessage))
+    assert str(ai2.content).count("[Prior reasoning]:") == 1
+
+
+def test_build_continuation_prompt_includes_tail_and_missing() -> None:
+    from second_brain.harness import build_continuation_prompt
+
+    written = "# Title\n\n## Done\nbody\n\n## Partial\n" + ("x" * 700) + "\n```python\nprint(1)\n"
+    prompt = build_continuation_prompt(
+        written,
+        missing_headings=["## Install", "### CLI"],
+        unclosed_fence=True,
+    )
+    assert "ALREADY_WRITTEN_HEADINGS:" in prompt
+    assert "## Done" in prompt
+    assert "<written_tail>" in prompt
+    assert "</written_tail>" in prompt
+    assert "REMAINING_REQUIRED_HEADINGS:" in prompt
+    assert "## Install" in prompt
+    assert "UNCLOSED_FENCE" in prompt
+    assert "Do NOT apologize" in prompt or "no apology" in prompt.casefold() or "Do NOT" in prompt
+
+
+def test_continue_truncated_on_length_and_missing_headings() -> None:
+    from second_brain import harness as harness_mod
+
+    partial = "# Note\n\n## Intro\nhello\n\n"
+    first = AIMessage(
+        content=partial,
+        response_metadata={"finish_reason": "length"},
+    )
+    cont_piece = AIMessage(
+        content="## Install\nsteps\n",
+        response_metadata={"finish_reason": "stop"},
+    )
+
+    class _FakeLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def invoke(self, _msgs):
+            self.calls += 1
+            return cont_piece
+
+    llm = _FakeLLM()
+    with patch.object(harness_mod, "_continuation_llm", side_effect=lambda llm, **_k: llm):
+        out, msgs = harness_mod._continue_truncated_answer(
+            llm=llm,
+            messages=[HumanMessage(content="write"), first],
+            max_continuations=2,
+            required_headings=["## Install"],
+            model="fake-model",
+        )
+    assert "## Install" in out
+    assert llm.calls >= 1
+    assert any(isinstance(m, HumanMessage) and "written_tail" in str(m.content) for m in msgs)
+
+    # Unclosed fence triggers even when finish_reason=stop
+    open_fence = AIMessage(
+        content="# Note\n\n```bash\necho hi\n",
+        response_metadata={"finish_reason": "stop"},
+    )
+    close_piece = AIMessage(
+        content="```\n\n## Done\nok\n",
+        response_metadata={"finish_reason": "stop"},
+    )
+
+    class _FakeLLM2:
+        def invoke(self, _msgs):
+            return close_piece
+
+    with patch.object(harness_mod, "_continuation_llm", side_effect=lambda llm, **_k: llm):
+        out2, _ = harness_mod._continue_truncated_answer(
+            llm=_FakeLLM2(),
+            messages=[HumanMessage(content="write"), open_fence],
+            max_continuations=1,
+            required_headings=None,
+            model="fake-model",
+        )
+    assert "```" in out2
+    assert out2.count("```") % 2 == 0
+
+
+def test_continue_on_missing_headings_when_draft_has_title() -> None:
+    from second_brain import harness as harness_mod
+
+    draft = AIMessage(
+        content="# Only Title\n\n## Intro\ntext\n",
+        response_metadata={"finish_reason": "stop"},
+    )
+    more = AIMessage(
+        content="\n## Install\ndone\n",
+        response_metadata={"finish_reason": "stop"},
+    )
+
+    class _FakeLLM:
+        def invoke(self, _msgs):
+            return more
+
+    with patch.object(harness_mod, "_continuation_llm", side_effect=lambda llm, **_k: llm):
+        out, _ = harness_mod._continue_truncated_answer(
+            llm=_FakeLLM(),
+            messages=[HumanMessage(content="write"), draft],
+            max_continuations=1,
+            required_headings=["## Install"],
+            model="fake",
+        )
+    assert "## Install" in out
+
+
+def _openai_tool_pairs_ok(messages: list[dict[str, Any]]) -> bool:
+    """No orphan tool msg without a preceding assistant tool_calls in the kept window."""
+    pending = 0
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            pending = len(m["tool_calls"]) if isinstance(m["tool_calls"], list) else 1
+        elif role == "tool":
+            if pending <= 0:
+                return False
+            pending -= 1
+        else:
+            if pending > 0:
+                return False
+    return pending == 0
+
+
+def test_gc_and_compress_never_orphan_tool_messages() -> None:
+    from second_brain import context_compress as cc
+
+    fat = "Z" * 3000
+    lc = [
+        HumanMessage(content="q1"),
+        AIMessage(content="", tool_calls=[{"id": "1", "name": "t", "args": {}}]),
+        ToolMessage(content=fat, tool_call_id="1", name="t"),
+        HumanMessage(content="q2"),
+        AIMessage(content="", tool_calls=[{"id": "2", "name": "t", "args": {}}]),
+        ToolMessage(content=fat, tool_call_id="2", name="t"),
+        HumanMessage(content="q3"),
+        AIMessage(content="", tool_calls=[{"id": "3", "name": "t", "args": {}}]),
+        ToolMessage(content="TOOL_ERROR boom", tool_call_id="3", name="t"),
+        HumanMessage(content="recent"),
+        AIMessage(content="tail"),
+    ]
+    gced = cc.gc_turn_messages(lc, protect_recent=2)
+    call_ids = {getattr(m, "tool_call_id", None) for m in gced if isinstance(m, ToolMessage)}
+    assert call_ids == {"1", "2", "3"}
+    err = next(m for m in gced if isinstance(m, ToolMessage) and m.tool_call_id == "3")
+    assert err.content == "[gc: tool error compacted]"
+
+    class _FakeResult:
+        def __init__(self, messages: list[Any], before: int, after: int) -> None:
+            self.messages = messages
+            self.tokens_before = before
+            self.tokens_after = after
+
+    oa = [
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "1", "type": "function", "function": {"name": "t"}}],
+        },
+        {"role": "tool", "content": fat, "tool_call_id": "1"},
+        {"role": "user", "content": "next"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "2", "type": "function", "function": {"name": "t"}}],
+        },
+        {"role": "tool", "content": fat, "tool_call_id": "2"},
+        {"role": "user", "content": "recent"},
+        {"role": "assistant", "content": "ok"},
+    ]
+
+    def fake_compress(messages, **kwargs):
+        return _FakeResult(messages, before=9000, after=8800)
+
+    with patch("headroom.compress", fake_compress):
+        out, _b, _a = cc.compress_openai_messages(
+            oa,
+            model="gpt-4o",
+            model_limit=2000,
+            protect_recent=2,
+            mode="agent",
+        )
+    assert _openai_tool_pairs_ok(out)
+
+
+def test_summarize_aligns_cutoff_away_from_tool_midgroup() -> None:
+    from second_brain import context_compress as cc
+    import second_brain.config as sb_config
+
+    msgs = [
+        {"role": "user", "content": "old " + ("x" * 500)},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "1", "type": "function", "function": {"name": "t"}}],
+        },
+        {"role": "tool", "content": "tool-body " + ("y" * 500), "tool_call_id": "1"},
+        {"role": "user", "content": "keep-me"},
+        {"role": "assistant", "content": "recent"},
+    ]
+    # protect_recent=3 would raw-cut at index 2 (tool) without alignment
+    aligned = cc._align_openai_turn_boundary(msgs, 2)
+    assert aligned == 3
+    assert not _openai_is_orphan_at(msgs, aligned)
+
+    summary_body = "- goal\n- findings\n- paths\n- todos open\n" + ("z" * 40)
+
+    class _SumLLM:
+        def invoke(self, _msgs):
+            return AIMessage(content=summary_body)
+
+    with patch.object(cc, "headroom_model_limit", return_value=100):
+        with patch.object(sb_config, "context_summarize_enabled_default", return_value=True):
+            with patch.object(sb_config, "context_summarize_ratio_default", return_value=0.01):
+                with patch.object(sb_config, "context_summarize_protect_default", return_value=3):
+                    with patch.object(sb_config, "decision_model", return_value="fake"):
+                        with patch.object(sb_config, "default_model", return_value="fake"):
+                            with patch.object(sb_config, "context_summarize_max_tokens_default", return_value=256):
+                                with patch.object(sb_config, "provider_timeout_sec", return_value=30):
+                                    with patch("second_brain.llm.make_chat_openai", return_value=_SumLLM()):
+                                        with patch(
+                                            "second_brain.llm.extract_message_text",
+                                            return_value=summary_body,
+                                        ):
+                                            out, did = cc.summarize_openai_prefix(
+                                                msgs,
+                                                protect_recent=3,
+                                                model_limit=100,
+                                                force=True,
+                                            )
+    assert did is True
+    # recent must not start with orphan tool
+    assert out[0]["role"] == "user"
+    assert "[Context summary]" in str(out[0].get("content") or "")
+    assert _openai_tool_pairs_ok(out[1:]) or all(m.get("role") != "tool" for m in out[1:])
+
+
+def _openai_is_orphan_at(messages: list[dict[str, Any]], idx: int) -> bool:
+    if idx >= len(messages):
+        return False
+    return messages[idx].get("role") == "tool"
+
+
 if __name__ == "__main__":
     import tempfile
 
     test_tool_budget_middleware_soft_landing()
-    test_tool_budget_strips_empty_tools_without_tool_history()
+    test_tool_budget_keeps_schemas_without_tool_history()
     test_tool_budget_strips_aimessage_name()
     test_offline_skips_double_compress_fallback()
     test_compress_preserves_tool_call_id()
     test_build_tools_includes_new_organs()
     test_delegate_tool_only_when_enabled()
     test_guess_families_only()
+    test_resolve_thinking_for_write_and_subagents()
+    test_prior_reasoning_injected_in_tool_budget_middleware()
+    test_build_continuation_prompt_includes_tail_and_missing()
+    test_continue_truncated_on_length_and_missing_headings()
+    test_continue_on_missing_headings_when_draft_has_title()
+    test_gc_and_compress_never_orphan_tool_messages()
+    test_summarize_aligns_cutoff_away_from_tool_midgroup()
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         test_session_history_roundtrip(root)

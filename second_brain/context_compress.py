@@ -59,39 +59,102 @@ def _drop_from_head(messages: list[Any], *, protect_recent: int, drop_n: int) ->
 
 
 def gc_turn_messages(messages: list[Any], *, protect_recent: int = 4) -> list[Any]:
-    """In-turn GC: drop duplicate/stale tool msgs from head side — no mid-prefix rewrites."""
+    """In-turn GC: compact duplicate/TOOL_ERROR ToolMessage bodies — never delete by index.
+
+    Deleting ToolMessages orphans AIMessage.tool_calls and breaks the next model call.
+    Keep tool_call_id; rewrite only old (outside protect_recent) duplicate/error bodies.
+    """
     if not messages:
         return messages
     protect = max(1, int(protect_recent))
     cutoff = max(0, len(messages) - protect)
     seen_tool: set[str] = set()
-    drop_idx: set[int] = set()
+    compact_idx: dict[int, str] = {}
 
     for idx in range(len(messages) - 1, -1, -1):
         m = messages[idx]
         if not isinstance(m, ToolMessage):
             continue
+        content = m.content if isinstance(m.content, str) else str(m.content or "")
+        if content in {"[gc: duplicate tool output omitted]", "[gc: tool error compacted]"}:
+            key = f"{getattr(m, 'name', '') or ''}:{_content_hash(content)}"
+            seen_tool.add(key)
+            continue
         key = f"{getattr(m, 'name', '') or ''}:{_content_hash(m.content)}"
         if key in seen_tool:
             if idx < cutoff:
-                drop_idx.add(idx)
+                compact_idx[idx] = "[gc: duplicate tool output omitted]"
         else:
             seen_tool.add(key)
 
     for idx, m in enumerate(messages):
-        if idx >= cutoff or idx in drop_idx:
+        if idx >= cutoff or idx in compact_idx:
             continue
         if not isinstance(m, ToolMessage):
             continue
         content = m.content if isinstance(m.content, str) else str(m.content or "")
         if content.startswith("TOOL_ERROR"):
-            drop_idx.add(idx)
+            compact_idx[idx] = "[gc: tool error compacted]"
 
-    if not drop_idx:
+    if not compact_idx:
         return messages
-    out = [m for i, m in enumerate(messages) if i not in drop_idx]
-    log.info("[gc-turn] drop-msgs dropped=%s keep=%s", len(drop_idx), len(out))
+    out: list[Any] = []
+    for i, m in enumerate(messages):
+        stub = compact_idx.get(i)
+        if stub is not None and isinstance(m, ToolMessage):
+            out.append(m.model_copy(update={"content": stub}))
+        else:
+            out.append(m)
+    log.info("[gc-turn] compact-msgs compacted=%s keep=%s", len(compact_idx), len(out))
     return out
+
+
+def _openai_is_tool(m: Any) -> bool:
+    return isinstance(m, dict) and m.get("role") == "tool"
+
+
+def _openai_is_assistant_tools(m: Any) -> bool:
+    return isinstance(m, dict) and m.get("role") == "assistant" and bool(m.get("tool_calls"))
+
+
+def _align_openai_turn_boundary(messages: list[dict[str, Any]], idx: int) -> int:
+    """Advance idx so a cut never lands mid assistant(tool_calls)+tool group."""
+    n = len(messages)
+    if idx <= 0:
+        return 0
+    if idx >= n:
+        return n
+    i = idx
+    if _openai_is_tool(messages[i]):
+        while i < n and _openai_is_tool(messages[i]):
+            i += 1
+        return i
+    if _openai_is_assistant_tools(messages[i]):
+        i += 1
+        while i < n and _openai_is_tool(messages[i]):
+            i += 1
+        return i
+    return idx
+
+
+def _first_openai_turn_group_size(messages: list[dict[str, Any]], *, max_n: int | None = None) -> int:
+    """Size of the oldest atomic drop group (assistant+tools or lone message)."""
+    if not messages:
+        return 0
+    limit = len(messages) if max_n is None else max(0, min(int(max_n), len(messages)))
+    if limit <= 0:
+        return 0
+    if _openai_is_assistant_tools(messages[0]):
+        n = 1
+        while n < limit and _openai_is_tool(messages[n]):
+            n += 1
+        return n
+    if _openai_is_tool(messages[0]):
+        n = 1
+        while n < limit and _openai_is_tool(messages[n]):
+            n += 1
+        return n
+    return 1
 
 
 def _ensure_offline() -> None:
@@ -216,6 +279,9 @@ def summarize_openai_prefix(
         return messages, False
 
     cutoff = max(0, len(messages) - protect)
+    cutoff = _align_openai_turn_boundary(messages, cutoff)
+    if cutoff >= len(messages):
+        return messages, False
     old = messages[:cutoff]
     recent = messages[cutoff:]
     if len(old) < 2:
@@ -344,15 +410,19 @@ def compress_openai_messages(
     char_budget = int(limit * 4 * 0.45)
 
     if has_tool_history and saved_pct < 5.0 and before_chars > char_budget:
-        # KV-safe: drop oldest whole messages; never rewrite mid-prefix tool bodies.
+        # KV-safe: drop oldest atomic turn groups (never orphan ToolMessages).
         target = max(char_budget, 1)
         dropped = 0
         while len(out) > protect:
             chars = sum(len(str(m.get("content") or "")) for m in out if isinstance(m, dict))
             if chars <= target:
                 break
-            out = out[1:]
-            dropped += 1
+            max_drop = len(out) - protect
+            drop_n = _first_openai_turn_group_size(out, max_n=max_drop)
+            if drop_n <= 0:
+                break
+            out = out[drop_n:]
+            dropped += drop_n
         if dropped:
             log.info("[headroom] drop-from-head dropped=%s keep=%s", dropped, len(out))
             after = max(1, after - max(1, (before_chars - target) // 4)) if after > 0 else after

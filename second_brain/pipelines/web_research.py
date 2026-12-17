@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..link_verify import jev_filter_searx_snippets
 from ..tools import tool_fetch_url, tool_web_search
 
 
@@ -21,7 +22,11 @@ def run_web_research(
     parts: list[str] = []
     if q:
         try:
-            parts.append(f"## searx\n{tool_web_search(q, max_results=6)}")
+            searx = tool_web_search(q, max_results=8)
+            # Force filter when this is a dedicated research step (safe to warm JEV).
+            # force=False: skip JEV mid foreign-model phase (broker exclusive batches only)
+            searx = jev_filter_searx_snippets(q, searx, force=False)
+            parts.append(f"## searx\n{searx}")
         except Exception as exc:  # noqa: BLE001
             parts.append(f"## searx error\n{exc}")
     if u:

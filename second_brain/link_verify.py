@@ -157,11 +157,80 @@ def http_probe(url: str, *, timeout: float = 4.0) -> dict[str, Any]:
         return {"ok": False, "status": None, "error": str(exc)[:200]}
 
 
+def jev_filter_searx_snippets(
+    topic: str,
+    snippets_text: str,
+    *,
+    force: bool = False,
+) -> str:
+    """Drop SEO/wrong-product SearXNG lines via OpenJev before fetch/scrape."""
+    text = snippets_text or ""
+    if not text.strip():
+        return text
+    if not jev_link_enabled() and not force:
+        return filter_web_snippets(topic, text)
+    # Inline JEV only if openjev already loaded — never cold-start during plan/inkling.
+    if not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
+        return filter_web_snippets(topic, text)
+
+    # Split into result blocks (lines starting with "- ").
+    blocks: list[str] = []
+    cur: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("- ") and cur:
+            blocks.append("\n".join(cur))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+    if not blocks:
+        return filter_web_snippets(topic, text)
+
+    blocks = blocks[:10]
+    state_lines = [f"Topic: {topic!r}", "Search result snippets:"]
+    for i, block in enumerate(blocks):
+        state_lines.append(f"[{i}]\n{block[:500]}")
+    state = "\n".join(state_lines)
+    questions: dict[str, Any] = {}
+    for i, _b in enumerate(blocks):
+        questions[f"s{i}"] = {
+            "type": "choice",
+            "instructions": f"Best label for search result [{i}] relative to topic {topic!r}:",
+            "criteria": {
+                "keep": "On-topic official/docs/reference worth fetching",
+                "weak": "Possibly related but low quality",
+                "wrong": "Wrong product or misleading SEO",
+                "junk": "Spam/placeholder/irrelevant",
+            },
+        }
+    try:
+        resp = jev_client.ask_many(state, questions)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("jev_filter_searx_snippets failed: %s", exc)
+        return filter_web_snippets(topic, text)
+    if resp.get("disabled"):
+        return filter_web_snippets(topic, text)
+    answers = resp.get("answers") or {}
+    kept: list[str] = []
+    for i, block in enumerate(blocks):
+        label = str((answers.get(f"s{i}") or {}).get("choice") or "keep")
+        if label in {"wrong", "junk"}:
+            continue
+        kept.append(block)
+    if not kept:
+        return filter_web_snippets(topic, text)
+    return "\n".join(kept)
+
+
 def jev_rate_urls(*, name: str, kind: str, urls: list[str], web_snippets: str = "") -> dict[str, Any]:
     if not urls:
         return {"disabled": False, "ratings": {}, "bad": []}
     if not jev_link_enabled():
         return {"disabled": True, "ratings": {}, "bad": []}
+    if not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
+        # Skip unless openjev already in VRAM; never cold-start mid plan/inkling.
+        return {"disabled": True, "ratings": {}, "bad": [], "deferred": "jev_not_ready"}
 
     # Cap to keep System One state small / cheap
     urls = urls[:8]

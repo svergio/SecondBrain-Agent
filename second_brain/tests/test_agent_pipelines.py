@@ -79,7 +79,13 @@ def test_decide_curation_plan_calls_agent_loop(tmp_path: Path) -> None:
 
 
 def test_execute_inkling_stage_prep_tools(tmp_path: Path) -> None:
+    import os
+
     from second_brain.pipelines import curation as cur
+
+    # Batch stage loop is env-gated off by default; opt in for this tool-wiring check.
+    prev_env = os.environ.get("CURATION_INKLING_AGENT_LOOP")
+    os.environ["CURATION_INKLING_AGENT_LOOP"] = "1"
 
     vault = Path(tmp_path)
     (vault / "Raw").mkdir(parents=True, exist_ok=True)
@@ -131,13 +137,19 @@ def test_execute_inkling_stage_prep_tools(tmp_path: Path) -> None:
         cur.run_agent_loop = orig  # type: ignore[assignment]
         cur.research_related = orig_rr  # type: ignore[assignment]
         cur.decide_token_budget_with_inkling = orig_budget  # type: ignore[assignment]
+        if prev_env is None:
+            os.environ.pop("CURATION_INKLING_AGENT_LOOP", None)
+        else:
+            os.environ["CURATION_INKLING_AGENT_LOOP"] = prev_env
 
     assert calls
     assert calls[0]["agent_name"] == "inkling-stage-executor"
     tools = calls[0]["include_tools"] or set()
-    assert "web_search" in tools
+    # Vault-hands stage: RAG/grep/search only; web stays on delegate/open-web path.
     assert "vault_rag" in tools
-    assert int(calls[0]["max_steps"] or 0) >= 16
+    assert "vault_grep" in tools
+    assert "web_search" not in tools
+    assert int(calls[0]["max_steps"] or 0) >= 8
     assert out.get("enriched_tasks") or out.get("tasks") or out
 
 

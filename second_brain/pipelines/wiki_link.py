@@ -9,10 +9,11 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
+from ..obsidian_format import parse_wikilink, strip_frontmatter
 from ..pidlock import PidLock
 from ..tools import tool_obsidian_put
-from .wiki import KIND_DIRS, load_state
-from .wiki_search import BRAIN_FAMILIES, iter_brain_files, writer_is_running
+from .wiki import KIND_DIRS, load_state, normalize_key, save_state, write_wiki_home
+from .wiki_search import brain_families, iter_brain_files, writer_is_running
 
 MASK_RE = re.compile(
     r"```.*?```|`[^`\n]+`|\[\[[^\]]+\]\]|\[[^\]]+\]\([^)]+\)|https?://\S+",
@@ -324,7 +325,8 @@ def _select_files(
     *,
     include_wiki_pages: bool = False,
 ) -> list[Path]:
-    files = [path for path in iter_brain_files(vault) if path.relative_to(vault).parts[0] in BRAIN_FAMILIES]
+    allow = set(brain_families())
+    files = [path for path in iter_brain_files(vault) if path.relative_to(vault).parts[0] in allow]
     if include_wiki_pages:
         for kind_dir in KIND_DIRS.values():
             root = vault / "Wiki" / kind_dir
@@ -348,6 +350,387 @@ def _select_files(
     if max_files > 0:
         files = files[:max_files]
     return files
+
+
+def _normalize_vault_rel(raw: str) -> str:
+    rel = (raw or "").replace("\\", "/").strip().lstrip("/")
+    if rel.endswith(".md"):
+        return rel
+    if not rel:
+        return ""
+    return rel
+
+
+def _wikilink_targets(text: str) -> list[str]:
+    out: list[str] = []
+    for inner in re.findall(r"\[\[([^\]]+)\]\]", text or ""):
+        target, _alias, _heading = parse_wikilink(inner)
+        t = _normalize_vault_rel(target)
+        if t and t not in out:
+            out.append(t if t.endswith(".md") else f"{t}.md")
+    return out
+
+
+def _frontmatter_sources(body: str) -> list[str]:
+    m = re.match(r"\A---\s*\n(.*?)\n---\s*\n", body or "", re.DOTALL)
+    if not m or "sources:" not in m.group(1):
+        return []
+    block = m.group(1).split("sources:", 1)[1]
+    next_key = re.search(r"(?m)^[a-z_]+:\s*", block)
+    if next_key:
+        block = block[: next_key.start()]
+    out: list[str] = []
+    for line in block.splitlines():
+        s = line.strip()
+        if not s.startswith("-"):
+            continue
+        val = s[1:].strip().strip('"').strip("'")
+        if val.startswith("[[") and val.endswith("]]"):
+            target, _a, _h = parse_wikilink(val[2:-2])
+            val = target
+        rel = _normalize_vault_rel(val)
+        if rel:
+            if not rel.endswith(".md"):
+                rel = f"{rel}.md"
+            if rel not in out:
+                out.append(rel)
+    return out
+
+
+def _vault_section_sources(body: str) -> list[str]:
+    plain = strip_frontmatter(body or "")
+    if "### Vault" not in plain:
+        return []
+    chunk = plain.split("### Vault", 1)[1]
+    chunk = re.split(r"\n###\s+|\n##\s+", chunk, maxsplit=1)[0]
+    return _wikilink_targets(chunk)
+
+
+def _resolve_note_path(vault: Path, rel: str) -> Path | None:
+    r = _normalize_vault_rel(rel)
+    if not r:
+        return None
+    candidates = [vault / r]
+    if not r.endswith(".md"):
+        candidates.append(vault / f"{r}.md")
+    stem = r[:-3] if r.endswith(".md") else r
+    # Obsidian often omits folders for unique stems — scan once as fallback.
+    for c in candidates:
+        if c.is_file():
+            return c
+    hit = None
+    for md in vault.rglob(f"{Path(stem).name}.md"):
+        if "/_machine/" in f"/{md.as_posix()}/" or "Важно" in md.parts:
+            continue
+        try:
+            hit = md
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    return hit
+
+
+def collect_vault_links(vault: Path, path: str) -> dict[str, Any]:
+    """Outgoing wikilinks, backlinks, and source_notes chain for a vault note."""
+    rel = _normalize_vault_rel(path)
+    note = _resolve_note_path(vault, rel)
+    if note is None or not note.is_file():
+        return {"ok": False, "error": f"not_found:{rel}", "path": rel}
+    try:
+        rel = note.relative_to(vault).as_posix()
+    except ValueError:
+        return {"ok": False, "error": f"outside_vault:{path}", "path": path}
+    try:
+        body = note.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return {"ok": False, "error": str(exc), "path": rel}
+
+    plain = strip_frontmatter(body)
+    stem = note.stem
+    aliases: list[str] = []
+    fm = re.match(r"\A---\s*\n(.*?)\n---\s*\n", body, re.DOTALL)
+    if fm and "aliases:" in fm.group(1):
+        ab = fm.group(1).split("aliases:", 1)[1]
+        nk = re.search(r"(?m)^[a-z_]+:\s*", ab)
+        if nk:
+            ab = ab[: nk.start()]
+        for line in ab.splitlines():
+            s = line.strip()
+            if s.startswith("-"):
+                aliases.append(s[1:].strip().strip('"').strip("'"))
+
+    source_paths = _frontmatter_sources(body) + _vault_section_sources(body)
+    # de-dupe preserve order
+    seen_src: set[str] = set()
+    source_notes: list[dict[str, Any]] = []
+    for sp in source_paths:
+        if sp in seen_src or sp == rel:
+            continue
+        seen_src.add(sp)
+        deeper: list[str] = []
+        spath = _resolve_note_path(vault, sp)
+        exists = bool(spath and spath.is_file())
+        if exists and spath is not None:
+            try:
+                sbody = spath.read_text(encoding="utf-8", errors="replace")
+                deeper = [
+                    d
+                    for d in _frontmatter_sources(sbody)
+                    if d.startswith("Экспорты чатов/") or d.startswith("Raw/")
+                ][:8]
+            except OSError:
+                deeper = []
+        source_notes.append(
+            {
+                "path": sp,
+                "exists": exists,
+                "chat_exports": deeper,
+            }
+        )
+
+    outgoing_raw = _wikilink_targets(plain)
+    wiki_pages: list[str] = []
+    family_notes: list[str] = []
+    missing: list[str] = []
+    for t in outgoing_raw:
+        if t == rel:
+            continue
+        resolved = _resolve_note_path(vault, t)
+        if resolved is None:
+            missing.append(t)
+            continue
+        try:
+            t_rel = resolved.relative_to(vault).as_posix()
+        except ValueError:
+            missing.append(t)
+            continue
+        if t_rel.startswith("Wiki/"):
+            wiki_pages.append(t_rel)
+        else:
+            family_notes.append(t_rel)
+
+    # Backlinks: scan vault for [[rel]] / stem / aliases
+    needles = {stem.casefold(), Path(rel).stem.casefold()}
+    for a in aliases:
+        if a.strip():
+            needles.add(a.strip().casefold())
+    rel_no_md = rel[:-3] if rel.endswith(".md") else rel
+    needles.add(rel_no_md.casefold())
+    needles.add(rel.casefold())
+    backlinks: list[dict[str, str]] = []
+    for md in vault.rglob("*.md"):
+        if not md.is_file():
+            continue
+        try:
+            other = md.relative_to(vault).as_posix()
+        except ValueError:
+            continue
+        if other == rel or other.startswith("Важно/") or "/_machine/" in f"/{other}/":
+            continue
+        try:
+            text = md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "[[" not in text:
+            continue
+        hit_line = ""
+        for line in text.splitlines():
+            if "[[" not in line:
+                continue
+            for inner in re.findall(r"\[\[([^\]]+)\]\]", line):
+                target, alias, _h = parse_wikilink(inner)
+                t_norm = _normalize_vault_rel(target)
+                t_cf = t_norm.casefold()
+                if t_cf.endswith(".md"):
+                    t_cf = t_cf[:-3]
+                leaf = Path(t_cf).name
+                if (
+                    t_cf == rel_no_md.casefold()
+                    or leaf in needles
+                    or (alias and alias.strip().casefold() in needles)
+                ):
+                    hit_line = line.strip()[:200]
+                    break
+            if hit_line:
+                break
+        if hit_line:
+            backlinks.append({"path": other, "snippet": hit_line})
+            if len(backlinks) >= 40:
+                break
+
+    return {
+        "ok": True,
+        "path": rel,
+        "source_notes": source_notes,
+        "outgoing_links": {
+            "wiki_pages": wiki_pages[:40],
+            "family_notes": family_notes[:40],
+            "missing": missing[:20],
+        },
+        "backlinks": backlinks,
+    }
+
+
+def _context_snippet_for_wiki(note_body: str, wiki_name: str) -> str:
+    plain = strip_frontmatter(note_body or "")
+    low = wiki_name.casefold()
+    for line in plain.splitlines():
+        if low in line.casefold() and not line.strip().startswith("#"):
+            snip = re.sub(r"\s+", " ", line.strip())
+            if len(snip) > 20:
+                return snip[:180]
+    m = re.search(r"(?m)^>\s*\[!abstract\][^\n]*\n>\s*(.+)$", plain)
+    if m:
+        return re.sub(r"\s+", " ", m.group(1).strip())[:180]
+    for line in plain.splitlines():
+        s = line.strip()
+        if s.startswith("- ") and len(s) > 20:
+            return s[2:180]
+    return ""
+
+
+def _patch_wiki_sources_and_context(
+    page_body: str,
+    *,
+    note_rel: str,
+    context: str,
+) -> str:
+    """Deterministically append note_rel to sources/### Vault and context bullet."""
+    note_target = note_rel[:-3] if note_rel.endswith(".md") else note_rel
+    body = page_body or ""
+    # frontmatter sources
+    fm = re.match(r"\A(---\s*\n)(.*?)(\n---\s*\n+)", body, re.DOTALL)
+    if fm:
+        head, mid, tail = fm.group(1), fm.group(2), fm.group(3)
+        already = note_rel in mid or note_target in mid or f"[[{note_target}]]" in mid
+        if "sources:" in mid and not already:
+            # append under sources list
+            src_idx = mid.find("sources:")
+            after = mid[src_idx + len("sources:") :]
+            insert_at = src_idx + len("sources:")
+            # find end of sources block
+            nk = re.search(r"(?m)^[a-z_]+:\s*", after)
+            block_end = nk.start() if nk else len(after)
+            insert_pos = insert_at + block_end
+            mid = mid[:insert_pos] + f'\n  - "[[{note_target}]]"' + mid[insert_pos:]
+        elif "sources:" not in mid:
+            mid = mid.rstrip() + f'\nsources:\n  - "[[{note_target}]]"\n'
+        body = head + mid + tail + body[fm.end() :]
+
+    # ### Vault bullet
+    if f"[[{note_target}]]" not in body and f"`{note_rel}`" not in body:
+        bullet = f"- [[{note_target}]]"
+        if "### Vault" in body:
+            idx = body.find("### Vault") + len("### Vault")
+            body = body[:idx] + "\n" + bullet + body[idx:]
+        else:
+            if "## Источники" in body:
+                idx = body.find("## Источники") + len("## Источники")
+                body = body[:idx] + "\n\n### Vault\n" + bullet + "\n" + body[idx:]
+            else:
+                body = body.rstrip() + f"\n\n## Источники\n\n### Vault\n{bullet}\n"
+
+    # context under ## Зачем встречается во втором мозге
+    section = "## Зачем встречается во втором мозге"
+    if context:
+        ctx_bullet = f"- Из [[{note_target}]]: {context}"
+        if section in body:
+            sec = body.split(section, 1)[1]
+            sec_body = re.split(r"\n##\s+", sec, maxsplit=1)[0]
+            if note_target not in sec_body:
+                idx = body.find(section) + len(section)
+                body = body[:idx] + "\n\n" + ctx_bullet + body[idx:]
+        elif "## Источники" in body:
+            idx = body.find("## Источники")
+            body = body[:idx] + f"{section}\n\n{ctx_bullet}\n\n" + body[idx:]
+        else:
+            body = body.rstrip() + f"\n\n{section}\n\n{ctx_bullet}\n"
+
+    return body if body.endswith("\n") else body + "\n"
+
+
+def incremental_update_wiki_from_note(
+    vault: Path,
+    note_rel: str,
+    note_body: str,
+) -> dict[str, Any]:
+    """Light patch: append family note into matched Wiki pages' sources + context."""
+    rel = _normalize_vault_rel(note_rel)
+    if not rel or rel.startswith("Wiki/"):
+        return {"ok": True, "updated": [], "skipped": "wiki_or_empty"}
+    index = wiki_index(vault)
+    if not index:
+        return {"ok": True, "updated": [], "skipped": "no_wiki"}
+    # Match pages linked in body or mentioned by title
+    hay = (note_body or "").casefold()
+    matched: list[dict[str, Any]] = []
+    seen_pages: set[str] = set()
+    for target in _wikilink_targets(note_body or ""):
+        if not target.startswith("Wiki/"):
+            continue
+        page = target if target.endswith(".md") else f"{target}.md"
+        if page in seen_pages:
+            continue
+        seen_pages.add(page)
+        matched.append({"name": Path(page).stem, "page": page})
+    for entry in index:
+        name = str(entry.get("name") or "")
+        page = str(entry.get("page") or "")
+        if not page or page in seen_pages:
+            continue
+        if name and name.casefold() in hay:
+            seen_pages.add(page)
+            matched.append({"name": name, "page": page})
+
+    wiki_state = load_state(vault)
+    items = wiki_state.setdefault("items", {})
+    updated: list[str] = []
+    for entry in matched:
+        page = entry["page"]
+        path = vault / page
+        if not path.is_file():
+            continue
+        try:
+            old = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        context = _context_snippet_for_wiki(note_body, str(entry.get("name") or Path(page).stem))
+        new = _patch_wiki_sources_and_context(old, note_rel=rel, context=context)
+        if new != old:
+            tool_obsidian_put(page, new)
+            updated.append(page)
+        # state source_paths
+        key = normalize_key(str(entry.get("name") or Path(page).stem))
+        item = None
+        for k, v in items.items():
+            if str(v.get("page_path") or "") == page or k == key:
+                item = v
+                break
+        if item is None:
+            item = items.setdefault(
+                key,
+                {
+                    "id": key,
+                    "name": entry.get("name") or Path(page).stem,
+                    "status": "written",
+                    "page_path": page,
+                    "source_paths": [],
+                },
+            )
+        srcs = [str(s) for s in (item.get("source_paths") or [])]
+        if rel not in srcs:
+            srcs.append(rel)
+            item["source_paths"] = srcs[:24]
+            item["status"] = item.get("status") or "written"
+            item["page_path"] = page
+
+    if updated or matched:
+        save_state(vault, wiki_state)
+        try:
+            write_wiki_home(vault, wiki_state)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("incremental wiki home refresh: %s", exc)
+    return {"ok": True, "updated": updated, "matched": [m["page"] for m in matched]}
 
 
 def run_wiki_link(
@@ -376,6 +759,7 @@ def run_wiki_link(
         changed = 0
         scanned = 0
         linked_names: list[str] = []
+        patched_wiki: list[str] = []
         for path in _select_files(vault, rel, max_files, include_wiki_pages=include_wiki_pages):
             if not path.is_file():
                 logging.warning("wiki-link skip non-file %s", path)
@@ -451,11 +835,28 @@ def run_wiki_link(
                 "status": "linked" if names else "unchanged",
             }
             logging.info("wiki-link %s terms=%s", source_rel, names)
+            if names and not source_rel.startswith("Wiki/"):
+                try:
+                    patch = incremental_update_wiki_from_note(vault, source_rel, updated)
+                    patched_wiki.extend(patch.get("updated") or [])
+                except Exception as exc:  # noqa: BLE001
+                    logging.warning("wiki-link incremental patch %s: %s", source_rel, exc)
             # Persist often — full vault passes used to die mid-Raw and lose state.
             if scanned % 5 == 0 or names:
                 save_link_state(vault, state)
         save_link_state(vault, state)
-        return {"changed": changed, "scanned": scanned, "linked": linked_names, "index_fp": index_fp}
+        if patched_wiki:
+            try:
+                write_wiki_home(vault, load_state(vault))
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("wiki-link home refresh: %s", exc)
+        return {
+            "changed": changed,
+            "scanned": scanned,
+            "linked": linked_names,
+            "index_fp": index_fp,
+            "wiki_patched": patched_wiki,
+        }
     finally:
         lock.release()
 
@@ -469,13 +870,15 @@ def _model_confirm() -> Callable[[str, str], bool]:
     llm = make_chat_openai(config.default_model(), temperature=0, max_tokens=80)
 
     def confirm(name: str, sentence: str) -> bool:
+        from ..llm import extract_message_text
+
         resp = llm.invoke(
             [
                 SystemMessage(content="Ответь JSON {\"link\": true} только если слово в этой фразе — тот самый термин вики, а не случайный омоним."),
                 HumanMessage(content=f"term={name}\nфраза:\n{sentence}"),
             ]
         )
-        answer = resp.content if isinstance(resp.content, str) else str(resp.content)
+        answer = extract_message_text(resp, record_usage=False)
         try:
             data = json.loads(answer)
         except json.JSONDecodeError:

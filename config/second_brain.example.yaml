@@ -27,6 +27,8 @@ models:
   tools: your-tools-model
   vision: your-vision-model
   coder: your-coder-model
+  # OpenJev-2 / local classifier slot (aliases often: jev, openjev)
+  jev: jev
   # Speech-to-text: GigaAM (https://github.com/salute-developers/GigaAM) or Whisper/Qwen via /audio/transcriptions
   stt: v4_rnnt
   embeddings:
@@ -36,6 +38,13 @@ models:
   planner_candidates: []
   # Models that trigger longer VRAM swap cooldown when rotating between them
   heavy: []
+
+# Local OpenJev via llama-swap /v1/chat/completions (letter A/B/C/D). Optional JEV_MODE=systemone for TypeSafe.
+jev:
+  enabled: true
+  mode: chat_completions
+  max_tokens: 4
+  rerank_enabled: true
 
 # Optional: dedicated STT endpoint / language (secrets & vault stay in .env)
 audio:
@@ -66,11 +75,18 @@ harness:
   allow_delegate: true
 
 pipelines:
+  # Concurrent same-model chat (llama-server -np). Override: SECOND_BRAIN_CHAT_SLOTS=1..8
+  chat_slots: 3
   curate_decide:
+    # JEV = prior/filter tool for decide; agent still reads notes and regroups.
+    # Soft per-call timeout: generous but finite, so a wedged slot self-recovers.
     max_steps: 16
     max_tokens: 8192
+    timeout_sec: 1500
     tools:
       - sequentialthinking
+      - wiki_toc
+      - vault_links
       - vault_rag
       - vault_grep
       - obsidian_search
@@ -82,32 +98,30 @@ pipelines:
       - todowrite
       - todoread
   curate_stage:
-    max_steps: 32
-    max_tokens: 12288
+    # Batch stage loop is OFF by default (CURATION_INKLING_AGENT_LOOP=0). Cap kept low if re-enabled.
+    max_steps: 8
+    max_tokens: 8192
     tools:
       - sequentialthinking
+      - wiki_toc
+      - vault_links
       - vault_rag
       - vault_grep
       - obsidian_search
-      - obsidian_get
       - obsidian_list
-      - web_search
-      - fetch_url
-      - scrape_site
       - list_skills
       - load_skill
       - calendar_now
-      - vault_delete_safe
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
       - todowrite
       - todoread
   curate_write:
+    timeout_sec: 1800
     max_steps: 3
     max_tokens: 24576
     tools:
       - sequentialthinking
+      - wiki_toc
+      - vault_links
       - vault_rag
       - vault_grep
       - obsidian_get
@@ -119,6 +133,7 @@ pipelines:
       - vision_peek
       - transcribe_audio
       - delegate_to_inkling
+      - vault_deep_search
       - duckdb_query
       - duckdb_schema
       - jupyter_exec
@@ -129,6 +144,8 @@ pipelines:
     max_tokens: 4096
     tools:
       - sequentialthinking
+      - wiki_toc
+      - vault_links
       - vault_rag
       - vault_grep
       - obsidian_list
@@ -136,12 +153,14 @@ pipelines:
       - obsidian_search
       - list_skills
       - load_skill
-      - transcribe_audio
   wiki_write:
+    timeout_sec: 1800
     max_steps: 4
     max_tokens: 12288
     tools:
       - sequentialthinking
+      - wiki_toc
+      - vault_links
       - vault_rag
       - vault_grep
       - obsidian_get
@@ -151,7 +170,9 @@ pipelines:
       - load_skill
       - transcribe_audio
       - delegate_to_inkling
+      - vault_deep_search
   thought_write:
+    timeout_sec: 1800
     max_steps: 4
     max_tokens: 16384
     tools:
@@ -213,6 +234,8 @@ pipelines:
       - todowrite
       - todoread
   hybrid_planner:
+    # Soft timeout for MoE planner think; finite so a wedged slot is retried, not hung.
+    timeout_sec: 1500
     max_steps: 24
     max_tokens: 4096
     tools:
@@ -228,6 +251,9 @@ pipelines:
       - load_skill
       - todowrite
       - todoread
+      - plan_write_
+      - plan_update_
+      - plan_read_
       - duckdb_query
       - duckdb_schema
       - jupyter_exec
@@ -243,8 +269,6 @@ vault:
   families:
     - Ideas
     - Creative
-    - Startups
-    - AI
     - Work-Dev
     - Pet-Projects
     - Homelab

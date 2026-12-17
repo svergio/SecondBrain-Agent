@@ -53,6 +53,63 @@ def test_protected_rel() -> None:
     assert not is_protected_vault_rel("Startups/Note.md")
 
 
+def test_stash_restore_model_queue(tmp_path: Path) -> None:
+    (tmp_path / "Raw" / "_machine").mkdir(parents=True, exist_ok=True)
+    broker = ModelBroker(tmp_path, persist=True)
+    broker.enqueue("qwen4-35b-iq2", "decide", {"n": 1})
+    broker.enqueue("qwen4-35b-iq2", "synth", {"n": 2})
+    assert broker.queue_size("qwen4-35b-iq2") == 2
+    stashed = broker.stash_model_queue("qwen4-35b-iq2")
+    assert len(stashed) == 2
+    assert broker.queue_size("qwen4-35b-iq2") == 0
+    broker.enqueue("qwen4-35b-iq2", "new", {"n": 3})
+    broker.restore_model_queue("qwen4-35b-iq2", stashed)
+    assert broker.queue_size("qwen4-35b-iq2") == 3
+    stages = [j.get("stage") for j in broker.peek_queue("qwen4-35b-iq2")]
+    assert stages[:2] == ["decide", "synth"]
+    assert stages[2] == "new"
+
+
+def test_run_jev_batch_mid_batch_when_queue_blocked(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "Raw" / "_machine").mkdir(parents=True, exist_ok=True)
+    broker = ModelBroker(tmp_path, persist=True)
+    broker._state["active_model"] = "qwen4-35b-iq2"
+    broker.enqueue("qwen4-35b-iq2", "leftover", {"n": 1})
+    broker._save()
+
+    rotates: list[dict] = []
+
+    def fake_rotate(target, **kwargs):
+        rotates.append({"target": target, "allow_mid_batch": bool(kwargs.get("allow_mid_batch"))})
+        if not kwargs.get("allow_mid_batch") and broker.queue_size("qwen4-35b-iq2"):
+            raise RuntimeError(
+                f"Refuse rotate qwen4-35b-iq2 -> {target}: 1 jobs still queued on qwen4-35b-iq2. "
+                "Drain phase A completely first."
+            )
+        broker._state["active_model"] = target
+        broker._save()
+        return {"ok": True, "model": target}
+
+    monkeypatch.setattr(broker, "rotate_to", fake_rotate)
+    monkeypatch.setattr(
+        "second_brain.jev_client.jev_can_run_without_thrash",
+        lambda **_: False,
+    )
+
+    # Keep queue in place to force Refuse rotate -> mid-batch fallback.
+    out = broker.run_jev_batch(
+        lambda: "ok",
+        lock_name="test-jev",
+        skip_lock=True,
+        return_model="",
+        stash_parent_queue=False,
+        allow_mid_batch=False,
+    )
+    assert out == "ok"
+    assert any(r.get("allow_mid_batch") for r in rotates)
+    assert broker.queue_size("qwen4-35b-iq2") == 1
+
+
 if __name__ == "__main__":
     import tempfile
 

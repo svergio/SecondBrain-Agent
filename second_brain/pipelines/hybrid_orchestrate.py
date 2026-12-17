@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -20,8 +21,14 @@ from ..model_broker import ModelBroker
 from ..omlx_models import fetch_running_models, list_available_models
 from ..provider_health import wait_provider_or_stop
 from ..stop_flag import install_stop_handlers, request_stop, stop_requested
+from ..hybrid_checklist import (
+    evidence_from_cycle_result,
+    fingerprint as checklist_fingerprint,
+    mark_in_progress_result,
+)
 from ..tools import tool_vault_rag
 
+from ..skills import PLANNER_PRELOAD_DEFAULT, with_skills
 from .planner_context import build_planner_context, slim_metrics
 from .planner_vision import run_planner_vision_peek
 from .query import run_query
@@ -30,6 +37,7 @@ from .chat_clean import run_chat_clean
 from .chat_distill import iter_cleaned_sources, load_state as load_distill_state, run_chat_distill
 from .curation import run_curate_raw
 from .graph_lint import run_graph_lint
+from .family_review import run_family_review
 from .hubs import run_hubs_update
 from .intake import run_intake
 from .maintain import run_contradict_scan
@@ -37,6 +45,7 @@ from .orchestrate import status_snapshot
 from .promote import run_promote, run_promote_enqueue, run_promote_queued
 from .raw_drain import run_raw_drain
 from .thought import run_thought_batch
+from .user_bio import run_user_bio
 from .vlm_ingest import inbox_dir, run_vlm_ingest
 from .wiki import run_wiki_extract, run_wiki_write
 from .wiki_audit import run_wiki_audit
@@ -58,9 +67,11 @@ HYBRID_PIPELINE_COMMANDS = frozenset(
         "wiki-audit",
         "graph-lint",
         "hubs-update",
+        "family-review",
         "contradict-scan",
         "promote-queued",
         "promote-pick",
+        "user-bio",
         "vlm-ingest",
         "status",
     }
@@ -77,6 +88,7 @@ HYBRID_LIGHT_COMMANDS = frozenset(
 
 HYBRID_COMMANDS = HYBRID_PIPELINE_COMMANDS | HYBRID_LIGHT_COMMANDS
 
+# Keep in sync with config.pipeline_tools("hybrid_planner") / yaml — read-only + plan board.
 PLANNER_AGENT_TOOLS = frozenset(
     {
         "sequentialthinking",
@@ -87,19 +99,20 @@ PLANNER_AGENT_TOOLS = frozenset(
         "obsidian_list",
         "obsidian_get",
         "obsidian_search",
-        "obsidian_append",
-        "obsidian_patch",
-        "obsidian_put",
-        "vault_delete_safe",
-        "web_search",
-        "fetch_url",
-        "scrape_site",
         "list_skills",
         "load_skill",
+        "todowrite",
+        "todoread",
+        "plan_write_",
+        "plan_update_",
+        "plan_read_",
+        "duckdb_query",
+        "duckdb_schema",
+        "jupyter_exec",
     }
 )
 
-SELF_BROKERED_COMMANDS = frozenset({"curate-raw", "wiki-write"})
+SELF_BROKERED_COMMANDS = frozenset({"curate-raw", "wiki-write", "family-review"})
 
 BUSY_LOCKS = (
     "intake",
@@ -126,8 +139,28 @@ def _is_mainw_blip_text(err: str) -> bool:
             "http error 404",
             "503",
             "502",
+            "no route to host",
+            "errno 65",
+            "timed out",
+            "timeout",
+            "connection error",
+            "connecterror",
+            "connection reset",
+            "network is unreachable",
         )
     )
+
+
+def _try_ngrok_failover(reason: str) -> str:
+    """On ZT blip: drop FORCE pin, pin ngrok fallback if it probes. Returns active base."""
+    os.environ.pop("OMLX_API_BASE_FORCE", None)
+    os.environ.pop("LLM_API_BASE_FORCE", None)
+    config.invalidate_api_base_cache()
+    config.invalidate_planner_cache()
+    if config.promote_api_base_fallback(reason=reason):
+        return config.api_base()
+    config.invalidate_api_base_cache()
+    return config.api_base()
 
 
 def _enter_provider_dormant(broker: ModelBroker) -> bool:
@@ -151,11 +184,11 @@ class HybridPlan:
 
 
 def _hybrid_max_files() -> int:
-    raw = config.env("HYBRID_MAX_FILES", "5")
+    raw = config.env("HYBRID_MAX_FILES", "35")
     try:
-        return max(1, min(50, int(raw)))
+        return max(1, min(80, int(raw)))
     except ValueError:
-        return 5
+        return 35
 
 
 def _hybrid_max_items() -> int:
@@ -224,7 +257,59 @@ def _parse_plan_paths(data: dict[str, Any]) -> list[str]:
     return out[:25]
 
 
+def _wiki_folderish_names() -> set[str]:
+    return {"wiki"} | {f.casefold() for f in config.vault_families()}
+
+
 def _clamp_plan_paths(plan: HybridPlan) -> HybridPlan:
+    if plan.command == "wiki-write" and plan.paths:
+        folderish = _wiki_folderish_names()
+        before = list(plan.paths)
+        cleaned = [
+            p
+            for p in before
+            if (n := (p or "").strip())
+            and "/" not in n.replace("\\", "/")
+            and n.casefold() not in folderish
+        ]
+        if cleaned != before:
+            logging.info(
+                "[hybrid] wiki-write paths_rewritten before=%s after=%s",
+                before,
+                cleaned,
+            )
+        plan.paths = cleaned  # empty → batch drain of pending terms
+
+    if plan.command == "promote-pick" and plan.paths:
+        before = list(plan.paths)
+        valid: list[str] = []
+        for p in before:
+            rel = (p or "").strip().lstrip("/").replace("\\", "/")
+            if "/" not in rel or not rel.endswith(".md"):
+                continue
+            valid.append(rel)
+        if not valid and before:
+            fam = ""
+            first = str(before[0] or "").replace("\\", "/").strip("/")
+            if first and "/" not in first and not first.endswith(".md"):
+                fam = first
+            logging.warning(
+                "[hybrid] promote-pick paths invalid %s → rewrite family-review family=%s",
+                before,
+                fam or "(any)",
+            )
+            plan.command = "family-review"
+            plan.paths = [fam] if fam else []
+            plan.reason = (plan.reason or "") + ";rewrite:promote-pick_bare_paths"
+            return plan
+        if valid != before:
+            logging.info(
+                "[hybrid] promote-pick paths_rewritten before=%s after=%s",
+                before,
+                valid,
+            )
+        plan.paths = valid
+
     if not plan.paths:
         return plan
     cap = _hybrid_promote_max()
@@ -259,11 +344,102 @@ def _clamp_plan_batches(plan: HybridPlan) -> HybridPlan:
 
 
 def _idle_wiki_pending() -> int:
-    raw = config.env("HYBRID_IDLE_WIKI_PENDING", "50")
+    """Idle floor for wiki pending. Soft floors >0 mask real work — clamp to 0."""
+    raw = config.env("HYBRID_IDLE_WIKI_PENDING", "0")
     try:
-        return max(0, int(raw))
+        n = max(0, int(raw))
     except ValueError:
-        return 50
+        return 0
+    if n > 0:
+        logging.warning(
+            "[hybrid] HYBRID_IDLE_WIKI_PENDING=%s ignored; clamping to 0 (any pending is work)",
+            n,
+        )
+        return 0
+    return 0
+
+
+def _wiki_pending(snapshot: dict[str, Any]) -> int:
+    wiki = snapshot.get("wiki_stats") or {}
+    try:
+        return int(wiki.get("pending") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _snapshot_has_work(snapshot: dict[str, Any]) -> bool:
+    idle = _idle_wiki_pending()
+    pending = _wiki_pending(snapshot)
+    backlog = snapshot.get("distill_backlog")
+    backlog_unknown = backlog is None
+    backlog_n = int(backlog) if isinstance(backlog, int) else 0
+    root_bots = int(snapshot.get("root_bots") or 0)
+    promote_q = int(snapshot.get("promote_queued") or 0)
+    raw_flat = int(snapshot.get("raw_remaining_flat") or 0)
+    raw_stats = snapshot.get("raw_stats") or {}
+    raw_review = int(raw_stats.get("review") or 0)
+    return (
+        pending > idle
+        or backlog_n > 0
+        or backlog_unknown
+        or root_bots > 0
+        or promote_q > 0
+        or raw_flat > 0
+        or raw_review > 0
+    )
+
+
+def _guard_stop_plan(plan: HybridPlan, snapshot: dict[str, Any]) -> HybridPlan:
+    """Never honor stop/idle while snapshot still shows vault work."""
+    if plan.action != "stop" and plan.source != "stop_idle":
+        return plan
+    if not _snapshot_has_work(snapshot):
+        return plan
+    logging.warning(
+        "[hybrid] stop blocked — backlog remains (wiki_pending=%s distill=%s root_bots=%s promote_q=%s); fallback",
+        _wiki_pending(snapshot),
+        snapshot.get("distill_backlog"),
+        snapshot.get("root_bots"),
+        snapshot.get("promote_queued"),
+    )
+    return fallback_plan(snapshot)
+
+
+def _step_has_real_progress(command: str, result: dict[str, Any] | None) -> bool:
+    """Checklist done only on explicit ok + measurable delta (missing ok ≠ success)."""
+    res = result or {}
+    if res.get("error"):
+        return False
+    if res.get("ok") is not True:
+        return False
+    for key in (
+        "written",
+        "deleted_noise",
+        "promoted",
+        "items",
+        "linked",
+        "healed",
+        "migrated",
+    ):
+        val = res.get(key)
+        if isinstance(val, list) and val:
+            return True
+        if isinstance(val, int) and val > 0:
+            return True
+    for key in ("promoted_ok", "queued", "wrote", "picked", "updated", "pages"):
+        try:
+            if int(res.get(key) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    # Light/status commands: explicit ok is enough when no numeric delta exists
+    if command in {"status", "user-bio", "hubs-update", "graph-lint", "vision-peek"}:
+        return True
+    if command in {"vault-rag-search", "web-research", "query"} and (
+        res.get("text") or res.get("answer") or res.get("hits")
+    ):
+        return True
+    return False
 
 
 def _busy_map(vault: Path) -> dict[str, int | None]:
@@ -273,14 +449,15 @@ def _busy_map(vault: Path) -> dict[str, int | None]:
     return out
 
 
-def _distill_backlog(vault: Path) -> int:
+def _distill_backlog(vault: Path) -> int | None:
+    """Return backlog count, or None when enumeration failed (unknown ≠ zero)."""
     state = load_distill_state(vault)
     try:
         sources = iter_cleaned_sources(vault, force=False, prefixes=None, state=state)
         return len(sources)
     except Exception:  # noqa: BLE001
-        return 0
-
+        logging.warning("[hybrid] distill_backlog enumeration failed — treating as unknown")
+        return None
 
 def _vlm_inbox_count(vault: Path) -> int:
     inbox = vault / "Raw" / "_machine" / "vlm-inbox"
@@ -305,6 +482,29 @@ def enrich_snapshot(vault: Path) -> dict[str, Any]:
     snap["vlm_inbox_count"] = _vlm_inbox_count(vault)
     research = vault / "Raw" / "_machine" / "log" / "current" / "hybrid-research.jsonl"
     snap["has_research_log"] = research.is_file()
+    try:
+        from .curation import load_curation_state
+
+        cstate = load_curation_state(vault)
+        failed_map = cstate.get("failed_attempts") or {}
+        rows: list[dict[str, Any]] = []
+        if isinstance(failed_map, dict):
+            for rel, entry in list(failed_map.items())[:5]:
+                if not isinstance(entry, dict):
+                    continue
+                probs = entry.get("problems") or entry.get("reason") or []
+                if isinstance(probs, str):
+                    probs = [probs]
+                rows.append(
+                    {
+                        "rel": str(rel),
+                        "count": int(entry.get("count") or 0),
+                        "problems": [str(p) for p in list(probs)[:4]],
+                    }
+                )
+        snap["curate_failed_attempts"] = rows
+    except Exception:  # noqa: BLE001
+        snap["curate_failed_attempts"] = []
     return snap
 
 
@@ -368,81 +568,130 @@ def _cap_items(n: int) -> int:
     return max(1, min(n or _hybrid_max_items(), _hybrid_max_items()))
 
 
-def fallback_plan(snapshot: dict[str, Any]) -> HybridPlan:
+def fallback_plan(
+    snapshot: dict[str, Any],
+    *,
+    exclude_commands: frozenset[str] | set[str] | None = None,
+) -> HybridPlan:
+    """Deterministic plan when the LLM planner fails/times out — keep draining real work."""
     busy = snapshot.get("busy") or {}
-    if any(busy.get(k) for k in ("intake", "chat-distill", "wiki-write")):
+    if any(busy.get(k) for k in BUSY_LOCKS):
         return HybridPlan("wait", "", "gpu_busy", 0, 0, "fallback")
 
-    wiki = snapshot.get("wiki_stats") or {}
-    pending = int(wiki.get("pending") or 0)
+    pending = _wiki_pending(snapshot)
     idle_thresh = _idle_wiki_pending()
-    backlog = int(snapshot.get("distill_backlog") or 0)
+    backlog_raw = snapshot.get("distill_backlog")
+    backlog_unknown = backlog_raw is None
+    backlog = int(backlog_raw) if isinstance(backlog_raw, int) else 0
     root_bots = int(snapshot.get("root_bots") or 0)
     promote_q = int(snapshot.get("promote_queued") or 0)
     searx_ok = snapshot.get("searx") == "ok"
-
-    if pending <= idle_thresh and backlog == 0 and root_bots == 0 and promote_q == 0:
-        raw_stats = snapshot.get("raw_stats") or {}
-        failed = int(raw_stats.get("failed") or 0)
-        if failed < 5:
-            return HybridPlan("stop", "", "idle", 0, 0, "stop_idle")
-
-    cap_f = _hybrid_max_files()
-    cap_i = _hybrid_max_items()
-
     raw_stats = snapshot.get("raw_stats") or {}
     raw_flat = int(snapshot.get("raw_remaining_flat") or 0)
     raw_review = int(raw_stats.get("review") or 0)
-    # Prefer 200k curate-raw (group/delete) over 1:1 thought-batch / intake when Raw has work
+    failed = int(raw_stats.get("failed") or 0)
+    skip = {str(c).strip() for c in (exclude_commands or ()) if str(c).strip()}
+
+    cap_f = _hybrid_max_files()
+    cap_i = _hybrid_max_items()
+    candidates: list[HybridPlan] = []
+
+    def _add(cmd: str, reason: str, *, files: int = 0, items: int = 0, clamp: bool = False) -> None:
+        plan = HybridPlan("run", cmd, reason, files, items, "fallback")
+        candidates.append(_clamp_plan_batches(plan) if clamp else plan)
+
     if root_bots > 0 or raw_flat > 0 or raw_review > 0:
-        return HybridPlan(
-            "run",
-            "curate-raw",
-            "curate_and_group_raw",
-            max(cap_f, 15),
-            cap_i,
-            "fallback",
-        )
+        _add("curate-raw", "curate_and_group_raw", files=max(cap_f, 15), items=cap_i)
     if backlog > 0:
-        return HybridPlan("run", "chat-distill", "distill_backlog", cap_f, cap_i, "fallback")
-    if backlog == 0 and pending > idle_thresh:
-        return HybridPlan("run", "intake", "raw_queue", cap_f, cap_i, "fallback")
-    if searx_ok and pending > idle_thresh:
-        return _clamp_plan_batches(
-            HybridPlan(
-                "run",
-                "wiki-write",
-                "wiki_pending batch",
-                cap_f,
-                min(cap_i, _hybrid_wiki_batch_max()),
-                "fallback",
-            )
-        )
-    if searx_ok:
-        return _clamp_plan_batches(
-            HybridPlan(
-                "run",
-                "wiki-search",
-                "wiki_gaps batch",
-                min(cap_f, _hybrid_wiki_batch_max()),
-                cap_i,
-                "fallback",
-            )
-        )
-    if int(snapshot.get("raw_remaining_flat") or 0) > 0:
-        return HybridPlan("run", "raw-drain", "flat_raw", cap_f, cap_i, "fallback")
+        _add("chat-distill", "distill_backlog", files=cap_f, items=cap_i)
     if promote_q > 0:
-        return _clamp_plan_batches(
-            HybridPlan(
-                "run",
-                "promote-queued",
-                "promote_queue batch",
-                cap_f,
-                min(cap_i, _hybrid_promote_max()),
-                "fallback",
-            )
+        _add(
+            "promote-queued",
+            "promote_queue batch",
+            files=cap_f,
+            items=min(cap_i, _hybrid_promote_max()),
+            clamp=True,
         )
-    return HybridPlan("run", "status", "heartbeat", 0, 0, "fallback")
+    if searx_ok and pending > idle_thresh:
+        _add(
+            "wiki-write",
+            "wiki_pending batch",
+            files=cap_f,
+            items=min(cap_i, _hybrid_wiki_batch_max()),
+            clamp=True,
+        )
+    if not searx_ok and pending > idle_thresh:
+        _add("family-review", "searx_down_pivot_family", files=cap_f, items=cap_i)
+        _add("hubs-update", "searx_down_pivot_hubs")
+        _add("user-bio", "searx_down_pivot_bio")
+    if searx_ok and pending <= idle_thresh:
+        _add(
+            "wiki-search",
+            "wiki_gaps batch",
+            files=min(cap_f, _hybrid_wiki_batch_max()),
+            items=cap_i,
+            clamp=True,
+        )
+    _add("status", "heartbeat")
+
+    for plan in candidates:
+        if plan.command not in skip:
+            return plan
+
+    if (
+        pending <= idle_thresh
+        and backlog == 0
+        and not backlog_unknown
+        and root_bots == 0
+        and promote_q == 0
+        and failed < 5
+        and not skip
+    ):
+        return HybridPlan("stop", "", "idle", 0, 0, "stop_idle")
+    return HybridPlan("run", "status", "fallback_all_excluded", 0, 0, "fallback")
+
+
+def _checklist_hint_path(vault: Path) -> Path:
+    return vault / "Raw" / "_machine" / "hybrid-checklist.hint"
+
+
+def _write_checklist_stuck_hint(vault: Path, command: str, streak: int) -> None:
+    path = _checklist_hint_path(vault)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        (
+            f"ANTI-LOOP: command `{command}` repeated {streak} times with no checkbox status change.\n"
+            "Call plan_update_ / plan_write_ to revise the board, then dispatch a DIFFERENT command "
+            "(or stop). Do not re-dispatch the same command until a checkbox status changes.\n"
+        ),
+        encoding="utf-8",
+    )
+
+
+def _clear_checklist_hint(vault: Path) -> None:
+    path = _checklist_hint_path(vault)
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def checklist_command_blocked(
+    vault: Path,
+    command: str,
+    *,
+    last_command: str,
+    command_streak: int,
+    last_fp: str,
+    threshold: int = 3,
+) -> bool:
+    """True when the same command repeats without checklist progress (TG-style anti-loop)."""
+    cmd = (command or "").strip()
+    if not cmd or cmd != (last_command or "").strip():
+        return False
+    if command_streak < threshold:
+        return False
+    return checklist_fingerprint(vault=vault) == (last_fp or "")
 
 
 def _apply_circuit_breaker(
@@ -457,61 +706,32 @@ def _apply_circuit_breaker(
         return plan
     if no_progress_curate_streak < 2 and flat_raw_unchanged_streak < 3:
         return plan
+    raw_flat = int(snapshot.get("raw_remaining_flat") or 0)
+    root_bots = int(snapshot.get("root_bots") or 0)
+    if raw_flat > 0 or root_bots > 0:
+        logging.warning(
+            "[hybrid] circuit-breaker suppressed — Raw still present "
+            "(flat=%d root_bots=%d no_progress=%d flat_unchanged=%d); staying on curate-raw",
+            raw_flat,
+            root_bots,
+            no_progress_curate_streak,
+            flat_raw_unchanged_streak,
+        )
+        return plan
     logging.warning(
         "[hybrid] circuit-breaker tripped on curate-raw "
         "(no_progress_streak=%d flat_raw_unchanged_streak=%d) — pivoting away from curate-raw",
         no_progress_curate_streak,
         flat_raw_unchanged_streak,
     )
-    wiki = snapshot.get("wiki_stats") or {}
-    pending = int(wiki.get("pending") or 0)
-    idle_thresh = _idle_wiki_pending()
-    backlog = int(snapshot.get("distill_backlog") or 0)
-    promote_q = int(snapshot.get("promote_queued") or 0)
-    searx_ok = snapshot.get("searx") == "ok"
-    cap_f = _hybrid_max_files()
-    cap_i = _hybrid_max_items()
     reason = (
         f"circuit_breaker:curate-raw(no_progress={no_progress_curate_streak},"
         f"flat_unchanged={flat_raw_unchanged_streak})"
     )
-    if searx_ok and pending > idle_thresh:
-        return _clamp_plan_batches(
-            HybridPlan(
-                "run",
-                "wiki-write",
-                reason,
-                cap_f,
-                min(cap_i, _hybrid_wiki_batch_max()),
-                "circuit_breaker",
-            )
-        )
-    if searx_ok:
-        return _clamp_plan_batches(
-            HybridPlan(
-                "run",
-                "wiki-search",
-                reason,
-                min(cap_f, _hybrid_wiki_batch_max()),
-                cap_i,
-                "circuit_breaker",
-            )
-        )
-    if backlog > 0:
-        return HybridPlan("run", "chat-distill", reason, cap_f, cap_i, "circuit_breaker")
-    if promote_q > 0:
-        return _clamp_plan_batches(
-            HybridPlan(
-                "run",
-                "promote-queued",
-                reason,
-                cap_f,
-                min(cap_i, _hybrid_promote_max()),
-                "circuit_breaker",
-            )
-        )
-    return HybridPlan("stop", "", reason, 0, 0, "stop_idle")
-
+    pivoted = fallback_plan(snapshot, exclude_commands={"curate-raw"})
+    pivoted.reason = f"{reason};{pivoted.reason}"
+    pivoted.source = "circuit_breaker"
+    return _guard_stop_plan(pivoted, snapshot)
 
 def _planner_message_text(resp: Any) -> str:
     """Inkling often puts tokens in reasoning_content when content is empty."""
@@ -578,17 +798,27 @@ def _oneshot_plan_llm(
 ) -> HybridPlan:
     mini = slim_metrics(snapshot)
     bundle = build_planner_context(vault, metrics=mini)
-    system = config.load_prompt("orchestrate_plan.md", "Output JSON only.")
+    system = with_skills(
+        config.load_prompt("orchestrate_plan.md", "Output JSON only."),
+        PLANNER_PRELOAD_DEFAULT,
+        max_chars=10_000,
+    )
     user = f"## Metrics\n{json.dumps(mini, ensure_ascii=False, indent=2)}\n\n## Vault context\n{bundle}"
     planner_max_tokens = config.pipeline_max_tokens("hybrid_planner", default=2048)
+    pto = config.adaptive_chat_timeout_sec(
+        pipeline="hybrid_planner",
+        steps=1,
+        input_chars=len(system) + len(user),
+        env_override=config.env("HYBRID_PLANNER_TIMEOUT_SEC", ""),
+    )
     llm = make_planner_chat_openai(
         model,
         base_url=pbase,
         thinking=False,
         temperature=0.1,
         max_tokens=planner_max_tokens,
-        timeout=240,
-        max_retries=1,
+        timeout=pto,
+        max_retries=config.chat_http_retries(pto),
     )
     resp = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
     content = _planner_message_text(resp)
@@ -616,15 +846,21 @@ def _agent_plan_loop(
     tools_id = (config.agent_model() or "").strip().lower()
     is_inkling = "inkling" in (model or "").lower() or bool(tools_id and tools_id in (model or "").lower())
     base_plan_prompt = config.load_prompt("orchestrate_plan.md", "Output JSON only.")
-    system = (
-        config.load_prompt("inkling_orchestrator.md", base_plan_prompt)
-        if is_inkling
-        else base_plan_prompt
+    system = with_skills(
+        (
+            config.load_prompt("inkling_orchestrator.md", base_plan_prompt)
+            if is_inkling
+            else base_plan_prompt
+        ),
+        PLANNER_PRELOAD_DEFAULT,
+        max_chars=10_000,
     )
     task = (
         f"## Metrics\n{json.dumps(mini, ensure_ascii=False, indent=2)}\n\n"
         f"## Vault context\n{bundle}\n\n"
-        "Use tools (RAG, grep, Obsidian, SearX, scrape_site, safe vault edits) if the bundle is not enough. "
+        "Use read-only tools (vault_rag, vault_grep, obsidian_list/get/search) only if the bundle is not enough. "
+        "Do not modify the vault. Maintain Hybrid checklist via plan_write_/plan_update_/plan_read_ "
+        "(mark the next vault step in_progress before dispatching). "
         "When done, reply with a single JSON object only: "
         "action, command, reason, paths[] (concrete vault .md or wiki term names), "
         "max_files, max_items; optional q, url, web; wiki_scope batch|full."
@@ -632,6 +868,13 @@ def _agent_plan_loop(
     logging.info("[hybrid] phase=plan agent_loop steps=%s bundle_chars=%s", max_steps, len(bundle))
     sid = f"hybrid-planner-{run_id}" if run_id else "hybrid-planner"
     planner_max_tokens = config.pipeline_max_tokens("hybrid_planner", default=2048)
+    pto = config.adaptive_chat_timeout_sec(
+        pipeline="hybrid_planner",
+        steps=max_steps,
+        input_chars=len(system) + len(task),
+        env_override=config.env("HYBRID_PLANNER_TIMEOUT_SEC", ""),
+    )
+    logging.info("[hybrid] phase=plan chat_timeout_sec=%.0f http_retries=%s", pto, config.chat_http_retries(pto))
     result = run_agent_loop(
         task,
         model=model,
@@ -640,13 +883,14 @@ def _agent_plan_loop(
         max_steps=max_steps,
         max_tokens=planner_max_tokens,
         system_prompt=system,
-        include_tools=PLANNER_AGENT_TOOLS,
+        include_tools=set(config.pipeline_tools("hybrid_planner", PLANNER_AGENT_TOOLS)),
         agent_name="hybrid-planner",
         session_id=sid,
         run_id=run_id,
         enable_history=True,
         enable_grounding=True,
         enable_delegate=False,
+        timeout=pto,
     )
     _append_jsonl(
         vault,
@@ -664,16 +908,18 @@ def _agent_plan_loop(
     content = str(result.get("answer") or "")
     data = _extract_json(content)
     if not data:
-        try:
-            pto = float(config.env("HYBRID_PLANNER_TIMEOUT_SEC", "600") or "600")
-        except ValueError:
-            pto = 600.0
+        retry_to = config.adaptive_chat_timeout_sec(
+            pipeline="hybrid_planner",
+            steps=1,
+            input_chars=len(content),
+            env_override=config.env("HYBRID_PLANNER_TIMEOUT_SEC", ""),
+        )
         retry = make_planner_chat_openai(
             model,
             base_url=pbase,
             temperature=0.0,
             max_tokens=512,
-            timeout=pto,
+            timeout=retry_to,
             max_retries=0,
         )
         resp = retry.invoke(
@@ -696,7 +942,18 @@ def _run_promote_pick(vault: Path, paths: list[str], *, max_items: int) -> dict[
         return {"ok": False, "error": "promote-pick requires paths[] from planner"}
     results: list[dict[str, Any]] = []
     for rel in paths[:max_items]:
-        rel = rel.strip().lstrip("/")
+        rel = rel.strip().lstrip("/").replace("\\", "/")
+        if "/" not in rel:
+            logging.info(
+                "promote-pick skip %s: need Family/note.md, not a bare folder name",
+                rel,
+            )
+            results.append({"ok": False, "rel": rel, "error": "bare_folder_not_note"})
+            continue
+        if not (vault / rel).is_file():
+            logging.info("promote-pick skip %s: FileNotFound", rel)
+            results.append({"ok": False, "rel": rel, "error": "FileNotFound"})
+            continue
         try:
             run_promote_enqueue(vault, rel, reason="planner-pick")
         except Exception as exc:  # noqa: BLE001
@@ -706,7 +963,12 @@ def _run_promote_pick(vault: Path, paths: list[str], *, max_items: int) -> dict[
         except Exception as exc:  # noqa: BLE001
             results.append({"ok": False, "rel": rel, "error": str(exc)})
     ok_n = sum(1 for r in results if r.get("ok"))
-    return {"ok": True, "promoted_ok": ok_n, "paths": paths[:max_items], "items": results}
+    return {
+        "ok": ok_n > 0,
+        "promoted_ok": ok_n,
+        "paths": paths[:max_items],
+        "items": results,
+    }
 
 
 def plan_next(
@@ -727,7 +989,7 @@ def plan_next(
     agent_steps = _planner_agent_steps()
     try:
         if agent_steps > 0:
-            return _agent_plan_loop(
+            plan = _agent_plan_loop(
                 vault,
                 snapshot,
                 model=model,
@@ -736,11 +998,12 @@ def plan_next(
                 max_steps=agent_steps,
                 run_id=run_id,
             )
-        return _oneshot_plan_llm(vault, snapshot, model=model, pbase=pbase, plan_src=plan_src)
+        else:
+            plan = _oneshot_plan_llm(vault, snapshot, model=model, pbase=pbase, plan_src=plan_src)
+        return _guard_stop_plan(plan, snapshot)
     except Exception as exc:  # noqa: BLE001
         logging.warning("hybrid planner failed (%s @ %s): %s; fallback", model, pbase, exc)
-        return fallback_plan(snapshot)
-
+        return _guard_stop_plan(fallback_plan(snapshot), snapshot)
 
 def _run_step(
     vault: Path,
@@ -754,7 +1017,7 @@ def _run_step(
     mi = plan.max_items or _hybrid_max_items()
 
     if cmd == "curate-raw":
-        return run_curate_raw(vault, max_files=max(mf, 15), max_write_tasks=mi)
+        return run_curate_raw(vault, max_files=max(mf, 35), max_write_tasks=mi)
     if cmd == "chat-clean":
         return run_chat_clean(vault, max_files=mf)
     if cmd == "chat-distill":
@@ -767,17 +1030,23 @@ def _run_step(
         return run_thought_batch(vault, model=model, max_items=mi, max_tokens=1800, pause_ms=200)
     if cmd == "raw-drain":
         return run_raw_drain(vault, dry_run=False, force=False)
+    if cmd in ("wiki-search", "wiki-extract", "wiki-write", "wiki-link", "wiki-audit"):
+        try:
+            run_user_bio(vault)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("user-bio before %s: %s", cmd, exc)
     if cmd == "wiki-search":
         return run_wiki_search(vault, model=model, max_files=mf, max_tokens=1200)
     if cmd == "wiki-extract":
         return run_wiki_extract(vault, model=model, max_files=mf, max_tokens=1400)
     if cmd == "wiki-write":
+        picks = [p for p in (plan.paths or []) if (p or "").strip()]
         return run_wiki_write(
             vault,
             model=model,
             max_items=mi,
             loop=False,
-            pick_names=plan.paths or None,
+            pick_names=picks or None,
         )
     if cmd == "wiki-link":
         return run_wiki_link(vault, max_files=mf or 20)
@@ -788,13 +1057,35 @@ def _run_step(
     if cmd == "graph-lint":
         return run_graph_lint(vault, enqueue=True)
     if cmd == "hubs-update":
-        return run_hubs_update(vault, apply=hubs_apply)
+        # Dry-run hubs never create _HOME.md, so the planner re-queued wiki-link forever.
+        apply_hubs = hubs_apply or config.env("HYBRID_HUBS_APPLY", "1").strip() != "0"
+        return run_hubs_update(vault, apply=apply_hubs)
+    if cmd == "family-review":
+        fam = ""
+        if plan.paths:
+            first = str(plan.paths[0] or "").replace("\\", "/").strip("/")
+            fam = first.split("/", 1)[0] if first else ""
+            if fam.endswith(".md"):
+                fam = ""
+        return run_family_review(
+            vault,
+            family=fam,
+            max_notes=max(5, mi or 20),
+            dry_run=False,
+            model=model,
+        )
     if cmd == "contradict-scan":
         return run_contradict_scan(vault, max_pairs=20)
     if cmd == "promote-queued":
         return run_promote_queued(vault, max_items=mi, only_sources=plan.paths or None)
     if cmd == "promote-pick":
+        try:
+            run_user_bio(vault)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("user-bio before promote-pick: %s", exc)
         return _run_promote_pick(vault, plan.paths, max_items=mi)
+    if cmd == "user-bio":
+        return run_user_bio(vault)
     if cmd == "vlm-ingest":
         inbox = inbox_dir(vault)
         return run_vlm_ingest(vault, inbox, max_items=min(mi, 20))
@@ -870,6 +1161,9 @@ def run_hybrid_orchestrate(
     no_progress_curate_streak = 0
     flat_raw_unchanged_streak = 0
     prev_raw_flat: int | None = None
+    last_command = ""
+    command_streak = 0
+    last_checklist_fp = checklist_fingerprint(vault=vault)
 
     while n < max_c:
         if stop_requested():
@@ -889,6 +1183,8 @@ def run_hybrid_orchestrate(
         except Exception as exc:  # noqa: BLE001
             logging.error("[hybrid] plan rotate failed: %s", exc)
             if _is_mainw_blip_text(str(exc)):
+                resolved_base = _try_ngrok_failover("plan_rotate")
+                snap["planner_base"] = resolved_base
                 streak = broker.note_blip(hit=True)
                 if streak >= config.outage_fail_streak_to_dormant():
                     logging.error("[hybrid] provider outage after plan_rotate — dormant")
@@ -899,6 +1195,7 @@ def run_hybrid_orchestrate(
                             "dormant": True,
                             "reason": "provider_outage",
                             "blip_streak": streak,
+                            "base": resolved_base,
                         }
                     )
                     if not _enter_provider_dormant(broker):
@@ -957,8 +1254,23 @@ def run_hybrid_orchestrate(
                 "distill_backlog": snap.get("distill_backlog"),
                 "root_bots": snap.get("root_bots"),
             },
+            "checklist_fp": checklist_fingerprint(vault=vault),
         }
 
+        plan = _guard_stop_plan(plan, snap)
+        cycle_rec["plan"] = {
+            "action": plan.action,
+            "command": plan.command,
+            "reason": plan.reason,
+            "source": plan.source,
+            "max_files": plan.max_files,
+            "max_items": plan.max_items,
+            "q": plan.q,
+            "url": plan.url,
+            "web": plan.web,
+            "wiki_scope": plan.wiki_scope,
+            "paths": plan.paths,
+        }
         if plan.action == "stop" or plan.source == "stop_idle":
             cycle_rec["stopped"] = True
             cycles.append(cycle_rec)
@@ -969,12 +1281,99 @@ def run_hybrid_orchestrate(
             time.sleep(max(5, sleep_seconds))
             continue
 
+        if plan.action == "run" and checklist_command_blocked(
+            vault,
+            plan.command,
+            last_command=last_command,
+            command_streak=command_streak,
+            last_fp=last_checklist_fp,
+        ):
+            streak_n = command_streak + 1
+            logging.warning(
+                "[hybrid] checklist anti-loop blocked command=%s streak=%s fp=%s — forced pivot",
+                plan.command,
+                streak_n,
+                last_checklist_fp,
+            )
+            _write_checklist_stuck_hint(vault, plan.command, streak_n)
+            pivoted = fallback_plan(snap, exclude_commands={plan.command})
+            cycle_rec["skipped"] = "CHECKLIST_STUCK"
+            cycle_rec["command_streak"] = streak_n
+            cycle_rec["pivot"] = {
+                "command": pivoted.command,
+                "reason": pivoted.reason,
+                "source": pivoted.source,
+            }
+            command_streak = 0
+            last_command = ""
+            if pivoted.action == "run" and pivoted.command and pivoted.command != plan.command:
+                plan = pivoted
+                cycle_rec["plan"] = {
+                    "action": plan.action,
+                    "command": plan.command,
+                    "reason": plan.reason,
+                    "source": plan.source,
+                    "max_files": plan.max_files,
+                    "max_items": plan.max_items,
+                    "q": plan.q,
+                    "url": plan.url,
+                    "web": plan.web,
+                    "wiki_scope": plan.wiki_scope,
+                    "paths": plan.paths,
+                }
+            else:
+                cycles.append(cycle_rec)
+                time.sleep(max(3, sleep_seconds))
+                continue
+
         searx_ok = snap.get("searx") == "ok"
         if plan.command in ("wiki-search", "wiki-extract", "wiki-write", "wiki-audit") and not searx_ok:
+            logging.warning(
+                "[hybrid] SEARCH_DOWN for %s — forced non-wiki pivot",
+                plan.command,
+            )
+            pivoted = fallback_plan(
+                snap,
+                exclude_commands={
+                    "wiki-search",
+                    "wiki-extract",
+                    "wiki-write",
+                    "wiki-audit",
+                    plan.command,
+                },
+            )
             cycle_rec["skipped"] = "SEARCH_DOWN"
-            cycles.append(cycle_rec)
-            time.sleep(max(3, sleep_seconds))
-            continue
+            cycle_rec["pivot"] = {
+                "command": pivoted.command,
+                "reason": pivoted.reason,
+                "source": pivoted.source,
+            }
+            command_streak = 0
+            last_command = ""
+            if pivoted.action == "run" and pivoted.command and pivoted.command not in {
+                "wiki-search",
+                "wiki-extract",
+                "wiki-write",
+                "wiki-audit",
+            }:
+                plan = pivoted
+                cycle_rec["plan"] = {
+                    "action": plan.action,
+                    "command": plan.command,
+                    "reason": plan.reason,
+                    "source": plan.source,
+                    "max_files": plan.max_files,
+                    "max_items": plan.max_items,
+                    "q": plan.q,
+                    "url": plan.url,
+                    "web": plan.web,
+                    "wiki_scope": plan.wiki_scope,
+                    "paths": plan.paths,
+                }
+            else:
+                cycles.append(cycle_rec)
+                time.sleep(max(3, sleep_seconds))
+                continue
 
         exec_model = config.model_for_command(plan.command)
         # PHASE execute: one rotate to worker model, unless command manages its own ModelBroker phases
@@ -992,12 +1391,14 @@ def run_hybrid_orchestrate(
                 cycle_rec["result"] = {"ok": False, "error": f"exec_rotate: {exc}"}
                 cycles.append(cycle_rec)
                 if _is_mainw_blip_text(str(exc)):
+                    resolved_base = _try_ngrok_failover("exec_rotate")
                     streak = broker.note_blip(hit=True)
                     if streak >= config.outage_fail_streak_to_dormant():
                         logging.error("[hybrid] provider outage after exec_rotate — dormant")
                         cycle_rec["dormant"] = True
                         cycle_rec["reason"] = "provider_outage"
                         cycle_rec["blip_streak"] = streak
+                        cycle_rec["base"] = resolved_base
                         if not _enter_provider_dormant(broker):
                             cycle_rec["stopped"] = True
                             break
@@ -1025,18 +1426,41 @@ def run_hybrid_orchestrate(
         except Exception as exc:  # noqa: BLE001
             logging.exception("hybrid step %s failed", plan.command)
             cycle_rec["result"] = {"ok": False, "error": str(exc)}
+        res_dict = cycle_rec.get("result") or {}
+        step_ok = _step_has_real_progress(plan.command, res_dict)
+        try:
+            marked = mark_in_progress_result(
+                ok=step_ok,
+                evidence=evidence_from_cycle_result(plan.command, res_dict),
+                vault=vault,
+            )
+            if marked:
+                cycle_rec["checklist_auto"] = True
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[hybrid] checklist auto-mark failed: %s", exc)
+        new_fp = checklist_fingerprint(vault=vault)
+        if plan.command == last_command and new_fp == last_checklist_fp:
+            command_streak += 1
+        else:
+            command_streak = 1
+            _clear_checklist_hint(vault)
+        last_command = plan.command
+        last_checklist_fp = new_fp
+        cycle_rec["command_streak"] = command_streak
+        cycle_rec["checklist_fp_after"] = new_fp
         if plan.command == "curate-raw":
-            res_dict = cycle_rec.get("result") or {}
             written_n = len(res_dict.get("written") or [])
             deleted_n = len(res_dict.get("deleted_noise") or [])
+            failed_n = len(res_dict.get("failed") or [])
             before_flat = int(snap.get("raw_remaining_flat") or 0)
             after_flat = int(res_dict.get("raw_remaining_flat", before_flat) or 0)
-            if written_n == 0 and deleted_n == 0:
+            # Verify-fail attempts are not idle — only true zero-work cycles count.
+            if written_n == 0 and deleted_n == 0 and failed_n == 0:
                 no_progress_curate_streak += 1
             else:
                 no_progress_curate_streak = 0
             ref_flat = prev_raw_flat if prev_raw_flat is not None else before_flat
-            if after_flat >= ref_flat and deleted_n == 0:
+            if after_flat >= ref_flat and deleted_n == 0 and written_n == 0:
                 flat_raw_unchanged_streak += 1
             else:
                 flat_raw_unchanged_streak = 0
@@ -1047,17 +1471,20 @@ def run_hybrid_orchestrate(
         cycles.append(cycle_rec)
         err_txt = str((cycle_rec.get("result") or {}).get("error") or "")
         if err_txt and _is_mainw_blip_text(err_txt):
+            resolved_base = _try_ngrok_failover(f"after_{plan.command}")
             streak = broker.note_blip(hit=True)
             logging.warning(
-                "[hybrid] MainW blip after %s streak=%s — burst/dormant",
+                "[hybrid] MainW blip after %s streak=%s base=%s — burst/dormant",
                 plan.command,
                 streak,
+                resolved_base,
             )
             if streak >= config.outage_fail_streak_to_dormant():
                 logging.error("[hybrid] provider outage after %s — dormant", plan.command)
                 cycle_rec["dormant"] = True
                 cycle_rec["reason"] = "provider_outage"
                 cycle_rec["blip_streak"] = streak
+                cycle_rec["base"] = resolved_base
                 if not _enter_provider_dormant(broker):
                     cycle_rec["stopped"] = True
                     break

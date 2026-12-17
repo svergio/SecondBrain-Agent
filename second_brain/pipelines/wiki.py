@@ -1,18 +1,25 @@
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import json
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from ..llm import extract_message_text, make_chat_openai
+from ..llm import extract_message_text, finish_reason_of, make_chat_openai
 
 from .. import config
-from ..harness import run_agent_loop
+from ..harness import CONTINUE_AFTER_OUTPUT_LIMIT, run_agent_loop
+
+try:
+    from ..harness import build_continuation_prompt
+except ImportError:  # Agent 1 not merged yet
+    build_continuation_prompt = None  # type: ignore[assignment]
 from ..jev_judge import judge_wiki_draft
 from ..link_verify import filter_web_snippets, verify_links
 from ..model_broker import ModelBroker, run_inkling_delegate
@@ -44,6 +51,77 @@ def _wiki_allow_delegate() -> bool:
     return config.allow_delegate_default()
 
 
+def _compat_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    params = inspect.signature(fn).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    return fn(*args, **{k: v for k, v in kwargs.items() if k in params})
+
+
+def _missing_required_headings(text: str, required: list[str] | tuple[str, ...] | None) -> list[str]:
+    if not required:
+        return []
+    blob = (text or "").casefold()
+    missing: list[str] = []
+    for raw in required:
+        h = (raw or "").strip()
+        if not h:
+            continue
+        needle = h.lstrip("#").strip().casefold()
+        if needle and needle not in blob:
+            missing.append(h)
+    return missing
+
+
+def _wiki_oneshot_continue(
+    *,
+    llm: Any,
+    system: str,
+    user: str,
+    first_resp: Any,
+    first_text: str,
+    required: list[str],
+    max_continuations: int = 2,
+) -> str:
+    chunks = [first_text]
+    working: list[Any] = [
+        SystemMessage(content=system),
+        HumanMessage(content=user),
+        first_resp,
+    ]
+    resp = first_resp
+    for _ in range(max(0, int(max_continuations))):
+        joined = "".join(chunks)
+        reason = finish_reason_of(resp)
+        unclosed = (joined.count("```") % 2) == 1
+        missing = _missing_required_headings(joined, required)
+        need = reason in {"length", "max_tokens", "max_length"} or unclosed or (
+            bool(missing) and bool(re.search(r"(?m)^#\s+\S", joined))
+        )
+        if not need:
+            break
+        if build_continuation_prompt is not None:
+            prompt = build_continuation_prompt(
+                joined,
+                missing_headings=missing or None,
+                unclosed_fence=unclosed,
+            )
+        else:
+            prompt = CONTINUE_AFTER_OUTPUT_LIMIT
+        cont = working + [HumanMessage(content=prompt)]
+        try:
+            resp = llm.invoke(cont)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[wiki-write] continuation failed: %s", exc)
+            break
+        piece = extract_message_text(resp).strip()
+        if not piece:
+            break
+        chunks.append(piece)
+        working = cont + [resp]
+    return "".join(chunks)
+
+
 WIKI_EXTRACT_TOOLS = _wiki_extract_tools()
 WIKI_WRITE_TOOLS = _wiki_write_tools()
 from ..wiki_schema import required_headings, verify_wiki_markdown
@@ -66,20 +144,16 @@ KIND_DIRS = {
     "term": "Terms",
     "concept": "Concepts",
 }
-SCAN_FAMILIES = [
-    "Ideas",
-    "Creative",
-    "Startups",
-    "AI",
-    "Work-Dev",
-    "Pet-Projects",
-    "Homelab",
-    "Roleplay",
-    "Life",
-    "Entertainment",
-    "Raw",
-    "Wiki",
-]
+def scan_families() -> list[str]:
+    families = list(config.vault_families())
+    for extra in ("Raw", "Wiki"):
+        if extra not in families:
+            families.append(extra)
+    return families
+
+
+# Backward-compatible alias used by wiki_search / imports.
+SCAN_FAMILIES = scan_families()
 SKIP_DIR_NAMES = {"_machine", ".obsidian", "Важно"}
 MAX_ATTEMPTS = 2
 
@@ -138,12 +212,15 @@ def recompute_stats(state: dict[str, Any]) -> None:
 
 
 def save_state(vault: Path, state: dict[str, Any]) -> None:
+    from ..file_lock import flock_exclusive
+
     recompute_stats(state)
     path = state_path(vault)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with flock_exclusive(path):
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
 
 
 def write_inventory(vault: Path, state: dict[str, Any]) -> None:
@@ -166,6 +243,166 @@ def write_inventory(vault: Path, state: dict[str, Any]) -> None:
             f"{item.get('page_path') or ''} | {item.get('write_backend') or ''} |"
         )
     inventory_path(vault).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        write_wiki_home(vault, state)
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("write_wiki_home failed: %s", exc)
+
+
+def wiki_home_path(vault: Path) -> Path:
+    return vault / "Wiki" / "_HOME.md"
+
+
+def _first_sentence(text: str, *, max_chars: int = 160) -> str:
+    blob = re.sub(r"\s+", " ", (text or "").strip())
+    if not blob:
+        return ""
+    for sep in (". ", "! ", "? ", "。"):
+        idx = blob.find(sep)
+        if 20 <= idx <= max_chars:
+            return blob[: idx + 1].strip()
+    return blob[:max_chars].rstrip(" ,;") + ("…" if len(blob) > max_chars else "")
+
+
+def _wiki_page_summary(vault: Path, page: str, *, why_seen: str = "") -> tuple[str, int, int]:
+    """Return (one_line_summary, sources_n, outgoing_wiki_links_n)."""
+    path = vault / page
+    body = ""
+    if path.is_file():
+        try:
+            body = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            body = ""
+    plain = strip_frontmatter(body)
+    summary = ""
+    for marker in ("## Что это", "## What it is", "## Definition"):
+        if marker in plain:
+            chunk = plain.split(marker, 1)[1]
+            chunk = re.split(r"\n##\s+", chunk, maxsplit=1)[0]
+            chunk = re.sub(r"(?m)^>\s*\[!.+?\]\s*", "", chunk)
+            chunk = re.sub(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]", r"\1", chunk)
+            chunk = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", chunk)
+            chunk = re.sub(r"[*`_#]", "", chunk)
+            summary = _first_sentence(chunk)
+            break
+    if not summary:
+        summary = _first_sentence(why_seen) or _first_sentence(
+            re.sub(r"(?m)^#\s+.*$", "", plain).lstrip()
+        )
+    sources_n = 0
+    fm = re.match(r"\A---\s*\n(.*?)\n---\s*\n", body, re.DOTALL)
+    if fm and "sources:" in fm.group(1):
+        src_block = fm.group(1).split("sources:", 1)[1]
+        next_key = re.search(r"(?m)^[a-z_]+:\s*", src_block)
+        if next_key:
+            src_block = src_block[: next_key.start()]
+        sources_n = len(re.findall(r"(?m)^\s*-\s+", src_block))
+    outgoing = 0
+    for m in re.findall(r"\[\[([^\]]+)\]\]", plain):
+        target = m.split("|", 1)[0].replace("\\", "/").lstrip("/")
+        if target.startswith("Wiki/") or any(
+            f"/{folder}/" in f"/{target}/" for folder in KIND_DIRS.values()
+        ):
+            outgoing += 1
+    return summary, sources_n, outgoing
+
+
+def write_wiki_home(vault: Path, state: dict[str, Any] | None = None) -> Path:
+    """Build navigable Wiki/_HOME.md master TOC (arXiv 2612.02851-style index)."""
+    st = state if state is not None else load_state(vault)
+    by_page: dict[str, dict[str, Any]] = {}
+    for item in (st.get("items") or {}).values():
+        if str(item.get("status") or "") != "written":
+            continue
+        page = str(item.get("page_path") or "").replace("\\", "/").lstrip("/")
+        if not page.startswith("Wiki/") or page.startswith("Wiki/_"):
+            continue
+        by_page[page] = {
+            "name": str(item.get("name") or Path(page).stem),
+            "kind": str(item.get("kind") or "term"),
+            "domain_hint": str(item.get("domain_hint") or "").strip(),
+            "why_seen": str(item.get("why_seen") or "").strip(),
+            "aliases": [str(a) for a in (item.get("aliases") or []) if str(a).strip()],
+            "page": page,
+        }
+    for kind, folder in KIND_DIRS.items():
+        root = vault / "Wiki" / folder
+        if not root.is_dir():
+            continue
+        for path in sorted(root.glob("*.md")):
+            if path.name.startswith("_"):
+                continue
+            rel = path.relative_to(vault).as_posix()
+            if rel in by_page:
+                continue
+            by_page[rel] = {
+                "name": path.stem,
+                "kind": kind,
+                "domain_hint": "",
+                "why_seen": "",
+                "aliases": [],
+                "page": rel,
+            }
+
+    groups: dict[str, dict[str, list[dict[str, Any]]]] = {
+        "technology": {},
+        "concept": {},
+        "term": {},
+    }
+    for row in by_page.values():
+        kind = row["kind"] if row["kind"] in groups else "term"
+        domain = row["domain_hint"] or "Общее"
+        summary, sources_n, out_n = _wiki_page_summary(
+            vault, row["page"], why_seen=row.get("why_seen") or ""
+        )
+        row = {**row, "summary": summary, "sources_n": sources_n, "outgoing_n": out_n}
+        groups[kind].setdefault(domain, []).append(row)
+
+    kind_titles = {
+        "technology": "Technologies",
+        "concept": "Concepts",
+        "term": "Terms",
+    }
+    lines = [
+        "# Wiki",
+        "",
+        "> [!abstract] Concept map",
+        "> Start here for multi-hop answers: pick a concept page, follow `[[wikilinks]]` / sources,",
+        "> then open family notes or chat exports when you need exact detail (RAG fallback).",
+        "",
+        f"updated_at: `{st.get('updated_at') or now_utc()}`",
+        f"written: `{len(by_page)}`",
+        "",
+    ]
+    for kind, title in kind_titles.items():
+        domains = groups.get(kind) or {}
+        if not domains:
+            continue
+        lines.append(f"## {title}")
+        lines.append("")
+        for domain in sorted(domains.keys(), key=lambda s: s.casefold()):
+            rows = sorted(domains[domain], key=lambda r: str(r.get("name") or "").casefold())
+            if domain != "Общее":
+                lines.append(f"### {domain}")
+                lines.append("")
+            for row in rows:
+                page = row["page"]
+                target = page[:-3] if page.endswith(".md") else page
+                name = row["name"]
+                summary = row.get("summary") or ""
+                src_n = int(row.get("sources_n") or 0)
+                bullet = f"- [[{target}|{name}]]"
+                if summary:
+                    bullet += f" — {summary}"
+                bullet += f" *(sources: {src_n})*"
+                lines.append(bullet)
+            lines.append("")
+
+    out = wiki_home_path(vault)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    text = "\n".join(lines).rstrip() + "\n"
+    out.write_text(text, encoding="utf-8")
+    return out
 
 
 def append_metric(vault: Path, row: dict[str, Any]) -> None:
@@ -192,7 +429,7 @@ def page_body(page: str) -> str:
 
 def iter_scan_files(vault: Path) -> list[Path]:
     out: list[Path] = []
-    for family in SCAN_FAMILIES:
+    for family in scan_families():
         root = vault / family
         if not root.exists():
             continue
@@ -448,7 +685,8 @@ def gather_context(
         aliases = json.dumps(item.get("aliases") or [], ensure_ascii=False)
         domain_hint = item.get("domain_hint") or ""
         why_seen = item.get("why_seen") or ""
-        inkling_web = run_inkling_delegate(
+        inkling_web = _compat_call(
+            run_inkling_delegate,
             broker,
             (
                 f"Research Objective: Assemble a primary-source Research Dossier for wiki entity `{name}`.\n"
@@ -466,6 +704,7 @@ def gather_context(
             return_model=parent_model or config.decision_model(),
             max_steps=24,
             max_tokens=8192,
+            target_note=page_rel(item),
         )
         if (inkling_web or "").startswith("TOOL_ERROR"):
             logging.warning(
@@ -585,6 +824,8 @@ WEB RESULTS:
 """
     # Fresh session: old wiki-write history poisoned with web_search + vault_rag loops.
     sid = f"wiki-write-deleg-{dt.date.today().isoformat()}"
+    page = page_rel(item)
+    req_headings = required_headings(kind)
     content = ""
     tools = set(_wiki_write_tools()) - {"obsidian_put", "obsidian_patch", "obsidian_append"}
     if broker is not None:
@@ -596,7 +837,8 @@ WEB RESULTS:
     else:
         tools.discard("delegate_to_inkling")
     try:
-        loop_res = run_agent_loop(
+        loop_res = _compat_call(
+            run_agent_loop,
             user,
             model=model,
             max_steps=config.pipeline_max_steps("wiki_write", default=4),
@@ -609,6 +851,12 @@ WEB RESULTS:
             enable_grounding=True,
             enable_delegate=want_delegate,
             broker=broker if want_delegate else None,
+            target_note=page,
+            allowed_write_paths={page},
+            max_written_notes=1,
+            required_headings=req_headings,
+            max_continuations=2,
+            thinking=True,
         )
         if loop_res.get("ok"):
             content = str(loop_res.get("answer") or "").strip()
@@ -617,7 +865,15 @@ WEB RESULTS:
     if not content.strip():
         llm = make_chat_openai(model, temperature=0.25, max_tokens=max_tokens)
         resp = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
-        content = extract_message_text(resp).strip()
+        content = _wiki_oneshot_continue(
+            llm=llm,
+            system=system,
+            user=user,
+            first_resp=resp,
+            first_text=extract_message_text(resp).strip(),
+            required=req_headings,
+            max_continuations=2,
+        ).strip()
     if content.startswith("```"):
         content = re.sub(r"^```(?:markdown|md)?\s*", "", content)
         content = re.sub(r"\s*```$", "", content)
@@ -625,7 +881,7 @@ WEB RESULTS:
     first = body_no_fm.splitlines()[0] if body_no_fm else ""
     if not re.match(r"^#\s+[^#]", first or ""):
         body_no_fm = f"# {name}\n\n{body_no_fm}"
-    dest_guess = f"Wiki/{kind}s/{name}.md" if kind else f"Wiki/{name}.md"
+    dest_guess = page
     cleaned = sanitize_obsidian_note(body_no_fm, note_rel=dest_guess)
     content = ensure_frontmatter(
         cleaned,
@@ -696,7 +952,40 @@ def write_one_hybrid(
         }
     web = filter_web_snippets(str(name), web)
 
-    draft = draft_wiki_page(item, model, max_tokens, web, vault_ctx, broker=broker)
+    from ..chat_slots import chat_slot
+
+    with chat_slot():
+        draft = draft_wiki_page(item, model, max_tokens, web, vault_ctx, broker=broker)
+
+    return _finish_wiki_from_draft(
+        vault,
+        item,
+        model=model,
+        max_tokens=max_tokens,
+        web=web,
+        vault_ctx=vault_ctx,
+        draft=draft,
+        broker=broker,
+        started=started,
+    )
+
+
+def _finish_wiki_from_draft(
+    vault: Path,
+    item: dict[str, Any],
+    *,
+    model: str,
+    max_tokens: int,
+    web: str,
+    vault_ctx: str,
+    draft: str,
+    broker: ModelBroker | None,
+    started: float,
+) -> dict[str, Any]:
+    name = item.get("name")
+    attempts = int(item.get("attempts") or 0)
+    kind = item.get("kind", "term")
+    page = page_rel(item)
 
     def _gates(md: str) -> tuple[list[str], dict[str, Any], dict[str, Any]]:
         schema_probs = verify_wiki_markdown(kind, str(name), md)
@@ -705,7 +994,16 @@ def write_one_hybrid(
         all_probs = list(schema_probs) + list(links.get("problems") or [])
         return all_probs, j, links
 
-    problems, judge, links = _gates(draft)
+    # Run JEV gates on classifier slot (one rotate for the batch of asks), then return to writer model.
+    if broker is not None:
+        problems, judge, links = broker.run_jev_batch(
+            lambda: _gates(draft),
+            lock_name="wiki-jev-gate",
+            skip_lock=True,
+            return_model=model,
+        )
+    else:
+        problems, judge, links = _gates(draft)
 
     # Apply Jev/local kind suggestion when present
     suggested = judge.get("suggested_kind")
@@ -731,32 +1029,43 @@ def write_one_hybrid(
             (links.get("bad_urls") or [])[:5],
         )
         cleaned = links.get("sanitized_md") or draft
-        draft = draft_wiki_page(
-            item,
-            model,
-            max_tokens,
-            web,
-            vault_ctx
-            + "\n\nPREVIOUS_PROBLEMS:\n"
-            + json.dumps(
-                {
-                    "schema_or_links": problems,
-                    "bad_urls": links.get("bad_urls"),
-                    "kind_now": kind,
-                    "jev": judge.get("reasons"),
-                    "hint": (
-                        "Do not invent URLs. Drop example.com/your-username/localhost. "
-                        "Use only WEB RESULTS / delegate_to_inkling facts. "
-                        "Match headings to current kind."
-                    ),
-                },
-                ensure_ascii=False,
+        from ..chat_slots import chat_slot
+
+        with chat_slot():
+            draft = draft_wiki_page(
+                item,
+                model,
+                max_tokens,
+                web,
+                vault_ctx
+                + "\n\nPREVIOUS_PROBLEMS:\n"
+                + json.dumps(
+                    {
+                        "schema_or_links": problems,
+                        "bad_urls": links.get("bad_urls"),
+                        "kind_now": kind,
+                        "jev": judge.get("reasons"),
+                        "hint": (
+                            "Do not invent URLs. Drop example.com/your-username/localhost. "
+                            "Use only WEB RESULTS / delegate_to_inkling facts. "
+                            "Match headings to current kind."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n\nDRAFT_WITH_BAD_URLS_STRIPPED:\n"
+                + cleaned[:4000],
+                broker=broker if config.chat_slots() <= 1 else None,
             )
-            + "\n\nDRAFT_WITH_BAD_URLS_STRIPPED:\n"
-            + cleaned[:4000],
-            broker=broker,
-        )
-        problems, judge, links = _gates(draft)
+        if broker is not None:
+            problems, judge, links = broker.run_jev_batch(
+                lambda: _gates(draft),
+                lock_name="wiki-jev-gate-rewrite",
+                skip_lock=True,
+                return_model=model,
+            )
+        else:
+            problems, judge, links = _gates(draft)
 
     if judge.get("decision") == "reject":
         return {
@@ -847,6 +1156,186 @@ def write_one_hybrid(
     }
 
 
+def _apply_wiki_write_result(
+    vault: Path,
+    state: dict[str, Any],
+    item: dict[str, Any],
+    out: dict[str, Any],
+    *,
+    pause_ms: int,
+) -> bool:
+    """Persist one write outcome. Returns True if SEARCH_DOWN should stop the batch."""
+    from ..chat_slots import vault_write_lock
+
+    if out.get("search_down"):
+        set_search_down(vault, out.get("reason") or "web_search failed")
+        _bump_search_down_skips(state)
+        item["status"] = "pending"
+        item["skip_reason"] = out.get("reason")
+        item["updated_at"] = now_utc()
+        with vault_write_lock():
+            save_state(vault, state)
+        logging.error(
+            "SEARCH_DOWN mid-batch — pausing remaining writes (%s)",
+            out.get("reason"),
+        )
+        return True
+    item["status"] = out["status"]
+    item["page_path"] = out.get("page")
+    item["write_backend"] = out.get("backend") or item.get("write_backend")
+    item["skip_reason"] = None if out.get("ok") else out.get("reason")
+    item["jev_decision"] = (out.get("jev") or {}).get("decision")
+    item["updated_at"] = now_utc()
+    link_rep = out.get("links") or {}
+    append_metric(
+        vault,
+        {
+            "ts": now_utc(),
+            "name": item.get("name"),
+            "ok": out.get("ok"),
+            "status": out.get("status"),
+            "latency_sec": out.get("latency_sec"),
+            "schema_ok": out.get("schema_ok"),
+            "jev": (out.get("jev") or {}).get("decision"),
+            "bad_urls": len((link_rep.get("local_hits") or {}))
+            + len((link_rep.get("jev") or {}).get("bad") or []),
+            "attempts": item.get("attempts"),
+        },
+    )
+    if out.get("ok"):
+        logging.info(
+            "Wrote %s -> %s latency=%ss jev=%s",
+            item.get("name"),
+            out.get("page"),
+            out.get("latency_sec"),
+            (out.get("jev") or {}).get("decision"),
+        )
+    else:
+        logging.error("Write outcome %s: %s", item.get("name"), out.get("reason"))
+    with vault_write_lock():
+        save_state(vault, state)
+        write_inventory(vault, state)
+    if pause_ms:
+        time.sleep(pause_ms / 1000.0)
+    return False
+
+
+def _run_wiki_write_parallel(
+    vault: Path,
+    state: dict[str, Any],
+    pending_keys: list[str],
+    *,
+    model: str,
+    max_tokens: int,
+    broker: ModelBroker | None,
+    slots: int,
+    pause_ms: int,
+) -> bool:
+    """Serial inkling/context prep → parallel Qwen drafts → serial JEV+put."""
+    from ..chat_slots import chat_slot
+
+    prepped: list[dict[str, Any]] = []
+    for key in pending_keys:
+        item = state["items"][key]
+        started = time.time()
+        attempts = int(item.get("attempts") or 0) + 1
+        item["attempts"] = attempts
+        skip = local_skip_reason(item)
+        if skip:
+            page = page_rel(item)
+            out = {
+                "ok": False,
+                "status": "skipped",
+                "reason": skip,
+                "page": page,
+                "latency_sec": round(time.time() - started, 2),
+                "schema_ok": True,
+                "jev": {"decision": "reject", "reasons": [skip], "disabled": True},
+                "links": {},
+            }
+            if _apply_wiki_write_result(vault, state, item, out, pause_ms=0):
+                return True
+            continue
+        fixed = infer_kind(item)
+        if apply_kind(item, fixed):
+            logging.info("Kind fix %s: %s -> %s", item.get("name"), item.get("kind_fixed_from"), fixed)
+        try:
+            web, vault_ctx = gather_context(item, broker=broker, parent_model=model)
+        except WebSearchUnavailable as exc:
+            item["attempts"] = max(0, attempts - 1)
+            out = {
+                "ok": False,
+                "status": "pending",
+                "reason": f"search_down:{exc}",
+                "page": page_rel(item),
+                "latency_sec": round(time.time() - started, 2),
+                "schema_ok": False,
+                "jev": {"decision": "pass", "reasons": ["search_down"], "disabled": True},
+                "links": {},
+                "search_down": True,
+            }
+            return _apply_wiki_write_result(vault, state, item, out, pause_ms=0)
+        web = filter_web_snippets(str(item.get("name") or ""), web)
+        prepped.append(
+            {
+                "key": key,
+                "item": item,
+                "web": web,
+                "vault_ctx": vault_ctx,
+                "started": started,
+            }
+        )
+
+    def _draft_row(row: dict[str, Any]) -> tuple[str, str]:
+        with chat_slot():
+            draft = draft_wiki_page(
+                row["item"],
+                model,
+                max_tokens,
+                row["web"],
+                row["vault_ctx"],
+                broker=None,
+            )
+        return row["key"], draft
+
+    drafts: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=slots) as pool:
+        futs = [pool.submit(_draft_row, row) for row in prepped]
+        for fut in as_completed(futs):
+            key, draft = fut.result()
+            drafts[key] = draft
+
+    for row in prepped:
+        item = row["item"]
+        draft = drafts.get(row["key"]) or ""
+        try:
+            out = _finish_wiki_from_draft(
+                vault,
+                item,
+                model=model,
+                max_tokens=max_tokens,
+                web=row["web"],
+                vault_ctx=row["vault_ctx"],
+                draft=draft,
+                broker=broker,
+                started=row["started"],
+            )
+            if _apply_wiki_write_result(vault, state, item, out, pause_ms=pause_ms):
+                return True
+        except Exception as exc:  # noqa: BLE001
+            item["attempts"] = int(item.get("attempts") or 0) + 1
+            item["status"] = "pending" if item["attempts"] < MAX_ATTEMPTS else "failed"
+            item["skip_reason"] = str(exc)
+            item["updated_at"] = now_utc()
+            logging.exception("Exception %s: %s", item.get("name"), exc)
+            from ..chat_slots import vault_write_lock
+
+            with vault_write_lock():
+                save_state(vault, state)
+                write_inventory(vault, state)
+    return False
+
+
 def run_wiki_write(
     vault: Path,
     *,
@@ -921,6 +1410,7 @@ def run_wiki_write(
             ]
             pending_keys.sort(key=lambda k: state["items"][k].get("name", "").casefold())
             if pick_names:
+                unfiltered = list(pending_keys)
                 want_keys = {normalize_key(n) for n in pick_names if (n or "").strip()}
                 want_fold = {n.casefold() for n in pick_names if (n or "").strip()}
                 want_stems = {Path(n).stem.casefold() for n in pick_names if (n or "").strip()}
@@ -932,6 +1422,13 @@ def run_wiki_write(
                     or (state["items"][k].get("name") or "").casefold() in want_fold
                     or (state["items"][k].get("name") or "").casefold() in want_stems
                 ]
+                if not pending_keys and unfiltered:
+                    logging.warning(
+                        "Wiki write pick_names matched 0/%s pending; falling back to unfiltered. pick_names=%s",
+                        len(unfiltered),
+                        pick_names,
+                    )
+                    pending_keys = unfiltered
             if max_items > 0:
                 pending_keys = pending_keys[:max_items]
             logging.info(
@@ -944,67 +1441,43 @@ def run_wiki_write(
                 return state.get("stats") or {}
 
             search_down_hit = False
-            for key in pending_keys:
-                item = state["items"][key]
-                try:
-                    out = write_one_hybrid(
-                        vault, item, model=model, max_tokens=max_tokens, broker=broker
-                    )
-                    if out.get("search_down"):
-                        set_search_down(vault, out.get("reason") or "web_search failed")
-                        _bump_search_down_skips(state)
-                        search_down_hit = True
-                        item["status"] = "pending"
-                        item["skip_reason"] = out.get("reason")
+            slots = config.chat_slots()
+            if slots <= 1 or len(pending_keys) <= 1:
+                for key in pending_keys:
+                    item = state["items"][key]
+                    try:
+                        out = write_one_hybrid(
+                            vault, item, model=model, max_tokens=max_tokens, broker=broker
+                        )
+                        search_down_hit = _apply_wiki_write_result(
+                            vault, state, item, out, pause_ms=pause_ms
+                        )
+                        if search_down_hit:
+                            break
+                    except Exception as exc:  # noqa: BLE001
+                        item["attempts"] = int(item.get("attempts") or 0) + 1
+                        item["status"] = "pending" if item["attempts"] < MAX_ATTEMPTS else "failed"
+                        item["skip_reason"] = str(exc)
                         item["updated_at"] = now_utc()
+                        logging.exception("Exception %s: %s", item.get("name"), exc)
                         save_state(vault, state)
-                        logging.error(
-                            "SEARCH_DOWN mid-batch — pausing remaining writes (%s)",
-                            out.get("reason"),
-                        )
-                        break
-                    item["status"] = out["status"]
-                    item["page_path"] = out.get("page")
-                    item["write_backend"] = out.get("backend") or item.get("write_backend")
-                    item["skip_reason"] = None if out.get("ok") else out.get("reason")
-                    item["jev_decision"] = (out.get("jev") or {}).get("decision")
-                    item["updated_at"] = now_utc()
-                    link_rep = out.get("links") or {}
-                    append_metric(
-                        vault,
-                        {
-                            "ts": now_utc(),
-                            "name": item.get("name"),
-                            "ok": out.get("ok"),
-                            "status": out.get("status"),
-                            "latency_sec": out.get("latency_sec"),
-                            "schema_ok": out.get("schema_ok"),
-                            "jev": (out.get("jev") or {}).get("decision"),
-                            "bad_urls": len((link_rep.get("local_hits") or {}))
-                            + len((link_rep.get("jev") or {}).get("bad") or []),
-                            "attempts": item.get("attempts"),
-                        },
-                    )
-                    if out.get("ok"):
-                        logging.info(
-                            "Wrote %s -> %s latency=%ss jev=%s",
-                            item.get("name"),
-                            out.get("page"),
-                            out.get("latency_sec"),
-                            (out.get("jev") or {}).get("decision"),
-                        )
-                    else:
-                        logging.error("Write outcome %s: %s", item.get("name"), out.get("reason"))
-                except Exception as exc:  # noqa: BLE001
-                    item["attempts"] = int(item.get("attempts") or 0) + 1
-                    item["status"] = "pending" if item["attempts"] < MAX_ATTEMPTS else "failed"
-                    item["skip_reason"] = str(exc)
-                    item["updated_at"] = now_utc()
-                    logging.exception("Exception %s: %s", item.get("name"), exc)
-                save_state(vault, state)
-                write_inventory(vault, state)
-                if pause_ms:
-                    time.sleep(pause_ms / 1000.0)
+                        write_inventory(vault, state)
+            else:
+                logging.info(
+                    "[wiki-write] parallel draft workers=%s items=%s",
+                    slots,
+                    len(pending_keys),
+                )
+                search_down_hit = _run_wiki_write_parallel(
+                    vault,
+                    state,
+                    pending_keys,
+                    model=model,
+                    max_tokens=max_tokens,
+                    broker=broker,
+                    slots=slots,
+                    pause_ms=pause_ms,
+                )
 
             if search_down_hit:
                 if not loop:

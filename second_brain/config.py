@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -21,6 +22,25 @@ PROMPTS_DIR = PACKAGE_ROOT / "prompts"
 CONFIG_DIR = PACKAGE_ROOT / "config"
 LOCALE_DIR = PACKAGE_ROOT / "locale"
 
+
+def _load_package_dotenv() -> None:
+    """Only tools/second_brain/.env — never the host project .env; overrides shell."""
+    path = PACKAGE_ROOT / ".env"
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key:
+            os.environ[key] = val
+
+
+_load_package_dotenv()
+
 # Neutral code fallbacks (ENV -> YAML -> these). BibLLMsteak keeps models in config/second_brain.yaml.
 DEFAULT_VAULT = Path.home() / "SecondBrainVault"
 DEFAULT_ROOTS = [Path.home()]
@@ -31,18 +51,9 @@ DEFAULT_CODER_MODEL = "coder-model"
 # Salute GigaAM ASR id (OpenAI-compatible server or local `gigaam` package). See https://github.com/salute-developers/GigaAM
 DEFAULT_STT_MODEL = "v4_rnnt"
 DEFAULT_EMBEDDINGS_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-DEFAULT_VAULT_FAMILIES = [
-    "Ideas",
-    "Creative",
-    "Startups",
-    "AI",
-    "Work-Dev",
-    "Pet-Projects",
-    "Homelab",
-    "Roleplay",
-    "Life",
-    "Entertainment",
-]
+# Empty by default: families are discovered from vault dirs + custom-families.json.
+# Curate/family-review create organic Russian+tech names (e.g. Работа-DWH, Homelab-и-GPU).
+DEFAULT_VAULT_FAMILIES: list[str] = []
 DEFAULT_PROTECTED_FOLDERS = ["Важно"]
 
 _COMPUTE_TODO_TOOLS = frozenset(
@@ -59,6 +70,8 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
     "curate_decide": frozenset(
         {
             "sequentialthinking",
+            "wiki_toc",
+            "vault_links",
             "vault_rag",
             "vault_grep",
             "obsidian_search",
@@ -74,24 +87,24 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
     "curate_stage": frozenset(
         {
             "sequentialthinking",
+            "wiki_toc",
+            "vault_links",
             "vault_rag",
             "vault_grep",
             "obsidian_search",
-            "obsidian_get",
             "obsidian_list",
-            "web_search",
-            "fetch_url",
-            "scrape_site",
             "list_skills",
             "load_skill",
             "calendar_now",
-            "vault_delete_safe",
+            "todowrite",
+            "todoread",
         }
-        | _COMPUTE_TODO_TOOLS
     ),
     "curate_write": frozenset(
         {
             "sequentialthinking",
+            "wiki_toc",
+            "vault_links",
             "vault_rag",
             "vault_grep",
             "obsidian_get",
@@ -103,6 +116,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "vision_peek",
             "transcribe_audio",
             "delegate_to_inkling",
+            "vault_deep_search",
             "duckdb_query",
             "duckdb_schema",
             "jupyter_exec",
@@ -113,6 +127,8 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
     "wiki_extract": frozenset(
         {
             "sequentialthinking",
+            "wiki_toc",
+            "vault_links",
             "vault_rag",
             "vault_grep",
             "obsidian_list",
@@ -125,6 +141,8 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
     "wiki_write": frozenset(
         {
             "sequentialthinking",
+            "wiki_toc",
+            "vault_links",
             "vault_rag",
             "vault_grep",
             "obsidian_get",
@@ -134,6 +152,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "load_skill",
             "transcribe_audio",
             "delegate_to_inkling",
+            "vault_deep_search",
         }
     ),
     "thought_write": frozenset(
@@ -207,9 +226,37 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "load_skill",
             "todowrite",
             "todoread",
+            "plan_write_",
+            "plan_update_",
+            "plan_read_",
             "duckdb_query",
             "duckdb_schema",
             "jupyter_exec",
+        }
+    ),
+    "family_heal": frozenset(
+        {
+            "sequentialthinking",
+            "vault_rag",
+            "vault_grep",
+            "obsidian_search",
+            "obsidian_list",
+            "obsidian_get",
+            "list_skills",
+            "load_skill",
+        }
+    ),
+    "family_review": frozenset(
+        {
+            "sequentialthinking",
+            "vault_rag",
+            "vault_grep",
+            "obsidian_search",
+            "obsidian_list",
+            "obsidian_get",
+            "list_skills",
+            "load_skill",
+            "calendar_now",
         }
     ),
 }
@@ -224,6 +271,8 @@ _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
     "intake": 10,
     "query": 16,
     "hybrid_planner": 24,
+    "family_heal": 6,
+    "family_review": 8,
 }
 
 _PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
@@ -235,6 +284,8 @@ _PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
     "thought_write": 16384,
     "intake": 8192,
     "query": 8192,
+    "family_heal": 4096,
+    "family_review": 4096,
     "hybrid_planner": 4096,
 }
 
@@ -314,7 +365,14 @@ def load_yaml_config(*, force: bool = False) -> dict[str, Any]:
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 raw = loaded
-        except Exception:  # noqa: BLE001
+            elif loaded is not None:
+                import logging
+
+                logging.warning("[config] yaml root is not a mapping: %s", path_s)
+        except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.warning("[config] failed to parse yaml %s: %s — using code fallbacks", path_s, exc)
             raw = {}
     _YAML_CACHE["path"] = path_s
     _YAML_CACHE["data"] = raw
@@ -368,6 +426,27 @@ def api_base_probe_ttl_sec() -> int:
 
 def invalidate_api_base_cache() -> None:
     _API_CACHE["ts"] = 0.0
+
+
+def promote_api_base_fallback(*, reason: str = "") -> bool:
+    """Pin active base to fallback (ngrok) when it probes OK. Used on ZT blips/timeouts."""
+    fb = api_base_fallback()
+    if not fb:
+        return False
+    if not probe_api_base(fb, timeout=12.0):
+        return False
+    prev = str(_API_CACHE.get("base") or "")
+    _API_CACHE["base"] = fb
+    _API_CACHE["source"] = f"failover-{reason or 'blip'}"
+    _API_CACHE["ts"] = time.monotonic()
+    if prev != fb:
+        logging.warning(
+            "[provider] failover active=%s prev=%s reason=%s",
+            fb,
+            prev or "(none)",
+            reason or "blip",
+        )
+    return True
 
 
 def _omlx_request_headers(base: str) -> dict[str, str]:
@@ -553,6 +632,50 @@ def decision_model() -> str:
     )
 
 
+DEFAULT_JEV_MODEL = "openjev-2"
+DEFAULT_JEV_ALIASES = ("openjev-2", "openjev", "jev", "decision")
+
+
+def jev_model() -> str:
+    """OpenJev classifier slot on llama-swap (YAML role: models.jev)."""
+    explicit = env_first("JEV_MODEL", "LOCAL_JEV_MODEL", default="")
+    configured = explicit or _yaml_model("jev", DEFAULT_JEV_MODEL) or DEFAULT_JEV_MODEL
+    # Prefer an id that actually exists on the provider when possible.
+    try:
+        from .omlx_models import list_available_models
+
+        avail = list_available_models()
+        ids = [str(x) for x in (avail.get("ids") or [])] if avail.get("ok") else []
+        if ids:
+            # Exact match first (configured + aliases).
+            for cand in (configured, *DEFAULT_JEV_ALIASES):
+                if cand in ids:
+                    return cand
+            # Then prefix/contains, preferring longer ids like openjev-2 over bare "jev".
+            hits: list[str] = []
+            for cand in (configured, *DEFAULT_JEV_ALIASES):
+                for a in ids:
+                    if cand == a or cand in a or a in cand:
+                        hits.append(a)
+            if hits:
+                # Prefer openjev* names, then longest id.
+                hits = sorted(set(hits), key=lambda x: (0 if "openjev" in x else 1, -len(x), x))
+                return hits[0]
+    except Exception:  # noqa: BLE001
+        pass
+    return configured
+
+
+def jev_rerank_enabled() -> bool:
+    env_raw = env("JEV_RERANK")
+    if env_raw:
+        return env_raw.lower() in {"1", "true", "yes", "on"}
+    val = yaml_get("jev", "rerank_enabled", default=True)
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def text_model() -> str:
     """Long-form vault text (distill, intake, wiki read/write, thought synthesis)."""
     return env("LOCAL_MINI_MODEL", default_model())
@@ -727,9 +850,8 @@ def heavy_models() -> frozenset[str]:
     raw = yaml_get("models", "heavy", default=None)
     if isinstance(raw, list) and raw:
         return frozenset(str(x).strip() for x in raw if str(x).strip())
-    return frozenset(
-        m for m in (decision_model(), agent_model(), vision_model()) if m and not m.endswith("-model")
-    )
+    base = {m for m in (decision_model(), agent_model(), vision_model(), jev_model()) if m and not m.endswith("-model")}
+    return frozenset(base)
 
 
 def _probe_planner_chat(
@@ -1018,6 +1140,23 @@ def pipeline_tools(name: str, default: frozenset[str] | None = None) -> frozense
     return frozenset(_PIPELINE_TOOL_DEFAULTS.get(name, frozenset()))
 
 
+def chat_slots() -> int:
+    """Concurrent same-model chat generations (llama-server -np). Env overrides yaml."""
+    env_raw = (env("SECOND_BRAIN_CHAT_SLOTS", "") or "").strip()
+    if env_raw:
+        try:
+            return max(1, min(8, int(env_raw)))
+        except ValueError:
+            pass
+    raw = yaml_get("pipelines", "chat_slots", default=None)
+    if raw is None:
+        raw = yaml_get("chat_slots", default=3)
+    try:
+        return max(1, min(8, int(raw if raw is not None else 3)))
+    except (TypeError, ValueError):
+        return 3
+
+
 def pipeline_max_steps(name: str, default: int | None = None) -> int:
     sec = pipeline_section(name)
     raw = sec.get("max_steps")
@@ -1036,6 +1175,74 @@ def pipeline_max_tokens(name: str, default: int | None = None) -> int:
         return max(64, int(raw if raw is not None else fallback))
     except (TypeError, ValueError):
         return max(64, int(fallback))
+
+
+def pipeline_timeout_sec(name: str, default: int | None = None) -> float:
+    """Per-pipeline chat timeout in seconds.
+
+    yaml ``timeout_sec: 0`` = no practical client kill (24h cap; OpenAI SDK
+    still needs a finite timeout). Omitting the key falls back to provider.timeout_sec.
+    """
+    sec = pipeline_section(name)
+    if "timeout_sec" not in sec:
+        if default is not None:
+            try:
+                d = float(default)
+            except (TypeError, ValueError):
+                return float(provider_timeout_sec())
+            return 86400.0 if d <= 0 else max(30.0, d)
+        return float(provider_timeout_sec())
+    raw = sec.get("timeout_sec")
+    if raw is None:
+        return float(provider_timeout_sec())
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float(provider_timeout_sec())
+    if val <= 0:
+        return 86400.0
+    return max(30.0, val)
+
+
+def adaptive_chat_timeout_sec(
+    *,
+    pipeline: str = "",
+    steps: int = 1,
+    input_chars: int = 0,
+    env_override: str = "",
+) -> float:
+    """Gentler chat timeout for slow MoE / multi-step loops.
+
+    Prefer pipeline ``timeout_sec: 0`` (24h). Otherwise grow with steps/input and
+    never sit below provider timeout. Env override (e.g. HYBRID_PLANNER_TIMEOUT_SEC)
+    wins when set and > 0; 0 means uncapped (24h).
+    """
+    if env_override.strip():
+        try:
+            ov = float(env_override.strip())
+        except ValueError:
+            ov = -1.0
+        if ov == 0:
+            return 86400.0
+        if ov > 0:
+            return max(30.0, ov)
+    base = pipeline_timeout_sec(pipeline) if pipeline else float(provider_timeout_sec())
+    if base >= 86400.0:
+        return base
+    step_n = max(1, int(steps or 1))
+    # Slow local MoE: ~2–3 min think + tools per step; cap growth so one call is not infinite.
+    step_budget = float(step_n * 180)
+    size_budget = float(max(120, min(7200, (max(0, int(input_chars)) // 40))))
+    return min(max(base, step_budget, size_budget), max(base, 7200.0))
+
+
+def chat_http_retries(timeout_sec: float) -> int:
+    """HTTP retries only for short blips. Long timeouts must not double wall-clock."""
+    try:
+        to = float(timeout_sec)
+    except (TypeError, ValueError):
+        return 0
+    return 0 if to >= 180.0 else 1
 
 
 _SYSTEM_VAULT_TOP_DIRS = frozenset(
@@ -1094,6 +1301,7 @@ def _discover_vault_family_dirs(vault: Path | None = None) -> list[str]:
 
 
 def vault_families() -> list[str]:
+    """Existing vault family dirs + custom-families.json (+ optional YAML seed list)."""
     raw = yaml_get("vault", "families", default=None)
     base = (
         [str(x).strip() for x in raw if str(x).strip()]
@@ -1102,7 +1310,8 @@ def vault_families() -> list[str]:
     )
     merged: list[str] = []
     seen: set[str] = set()
-    for name in [*base, *_load_custom_families(), *_discover_vault_family_dirs()]:
+    # Prefer discovered + custom first so organic Russian names win over empty YAML seeds.
+    for name in [*_discover_vault_family_dirs(), *_load_custom_families(), *base]:
         key = name.strip()
         if not key or key in seen:
             continue
@@ -1111,27 +1320,34 @@ def vault_families() -> list[str]:
     return merged
 
 
+def normalize_family_name(name: str) -> str:
+    """Normalize family folder name: Russian + Latin tech terms, digits, hyphens."""
+    raw = (name or "").strip()
+    raw = raw.replace("_", "-")
+    raw = re.sub(r"\s+", "-", raw)
+    raw = re.sub(r"[^\w\-]+", "", raw, flags=re.UNICODE)
+    raw = re.sub(r"-{2,}", "-", raw).strip("-")
+    return raw
+
+
 def discover_or_register_family(name: str, *, vault: Path | None = None) -> str:
-    """Register a new PascalCase/kebab-case family folder + custom-families.json entry."""
-    raw = (name or "").strip().replace(" ", "-")
-    raw = re.sub(r"[^A-Za-z0-9_-]+", "", raw)
+    """Register a family folder (Russian + tech terms) + custom-families.json entry."""
+    raw = normalize_family_name(name)
     if not raw or raw in _SYSTEM_VAULT_TOP_DIRS or raw.startswith("."):
-        return "Ideas"
-    if not re.match(r"^[A-Za-z][A-Za-z0-9_-]{1,63}$", raw):
-        return "Ideas"
+        return "Идеи"
+    if not re.match(r"^[A-Za-zА-Яа-яЁё][\w\-]{1,63}$", raw, flags=re.UNICODE):
+        return "Идеи"
+    if len(raw) < 2 or len(raw) > 64:
+        return "Идеи"
     known = vault_families()
     if raw in known:
+        root = vault or vault_root()
+        _ensure_family_hub_files(root, raw)
         return raw
     root = vault or vault_root()
     family_dir = root / raw
     family_dir.mkdir(parents=True, exist_ok=True)
-    index = family_dir / "_Index.md"
-    if not index.is_file():
-        index.write_text(
-            f"---\ntitle: \"{raw}\"\ntype: hub\nstatus: active\ntags:\n  - family\n  - hub\n---\n\n"
-            f"# {raw}\n\nDynamically registered vault family.\n",
-            encoding="utf-8",
-        )
+    _ensure_family_hub_files(root, raw)
     path = _custom_families_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = _load_custom_families(root)
@@ -1142,6 +1358,26 @@ def discover_or_register_family(name: str, *, vault: Path | None = None) -> str:
             encoding="utf-8",
         )
     return raw
+
+
+def _ensure_family_hub_files(vault: Path, family: str) -> None:
+    family_dir = vault / family
+    family_dir.mkdir(parents=True, exist_ok=True)
+    index = family_dir / "_Index.md"
+    if not index.is_file() or not index.read_text(encoding="utf-8", errors="replace").strip():
+        index.write_text(
+            f"---\ntitle: \"{family}\"\ntype: hub\nstatus: active\ntags:\n  - family\n  - hub\n---\n\n"
+            f"# {family}\n\nДинамически зарегистрированная семья заметок.\n",
+            encoding="utf-8",
+        )
+    home = family_dir / "_HOME.md"
+    if not home.is_file() or not home.read_text(encoding="utf-8", errors="replace").strip():
+        home.write_text(
+            f"---\ntitle: \"{family}\"\ntype: hub\nstatus: active\ntags:\n  - family\n  - hub\n---\n\n"
+            f"# {family}\n\nХаб семьи для курированных заметок.\n\n"
+            f"## Недавнее (agent)\n\n",
+            encoding="utf-8",
+        )
 
 
 def protected_folders() -> list[str]:
@@ -1265,6 +1501,7 @@ TEXT_LLM_COMMANDS = frozenset(
         "promote-queued",
         "hubs-update",
         "contradict-scan",
+        "family-review",
         "audio-ingest",
         "audio-loop",
     }

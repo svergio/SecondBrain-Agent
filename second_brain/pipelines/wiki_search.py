@@ -15,21 +15,26 @@ from ..llm import extract_message_text, make_chat_openai
 
 from .. import config
 from ..pidlock import PidLock, _pid_alive
-from ..wiki_triage import infer_kind, local_skip_reason
+from ..wiki_triage import infer_kind, jev_triage_candidates, local_skip_reason
 from .wiki import (
-    SCAN_FAMILIES,
     SKIP_DIR_NAMES,
     _parse_json_answer,
     load_state,
     normalize_key,
     now_utc,
     save_state,
+    scan_families,
     upsert_extract_item,
     write_inventory,
 )
 
-# Never LLM-scan Raw/ chat dumps or Wiki cards themselves during wiki-search.
-BRAIN_FAMILIES = [name for name in SCAN_FAMILIES if name not in {"Wiki", "Raw"}]
+
+def brain_families() -> list[str]:
+    # Never LLM-scan Raw/ chat dumps or Wiki cards themselves during wiki-search.
+    return [name for name in scan_families() if name not in {"Wiki", "Raw"}]
+
+
+BRAIN_FAMILIES = brain_families()
 SEARCH_CHAR_CAP = 12000
 
 
@@ -54,7 +59,7 @@ def writer_is_running(vault: Path) -> bool:
 
 def iter_brain_files(vault: Path) -> list[Path]:
     out: list[Path] = []
-    for family in BRAIN_FAMILIES:
+    for family in brain_families():
         root = vault / family
         if not root.exists():
             continue
@@ -117,9 +122,19 @@ def stage_candidates(state: dict[str, Any], raw_items: list[dict[str, Any]], sou
         item, _reason = screen_candidate(raw, known, source_rel)
         if not item:
             continue
-        upsert_extract_item(state, item, source_rel)
-        known.add(normalize_key(item["name"]))
         staged.append(item)
+    if staged:
+        skipped = jev_triage_candidates(staged, force=False)
+        if skipped:
+            logging.info("wiki-search jev skipped %s candidates from %s", len(skipped), source_rel)
+        keep: list[dict[str, Any]] = []
+        for item in staged:
+            if item.get("jev_skip"):
+                continue
+            upsert_extract_item(state, item, source_rel)
+            known.add(normalize_key(item["name"]))
+            keep.append(item)
+        return keep
     return staged
 
 

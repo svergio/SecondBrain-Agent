@@ -9,7 +9,7 @@ from langchain_openai import ChatOpenAI
 
 from . import config
 from .llm_usage import record_response_usage
-from .mainw_forensics import get_forensics_callbacks, set_call_context
+from .mainw_forensics import forensics_active, get_forensics_callbacks, set_call_context
 
 THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 THINK_CAPTURE_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
@@ -21,6 +21,9 @@ def _is_inkling_model(model: str) -> bool:
         return False
     if "inkling" in mid:
         return True
+    # Single-model mode points the tools role at Qwen; it keeps the enable_thinking template.
+    if "qwen" in mid:
+        return False
     agent = (config.agent_model() or "").strip().casefold()
     return bool(agent and (agent == mid or agent in mid or mid in agent))
 
@@ -48,7 +51,7 @@ def openai_client_kwargs(
         "base_url": base,
     }
     if "ngrok" in base.lower():
-        kw["default_headers"] = {"ngrok-skip-browser-warning": "true"}
+        kw["default_headers"] = {"ngrok-skip-browser-warning": "1"}
     if "extra_body" not in extra:
         kw["extra_body"] = {
             "chat_template_kwargs": _thinking_chat_template_kwargs(model, thinking=thinking)
@@ -142,12 +145,31 @@ def extract_message_text(
     """Extract clean text from AIMessage when model uses content or reasoning_content."""
     if phase or command:
         set_call_context(phase=phase, command=command)
-    if record_usage:
+    # When forensics callbacks are active they already write the usage ledger (with wall_ms).
+    if record_usage and not forensics_active():
         mid = (model or "").strip()
         if not mid:
             mid = str((getattr(resp, "response_metadata", None) or {}).get("model_name") or "")
         record_response_usage(resp, model=mid, phase=phase, command=command)
-    raw = resp.content if isinstance(getattr(resp, "content", None), str) else str(getattr(resp, "content", "") or "")
+    content = getattr(resp, "content", None)
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                text = block.get("text") or block.get("content") or ""
+                if text:
+                    parts.append(str(text))
+            else:
+                text = getattr(block, "text", None)
+                if text:
+                    parts.append(str(text))
+        raw = "\n".join(parts)
+    else:
+        raw = str(content or "")
     raw = THINK_TAG_RE.sub("", raw).strip()
     if raw:
         return raw
