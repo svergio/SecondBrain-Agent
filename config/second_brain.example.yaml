@@ -74,12 +74,32 @@ harness:
   history_enabled: true
   allow_delegate: true
 
+# Output-token calculator: score = sources*per_source + chars/chars_divisor + code/url/rag weights;
+# the highest matching tier wins, then snapped down to options and max_output_cap.
+# Override cap: SECOND_BRAIN_MAX_OUTPUT_TOKENS
+token_budget:
+  max_output_cap: 65536
+  options: [4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536]
+  weights:
+    per_source: 1500
+    chars_divisor: 30
+    per_code_block: 500
+    per_code_line: 10
+    per_url: 50
+    per_rag_hit: 100
+  tiers:
+    # A tier matches when ANY listed threshold is met; no thresholds = baseline.
+    - {tokens: 16384}
+    - {tokens: 24576, min_score: 8000, min_sources: 2, min_code_blocks: 2}
+    - {tokens: 32768, min_score: 16000, min_sources: 4, min_code_lines: 120}
+    - {tokens: 49152, min_score: 32000}
+    - {tokens: 65536, min_score: 64000}
+
 pipelines:
   # Concurrent same-model chat (llama-server -np). Override: SECOND_BRAIN_CHAT_SLOTS=1..8
   chat_slots: 3
   curate_decide:
-    # JEV = prior/filter tool for decide; agent still reads notes and regroups.
-    # Soft per-call timeout: generous but finite, so a wedged slot self-recovers.
+    # JEV hints are a prior; decide agent-loops to read/regroup. Soft per-call timeout; 0 = 24h cap (opt-in only).
     max_steps: 16
     max_tokens: 8192
     timeout_sec: 1500
@@ -98,9 +118,8 @@ pipelines:
       - todowrite
       - todoread
   curate_stage:
-    # Batch stage loop is OFF by default (CURATION_INKLING_AGENT_LOOP=0). Cap kept low if re-enabled.
-    max_steps: 8
-    max_tokens: 8192
+    max_steps: 32
+    max_tokens: 12288
     tools:
       - sequentialthinking
       - wiki_toc
@@ -108,10 +127,15 @@ pipelines:
       - vault_rag
       - vault_grep
       - obsidian_search
+      - obsidian_get
       - obsidian_list
+      - web_search
+      - fetch_url
+      - scrape_site
       - list_skills
       - load_skill
       - calendar_now
+      - python_calc
       - todowrite
       - todoread
   curate_write:
@@ -129,14 +153,12 @@ pipelines:
       - obsidian_list
       - list_skills
       - load_skill
+      - token_budget_calc
       - calendar_now
       - vision_peek
       - transcribe_audio
       - delegate_to_inkling
-      - vault_deep_search
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
+      - python_calc
       - todowrite
       - todoread
   wiki_extract:
@@ -153,6 +175,7 @@ pipelines:
       - obsidian_search
       - list_skills
       - load_skill
+      - transcribe_audio
   wiki_write:
     timeout_sec: 1800
     max_steps: 4
@@ -168,9 +191,9 @@ pipelines:
       - obsidian_list
       - list_skills
       - load_skill
+      - token_budget_calc
       - transcribe_audio
       - delegate_to_inkling
-      - vault_deep_search
   thought_write:
     timeout_sec: 1800
     max_steps: 4
@@ -186,11 +209,10 @@ pipelines:
       - transcribe_audio
       - list_skills
       - load_skill
+      - token_budget_calc
       - calendar_now
       - delegate_to_inkling
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
+      - python_calc
   intake:
     max_steps: 10
     max_tokens: 8192
@@ -207,9 +229,7 @@ pipelines:
       - list_skills
       - load_skill
       - delegate_to_inkling
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
+      - python_calc
       - todowrite
       - todoread
   query:
@@ -228,13 +248,11 @@ pipelines:
       - list_skills
       - load_skill
       - calendar_now
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
+      - python_calc
       - todowrite
       - todoread
   hybrid_planner:
-    # Soft timeout for MoE planner think; finite so a wedged slot is retried, not hung.
+    # 0 = no client kill while planner thinks/tool-loops (OpenAI SDK still needs a finite cap → 24h).
     timeout_sec: 1500
     max_steps: 24
     max_tokens: 4096
@@ -251,12 +269,7 @@ pipelines:
       - load_skill
       - todowrite
       - todoread
-      - plan_write_
-      - plan_update_
-      - plan_read_
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
+      - python_calc
 
 vault:
   rag:
@@ -269,6 +282,8 @@ vault:
   families:
     - Ideas
     - Creative
+    - Startups
+    - AI
     - Work-Dev
     - Pet-Projects
     - Homelab

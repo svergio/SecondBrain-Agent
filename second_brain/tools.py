@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import ssl
 import subprocess
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import venv
 from pathlib import Path
 from typing import Any, Callable
 
@@ -970,185 +973,74 @@ def gc_agent_todos(vault: Path | None = None) -> dict[str, Any]:
     return {"ok": True, "pruned": pruned}
 
 
-def _mcp_http_call(
-    base_url: str,
-    tool_name: str,
-    arguments: dict[str, Any] | None = None,
-    *,
-    timeout: int = 60,
+def tool_token_budget_calc(
+    source_count: int = 1,
+    total_chars: int = 0,
+    code_blocks_count: int = 0,
+    code_lines_total: int = 0,
+    urls_count: int = 0,
+    rag_hits_count: int = 0,
+    floor: int = 0,
 ) -> str:
-    """Streamable-HTTP MCP tools/call with initialize handshake."""
-    base = (base_url or "").rstrip("/")
-    if not base:
-        raise RuntimeError("mcp base_url required")
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-    }
-    session_id = ""
-
-    def _post(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
-        nonlocal session_id
-        body = json.dumps(payload).encode("utf-8")
-        req_headers = dict(headers)
-        if session_id:
-            req_headers["Mcp-Session-Id"] = session_id
-        req = urllib.request.Request(base, data=body, headers=req_headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_INSECURE) as resp:
-            sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or ""
-            if sid:
-                session_id = sid
-            raw = resp.read().decode("utf-8", errors="replace")
-        text = raw
-        if "data:" in raw:
-            parts = [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")]
-            if parts:
-                text = parts[-1]
-        try:
-            data = json.loads(text) if text.strip() else {}
-        except json.JSONDecodeError:
-            data = {"raw": text}
-        return data if isinstance(data, dict) else {"result": data}, session_id
-
-    _post(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "second-brain", "version": "1.0"},
-            },
-        }
+    budget = config.calc_token_budget(
+        source_count=source_count,
+        total_chars=total_chars,
+        code_blocks_count=code_blocks_count,
+        code_lines_total=code_lines_total,
+        urls_count=urls_count,
+        rag_hits_count=rag_hits_count,
+        floor=floor,
     )
-    try:
-        _post({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    except Exception:  # noqa: BLE001
-        pass
-    data, _ = _post(
+    return json.dumps(
         {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": tool_name, "arguments": arguments or {}},
-        }
+            "recommended_max_tokens": budget,
+            "max_output_cap": config.token_budget_max_output(),
+            "options": list(config.token_budget_options()),
+        },
+        ensure_ascii=False,
     )
-    if data.get("error"):
-        return f"TOOL_ERROR mcp:{tool_name}: {json.dumps(data['error'], ensure_ascii=False)[:800]}"
-    result = data.get("result") if isinstance(data, dict) else data
-    if isinstance(result, dict):
-        content = result.get("content") or result.get("structuredContent") or result
-        if isinstance(content, list):
-            bits = []
-            for item in content:
-                if isinstance(item, dict) and item.get("text"):
-                    bits.append(str(item["text"]))
-                else:
-                    bits.append(json.dumps(item, ensure_ascii=False) if not isinstance(item, str) else item)
-            return "\n".join(bits)[:50_000]
-        if isinstance(content, str):
-            return content[:50_000]
-        return json.dumps(content, ensure_ascii=False)[:50_000]
-    return str(result)[:50_000]
 
 
-def _duckdb_url() -> str:
-    return (config.env("DUCKDB_MCP_URL", "http://127.0.0.1:4041/mcp") or "http://127.0.0.1:4041/mcp").rstrip("/")
+def _calc_venv_dir() -> Path:
+    raw = config.env("SECOND_BRAIN_CALC_VENV", "")
+    if raw:
+        return Path(raw).expanduser()
+    return config.vault_root() / "Raw" / "_machine" / "calc-venv"
 
 
-def _jupyter_url() -> str:
-    return (config.env("JUPYTER_MCP_URL", "http://127.0.0.1:4040/mcp") or "http://127.0.0.1:4040/mcp").rstrip("/")
+def _calc_python() -> Path:
+    venv_dir = _calc_venv_dir()
+    py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if not py.exists():
+        venv_dir.parent.mkdir(parents=True, exist_ok=True)
+        venv.EnvBuilder(with_pip=False, clear=False).create(str(venv_dir))
+    return py
 
 
-def _duckdb_local_fallback(sql: str) -> str:
-    try:
-        import duckdb  # type: ignore
-    except Exception as exc:  # noqa: BLE001
-        return f"TOOL_ERROR duckdb unavailable: {exc}"
-    db_path = config.env("DUCKDB_PATH", "") or str(config.vault_root() / "Raw" / "_machine" / "analytics.duckdb")
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(db_path)
-    try:
-        cur = con.execute(sql)
-        cols = [d[0] for d in (cur.description or [])]
-        rows = cur.fetchmany(200)
-        if not cols:
-            return f"ok rows={cur.rowcount if cur.rowcount is not None else 0}"
-        lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join("---" for _ in cols) + " |"]
-        for row in rows:
-            lines.append("| " + " | ".join(str(x) for x in row) + " |")
-        return "\n".join(lines)
-    finally:
-        con.close()
-
-
-def tool_duckdb_query(sql: str) -> str:
-    """Execute analytical SQL via duckdb-mcp (Excel replacement). Falls back to local duckdb."""
-    sql_s = (sql or "").strip()
-    if not sql_s:
-        raise ValueError("sql required")
-    try:
-        return _mcp_http_call(_duckdb_url(), "execute_query", {"sql": sql_s}, timeout=90)
-    except Exception as exc:  # noqa: BLE001
-        fb = _duckdb_local_fallback(sql_s)
-        if fb.startswith("TOOL_ERROR"):
-            return f"TOOL_ERROR duckdb_query mcp={exc}; fallback={fb}"
-        return f"(duckdb local fallback after mcp error: {exc})\n{fb}"
-
-
-def tool_duckdb_schema(action: str = "list_tables", table: str = "") -> str:
-    """Inspect analytics.duckdb schema via duckdb-mcp (list_tables / list_columns)."""
-    act = (action or "list_tables").strip().lower()
-    try:
-        if act == "list_columns":
-            return _mcp_http_call(
-                _duckdb_url(),
-                "list_columns",
-                {"table_name": (table or "").strip() or "main"},
-                timeout=60,
-            )
-        return _mcp_http_call(_duckdb_url(), "list_tables", {}, timeout=60)
-    except Exception as exc:  # noqa: BLE001
-        if act == "list_columns" and table:
-            return _duckdb_local_fallback(f"DESCRIBE {table}")
-        return _duckdb_local_fallback("SHOW TABLES")
-
-
-def tool_jupyter_exec(code: str, timeout_sec: int = 30) -> str:
-    """Execute Python in jupyter-mcp kernel; local python -c only if explicitly enabled."""
+def tool_python_calc(code: str, timeout_sec: int = 30) -> str:
     code_s = (code or "").strip()
     if not code_s:
         raise ValueError("code required")
-    timeout = max(5, min(int(timeout_sec or 30), 180))
+    timeout = max(5, min(int(timeout_sec or 30), 120))
     try:
-        return _mcp_http_call(
-            _jupyter_url(),
-            "execute_code",
-            {"code": code_s, "timeout": timeout},
-            timeout=timeout + 15,
-        )
-    except Exception as exc:  # noqa: BLE001
-        allow_local = (config.env("SECOND_BRAIN_JUPYTER_LOCAL_FALLBACK", "0") or "0").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-        if not allow_local:
-            return f"TOOL_ERROR jupyter_exec mcp={exc}; local fallback disabled"
-        try:
+        py = _calc_python()
+        with tempfile.TemporaryDirectory(prefix="sb-calc-") as workdir:
             proc = subprocess.run(
-                ["python3", "-c", code_s],
+                [str(py), "-I", "-c", code_s],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                cwd=str(config.REPO_ROOT),
+                cwd=workdir,
+                env={"PATH": os.defpath, "PYTHONIOENCODING": "utf-8"},
             )
-            out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-            return f"(jupyter local fallback after mcp error: {exc})\n{out[:20_000]}"
-        except Exception as exc2:  # noqa: BLE001
-            return f"TOOL_ERROR jupyter_exec mcp={exc}; local={exc2}"
+    except subprocess.TimeoutExpired:
+        return f"TOOL_ERROR python_calc timeout after {timeout}s"
+    except Exception as exc:  # noqa: BLE001
+        return f"TOOL_ERROR python_calc {exc}"
+    out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+    if proc.returncode != 0:
+        return f"TOOL_ERROR python_calc exit={proc.returncode}\n{out[:20_000]}"
+    return out[:20_000] or "(no output; use print())"
 
 
 def _normalize_guard_rel(raw_path: str) -> str | None:
@@ -1458,19 +1350,33 @@ def build_tools(
         )()
 
     @tool
-    def duckdb_query(sql: str) -> str:
-        """Run analytical SQL on analytics.duckdb (replaces Excel). Prefer for tables/aggregations."""
-        return _wrap("duckdb_query", lambda **_: tool_duckdb_query(sql))()
+    def token_budget_calc(
+        source_count: int = 1,
+        total_chars: int = 0,
+        code_blocks_count: int = 0,
+        code_lines_total: int = 0,
+        urls_count: int = 0,
+        rag_hits_count: int = 0,
+        floor: int = 0,
+    ) -> str:
+        """Calculate the output token budget (max_tokens) for a note from source stats; size the note to fit it."""
+        return _wrap(
+            "token_budget_calc",
+            lambda **_: tool_token_budget_calc(
+                source_count,
+                total_chars,
+                code_blocks_count,
+                code_lines_total,
+                urls_count,
+                rag_hits_count,
+                floor,
+            ),
+        )()
 
     @tool
-    def duckdb_schema(action: str = "list_tables", table: str = "") -> str:
-        """Inspect DuckDB tables/columns (list_tables or list_columns)."""
-        return _wrap("duckdb_schema", lambda **_: tool_duckdb_schema(action, table))()
-
-    @tool
-    def jupyter_exec(code: str, timeout_sec: int = 30) -> str:
-        """Execute Python in the Jupyter kernel for exact math/scripts."""
-        return _wrap("jupyter_exec", lambda **_: tool_jupyter_exec(code, timeout_sec))()
+    def python_calc(code: str, timeout_sec: int = 30) -> str:
+        """Run Python in an isolated stdlib-only venv for exact math; print() the result."""
+        return _wrap("python_calc", lambda **_: tool_python_calc(code, timeout_sec))()
 
     tools = [
         read_file,
@@ -1504,9 +1410,8 @@ def build_tools(
         plan_read_,
         plan_write_,
         plan_update_,
-        duckdb_query,
-        duckdb_schema,
-        jupyter_exec,
+        token_budget_calc,
+        python_calc,
     ]
 
     if enable_delegate and broker is not None:

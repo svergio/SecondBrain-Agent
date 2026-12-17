@@ -1,14 +1,16 @@
 # SecondBrain-Agent
 
+English | [Русский](README.ru.md)
+
 [![CI](https://github.com/svergio/SecondBrain-Agent/actions/workflows/ci.yml/badge.svg?branch=test)](https://github.com/svergio/SecondBrain-Agent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
 **Local-first agent harness for a personal knowledge vault:** LangGraph ReAct loop, middleware stack (budget / compaction / loop detection), multi-model broker, skills, sessions, and vault I/O. Obsidian is the data plane — the harness is the product.
 
-Работает с любым OpenAI-совместимым API (локальным или облачным). Роли `decision` / `tools` / `vision` / `stt` — разные model id или одна модель на всё.
+Works with any OpenAI-compatible API (local or cloud). The `decision` / `tools` / `vision` / `stt` roles can be different model ids, or a single model for everything.
 
-## Harness (30 секунд)
+## Harness in 30 seconds
 
 ```mermaid
 flowchart LR
@@ -23,13 +25,15 @@ flowchart LR
   sess --> loop
 ```
 
-Подробнее: [docs/harness.md](docs/harness.md) · [docs/architecture.md](docs/architecture.md)
+Details (docs are written in Russian): [docs/harness.md](docs/harness.md) · [docs/architecture.md](docs/architecture.md)
 
-## Ключевые решения
+## Key decisions
 
-- **Soft landing** — при исчерпании бюджета шагов: `tool_choice=none`, схемы tools **не снимаются** (KV-префикс system+tools переиспользуется). → [harness.md](docs/harness.md#soft-landing)
-- **Doom-loop detection** — канонизированные `(tool, args)`; 3× подряд или A-B-A-B → ранняя остановка. → [harness.md](docs/harness.md#doom-loop)
-- **Hybrid RAG** — FTS5 + dense embeddings; default brute-force cosine, опционально spherical IVF (e-means) с fallback. → [architecture.md](docs/architecture.md) · `vault_rag*.py`
+- **Soft landing** — when the step budget runs out: `tool_choice=none`, tool schemas are **not stripped** (the system+tools KV prefix stays reusable). → [harness.md](docs/harness.md#soft-landing)
+- **Doom-loop detection** — canonicalized `(tool, args)`; 3x in a row or an A-B-A-B pattern stops early. → [harness.md](docs/harness.md#doom-loop)
+- **Hybrid RAG** — FTS5 + dense embeddings; brute-force cosine by default, optional spherical IVF (e-means) with fallback. → [architecture.md](docs/architecture.md) · `vault_rag*.py`
+- **Token budget calculator** — output `max_tokens` comes from a config-driven calculator (`token_budget:` in YAML: options, weights, tiers, cap), also exposed to the model as the `token_budget_calc` tool.
+- **`python_calc` tool** — exact math in an isolated, stdlib-only Python venv created on first use.
 
 ## Quickstart
 
@@ -48,48 +52,62 @@ python scripts/second_brainctl.py curate-raw --max-files 10 --max-items 3
 python scripts/second_brainctl.py orchestrate-hybrid --once
 ```
 
-| Файл | Содержимое |
+| File | Contents |
 |---|---|
-| `.env` | Секреты, URL провайдера, vault path |
-| `config/second_brain.yaml` | Роли моделей, tool allowlists, потолки, RAG |
+| `.env` | Secrets, provider URL, vault path |
+| `config/second_brain.yaml` | Model roles, tool allowlists, ceilings, RAG, token budget |
 
-**Зависимости:** [Obsidian Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) обязателен для записи; SearXNG / DuckDB MCP / Jupyter MCP / STT — опционально.
+**Dependencies:** [Obsidian Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) is required for writes; SearXNG and STT are optional.
 
-## Пайплайны
+## Pipelines
 
-| Команда | Что делает | Бюджет (ориентир) | Роль |
+| Command | What it does | Budget (guideline) | Role |
 |---|---|---|---|
-| `curate-raw` | Raw triage → delete / merge / single note | decide 16×8k · stage 32×12k · write 24k | decision → tools → decision |
-| `wiki-*` | extract / write / link / audit | extract ~8 · write ~12k | decision (+ tools research) |
-| `thought-*` | deep evergreen notes | ~16k–24k + continuation | decision |
-| `orchestrate-hybrid` | фазовый планнер поверх пайплайнов | planner 24×4k | decision plan, tools execute |
-| `vlm-ingest` | скрины → Raw markdown | vision | vision |
+| `curate-raw` | Raw triage → delete / merge / single note | decide 16x8k · stage 32x12k · write from the calculator | decision → tools → decision |
+| `wiki-*` | extract / write / link / audit | extract ~8 steps · write from the calculator (12k floor) | decision (+ tools research) |
+| `thought-*` | deep evergreen notes | calculator + continuation | decision |
+| `orchestrate-hybrid` | phase planner on top of the pipelines | planner 24x4k | decision plans, tools execute |
+| `vlm-ingest` | screenshots → Raw markdown | vision | vision |
 | `incoming-convert` | PDF/DOCX → md | — | — |
 | `audio-ingest` | STT → inbox | stt | stt |
 
-Потолки переопределяются в YAML. Роли: `decision` (план/синтез), `tools` (многошаговый retrieval), `vision`, `stt`.
+Ceilings are overridable in YAML. Roles: `decision` (plan/synthesis), `tools` (multi-step retrieval), `vision`, `stt`.
 
-## Документация
+## Token budget calculator
 
-| Документ | Тема |
+```yaml
+token_budget:
+  max_output_cap: 65536
+  options: [4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536]
+  tiers:
+    - {tokens: 16384}
+    - {tokens: 24576, min_score: 8000, min_sources: 2, min_code_blocks: 2}
+    - {tokens: 32768, min_score: 16000, min_sources: 4, min_code_lines: 120}
+```
+
+Score = sources, characters, code, URLs and RAG hits weighted from `weights:`. The highest matching tier wins, then the value is snapped to `options` and `max_output_cap` (env `SECOND_BRAIN_MAX_OUTPUT_TOKENS`). Add more options or tiers to let the agent write longer notes.
+
+## Documentation
+
+| Document | Topic |
 |---|---|
 | [docs/harness.md](docs/harness.md) | Middleware, sessions, continuation |
-| [docs/architecture.md](docs/architecture.md) | Слои, broker, пайплайны, RAG |
-| [docs/getting-started.md](docs/getting-started.md) | Первый запуск |
-| [docs/installation.md](docs/installation.md) | Установка |
+| [docs/architecture.md](docs/architecture.md) | Layers, broker, pipelines, RAG |
+| [docs/getting-started.md](docs/getting-started.md) | First run |
+| [docs/installation.md](docs/installation.md) | Installation |
 | [docs/configuration.md](docs/configuration.md) | `.env` / YAML |
-| [docs/paths.md](docs/paths.md) | Структура vault |
-| [docs/obsidian.md](docs/obsidian.md) | Разделы, bases, защита |
+| [docs/paths.md](docs/paths.md) | Vault layout |
+| [docs/obsidian.md](docs/obsidian.md) | Sections, bases, protection |
 | [SECURITY.md](SECURITY.md) | Security |
 | [LICENSE](LICENSE) | MIT |
 
 ## Roadmap
 
-| Тема | Статус |
+| Topic | Status |
 |---|---|
-| CI pytest на ветке `test` | in progress |
+| CI pytest on the `test` branch | in progress |
 | `docs/skills.md`, `docs/model-broker.md`, `docs/vault-rag.md` | planned |
-| EN short-form README для hiring | planned |
+| English translation of `docs/` | planned |
 
 ```
 second_brain/          # harness, broker, pipelines, tools

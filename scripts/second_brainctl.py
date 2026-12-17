@@ -303,7 +303,7 @@ def main() -> int:
     )
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--max-steps", type=int, default=10)
-    parser.add_argument("--max-tokens", type=int, default=1600)
+    parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--pause-ms", type=int, default=2000)
     parser.add_argument("--loop", action="store_true")
     parser.add_argument("--sleep-seconds", type=int, default=15)
@@ -404,6 +404,8 @@ def main() -> int:
         help="orchestrate-hybrid: max planner iterations (0 = env HYBRID_MAX_CYCLES)",
     )
     args = parser.parse_args()
+    max_tokens_explicit = args.max_tokens
+    args.max_tokens = args.max_tokens or 1600
     cli_model_explicit = args.model is not None
     if args.model is None:
         args.model = (
@@ -503,7 +505,7 @@ def main() -> int:
                 model=args.model,
                 max_items=args.max_items,
                 max_steps=args.max_steps,
-                max_tokens=args.max_tokens,
+                max_tokens=max_tokens_explicit,
                 pause_ms=args.pause_ms,
                 loop=args.loop,
                 sleep_seconds=args.sleep_seconds,
