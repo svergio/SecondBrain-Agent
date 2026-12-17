@@ -41,6 +41,7 @@ Links (critical):
 - External URLs ONLY from `WEB RESULTS` or `delegate_to_inkling` dossier output, and only if they match this entity.
 - Never invent URLs (`example.com`, `example.org`, `localhost`, `127.0.0.1`, `your-username`, `your-repo`).
 - Never turn vault paths (`Raw/...`, `Wiki/...`) into `http(s)` links.
+- Every factual bullet or paragraph ends with a source marker: `[[vault note]]`, a URL from the allowed sources above, or `[N]` resolving to an entry under `{wiki_sources_h2}`. Omit claims you cannot source.
 - If there is no verified official URL — under `### Web` write `{wiki_no_verified_url}` (do not invent).
 - In related-notes section use Obsidian wikilinks like `[[Wiki/Technologies/Postgres|Postgres]]` or family notes from `VAULT CONTEXT`.
 

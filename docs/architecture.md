@@ -38,7 +38,7 @@ Telegram принадлежит внешнему оркестратору (Clend
 
 1. **CLI** — `scripts/second_brainctl.py`: белый список команд пайплайнов.
 2. **Харнес** — `second_brain.harness.run_agent_loop`: LangGraph-агент, middleware (ToolBudget / Headroom / doom-loop), сессии, continuation. Детали: [harness.md](harness.md).
-3. **ModelBroker** — маршрутизация по ролям `decision` / `tools` / `vision`; при `swap_manage_vram: true` — сериализация GPU-фаз и ротация весов.
+3. **ModelBroker** — работает с model id (роли `decision` / `tools` резолвятся в `config.py`); сериализует фазы по моделям и ротирует веса, когда id различаются. Подробнее: [model-broker.md](model-broker.md).
 4. **Пайплайны** — curation, wiki, thought, VLM, incoming convert, hybrid-планировщик, promote/graph/hubs.
 5. **Vault I/O** — Obsidian Local REST для заметок; файловая система для `Raw/_machine` и `Wiki/_machine`.
 6. **Поиск** — `vault_rag`: FTS5 + эмбеддинги (default brute-force cosine; опционально FAISS IVF с центроидами **e-means**).
@@ -94,8 +94,8 @@ flowchart LR
 
 Брокер:
 
-- при `swap_manage_vram: true` держит одну активную GPU-фазу и ротирует веса `decision` ↔ `tools`;
-- при `false` (облако / stateless) только маршрутизирует вызовы по ролям;
+- держит одну активную фазу и ротирует веса `decision` ↔ `tools`, если у ролей разные model id (при одной модели ротации нет);
+- флаг `provider.swap_manage_vram` сейчас пакетом не читается и на поведение не влияет;
 - позволяет mid-batch делегирование на роль `tools` без сброса очереди curation.
 
 ## Headroom

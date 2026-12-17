@@ -30,10 +30,12 @@ flowchart LR
 ## Ключевые решения
 
 - **Soft landing** — при исчерпании бюджета шагов: `tool_choice=none`, схемы tools **не снимаются** (KV-префикс system+tools переиспользуется). → [harness.md](docs/harness.md#soft-landing)
-- **Doom-loop detection** — канонизированные `(tool, args)`; 3× подряд или A-B-A-B → ранняя остановка. → [harness.md](docs/harness.md#doom-loop)
+- **Doom-loop detection** — канонизированные `(tool, args)`; 3× подряд или A-B-A-B → ранняя остановка; пути страниц нормализуются, поэтому `Wiki/X.md`, `/Wiki/X` и `[[Wiki/X|X]]` считаются одним вызовом. → [harness.md](docs/harness.md#doom-loop)
 - **Hybrid RAG** — FTS5 + dense embeddings; default brute-force cosine, опционально spherical IVF (e-means) с fallback. → [architecture.md](docs/architecture.md) · `vault_rag*.py`
 - **Калькулятор токенов** — `max_tokens` на выходе считается по конфигу (`token_budget:` в YAML: options, weights, tiers, cap) и доступен модели тулом `token_budget_calc`.
 - **Тул `python_calc`** — точная математика в изолированном venv только со стандартной библиотекой, создаётся при первом вызове.
+- **Provenance-проверка** — `wiki-audit` до LLM-судьи считает долю заявок с источником на странице (`wiki.provenance_min_ratio`); страницы без источников уходят на переписывание.
+- **Eval навигации** — `second_brainctl.py eval-nav` сравнивает чистый RAG, навигацию по вики (`_HOME.md` + ссылки) и их объединение на наборе вопросов, офлайн и без LLM-судьи.
 
 ## Quickstart
 
@@ -96,6 +98,10 @@ Score считается из источников, символов, кода, 
 | [docs/getting-started.md](docs/getting-started.md) | Первый запуск |
 | [docs/installation.md](docs/installation.md) | Установка |
 | [docs/configuration.md](docs/configuration.md) | `.env` / YAML |
+| [docs/vault-rag.md](docs/vault-rag.md) | Гибридный поиск: FTS5 + эмбеддинги, RRF, IVF, rerank |
+| [docs/model-broker.md](docs/model-broker.md) | Фазы, ротация моделей, chat slots, калькулятор токенов |
+| [docs/skills.md](docs/skills.md) | Встроенные skills, allowlist, `list_skills` / `load_skill` |
+| [docs/wiki-navigation.md](docs/wiki-navigation.md) | `_HOME.md`, `wiki_toc`, `vault_links`, инкрементальное обновление |
 | [docs/paths.md](docs/paths.md) | Структура vault |
 | [docs/obsidian.md](docs/obsidian.md) | Разделы, bases, защита |
 | [SECURITY.md](SECURITY.md) | Security |
@@ -106,7 +112,6 @@ Score считается из источников, символов, кода, 
 | Тема | Статус |
 |---|---|
 | CI pytest на ветке `test` | in progress |
-| `docs/skills.md`, `docs/model-broker.md`, `docs/vault-rag.md` | planned |
 | Перевод `docs/` на английский | planned |
 
 ```

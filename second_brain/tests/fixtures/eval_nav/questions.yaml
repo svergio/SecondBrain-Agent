@@ -1,0 +1,40 @@
+- question: What is Docker?
+  gold_paths: [Wiki/Technologies/docker.md]
+- question: How does Kubernetes schedule workloads?
+  gold_paths: [Wiki/Technologies/kubernetes.md]
+- question: What does Redis keep in memory?
+  gold_paths: [Wiki/Technologies/redis.md]
+- question: How does PostgreSQL keep readers from blocking writers?
+  gold_paths: [Wiki/Concepts/mvcc.md]
+- question: How does PostgreSQL recover after a crash?
+  gold_paths: [Wiki/Terms/write-ahead-log.md]
+- question: How does a PostgreSQL standby stay in sync with the primary?
+  gold_paths: [Wiki/Concepts/replication.md, Wiki/Terms/write-ahead-log.md]
+- question: How does Docker keep one container from starving its neighbours?
+  gold_paths: [Wiki/Terms/cgroups.md]
+- question: How does Docker give each container its own view of the host?
+  gold_paths: [Wiki/Concepts/linux-namespaces.md]
+- question: When does Redis drop a stored value?
+  gold_paths: [Wiki/Terms/ttl.md]
+- question: How does Kafka relate to keeping state as a sequence of facts?
+  gold_paths: [Wiki/Concepts/event-sourcing.md]
+- question: What helper runs beside a Kubernetes workload?
+  gold_paths: [Wiki/Terms/sidecar.md]
+- question: Which proxy terminates TLS?
+  gold_paths: [Wiki/Technologies/envoy.md]
+- question: Which proxy reports request statistics for observability in Kubernetes?
+  gold_paths: [Wiki/Technologies/envoy.md]
+- question: How long does a cached value stay valid?
+  gold_paths: [Wiki/Terms/ttl.md]
+- question: How do SSL certificates secure traffic?
+  gold_paths: [Wiki/Concepts/tls.md]
+- question: What is transport layer security?
+  gold_paths: [Wiki/Concepts/tls.md]
+- question: How does Kafka copy partitions across brokers?
+  gold_paths: [Wiki/Concepts/replication.md]
+- question: What is multiversion concurrency control?
+  gold_paths: [Wiki/Concepts/mvcc.md]
+- question: What is a write-ahead log?
+  gold_paths: [Wiki/Terms/write-ahead-log.md]
+- question: How do control groups relate to kernel namespaces?
+  gold_paths: [Wiki/Terms/cgroups.md, Wiki/Concepts/linux-namespaces.md]

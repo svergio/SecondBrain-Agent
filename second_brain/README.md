@@ -30,10 +30,12 @@ Details (docs are written in Russian): [docs/harness.md](docs/harness.md) · [do
 ## Key decisions
 
 - **Soft landing** — when the step budget runs out: `tool_choice=none`, tool schemas are **not stripped** (the system+tools KV prefix stays reusable). → [harness.md](docs/harness.md#soft-landing)
-- **Doom-loop detection** — canonicalized `(tool, args)`; 3x in a row or an A-B-A-B pattern stops early. → [harness.md](docs/harness.md#doom-loop)
+- **Doom-loop detection** — canonicalized `(tool, args)`; 3x in a row or an A-B-A-B pattern stops early; page paths are normalized, so `Wiki/X.md`, `/Wiki/X` and `[[Wiki/X|X]]` count as one call. → [harness.md](docs/harness.md#doom-loop)
 - **Hybrid RAG** — FTS5 + dense embeddings; brute-force cosine by default, optional spherical IVF (e-means) with fallback. → [architecture.md](docs/architecture.md) · `vault_rag*.py`
 - **Token budget calculator** — output `max_tokens` comes from a config-driven calculator (`token_budget:` in YAML: options, weights, tiers, cap), also exposed to the model as the `token_budget_calc` tool.
 - **`python_calc` tool** — exact math in an isolated, stdlib-only Python venv created on first use.
+- **Provenance check** — `wiki-audit` measures the share of cited claims per page before the LLM judge (`wiki.provenance_min_ratio`); uncited pages go back to rewrite.
+- **Navigation eval** — `second_brainctl.py eval-nav` compares plain RAG, wiki navigation (`_HOME.md` + links) and their union on a question set, offline and without an LLM judge.
 
 ## Quickstart
 
@@ -96,6 +98,10 @@ Score = sources, characters, code, URLs and RAG hits weighted from `weights:`. T
 | [docs/getting-started.md](docs/getting-started.md) | First run |
 | [docs/installation.md](docs/installation.md) | Installation |
 | [docs/configuration.md](docs/configuration.md) | `.env` / YAML |
+| [docs/vault-rag.md](docs/vault-rag.md) | Hybrid search: FTS5 + embeddings, RRF, IVF, rerank |
+| [docs/model-broker.md](docs/model-broker.md) | Phases, model rotation, chat slots, token calculator |
+| [docs/skills.md](docs/skills.md) | Bundled skills, allowlist, `list_skills` / `load_skill` |
+| [docs/wiki-navigation.md](docs/wiki-navigation.md) | `_HOME.md`, `wiki_toc`, `vault_links`, incremental updates |
 | [docs/paths.md](docs/paths.md) | Vault layout |
 | [docs/obsidian.md](docs/obsidian.md) | Sections, bases, protection |
 | [SECURITY.md](SECURITY.md) | Security |
@@ -106,7 +112,6 @@ Score = sources, characters, code, URLs and RAG hits weighted from `weights:`. T
 | Topic | Status |
 |---|---|
 | CI pytest on the `test` branch | in progress |
-| `docs/skills.md`, `docs/model-broker.md`, `docs/vault-rag.md` | planned |
 | English translation of `docs/` | planned |
 
 ```

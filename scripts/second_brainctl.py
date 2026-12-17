@@ -262,6 +262,7 @@ def main() -> int:
             "vault-rag-reindex",
             "vault-rag-rebuild-vec",
             "vault-rag-search",
+            "eval-nav",
             "vault-rag-status",
             "orchestrate",
             "orchestrate-hybrid",
@@ -352,7 +353,11 @@ def main() -> int:
         help="wiki-link may ask the local model about short aliases",
     )
     parser.add_argument("--q", default="", help="query / vault-rag-search: natural-language question")
-    parser.add_argument("--k", type=int, default=8, help="vault-rag-search: top-k hits")
+    parser.add_argument("--k", type=int, default=None, help="vault-rag-search: top-k hits (default 8); eval-nav: rag top-k (default 5)")
+    parser.add_argument("--questions", default="", help="eval-nav: YAML list of {question, gold_paths}")
+    parser.add_argument("--modes", default="rag,nav,hybrid", help="eval-nav: comma list of rag,nav,hybrid")
+    parser.add_argument("--hops", type=int, default=2, help="eval-nav: link hops from entry pages")
+    parser.add_argument("--json", action="store_true", help="eval-nav: JSON output")
     parser.add_argument("--web", action="store_true", help="query: allow searxng if vault empty")
     parser.add_argument("--file-back", default="", help="query: append answer to vault path")
     parser.add_argument(
@@ -415,6 +420,14 @@ def main() -> int:
         )
 
     vault = Path(args.vault_root).expanduser().resolve()
+    if args.command == "eval-nav":
+        from second_brain.eval_nav import main as eval_nav_main
+
+        if not args.questions:
+            raise SystemExit("eval-nav requires --questions")
+        nav_argv = ["--vault-root", str(vault), "--questions", args.questions, "--modes", args.modes]
+        nav_argv += ["--hops", str(args.hops), "--k", str(args.k or 5)] + (["--json"] if args.json else [])
+        return eval_nav_main(nav_argv)
     _setup_logging(vault, args.command.replace("-", "_"))
     if args.command == "orchestrate-hybrid":
         logging.info(

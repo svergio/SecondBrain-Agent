@@ -27,6 +27,7 @@ from ..tools import (
     tool_obsidian_put,
     tool_web_search,
 )
+from ..wiki_schema import provenance_report
 from .wiki import load_state, page_rel, save_state, write_one_hybrid
 
 EMPTY_WEB_MARKERS = (
@@ -256,6 +257,35 @@ def append_audit_report(vault: Path, row: dict[str, Any]) -> None:
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def _gather_web(name: str, kind: str, md: str) -> tuple[str, dict[str, Any]]:
+    try:
+        web = tool_web_search(f"{name} official documentation", max_results=5)
+        web = assert_web_usable(web)
+        # second query for kind context
+        try:
+            web2 = tool_web_search(f"{name} {kind}", max_results=3)
+            if web2 and web2.strip() not in ("No results",):
+                web = web + "\n" + web2
+        except Exception:  # noqa: BLE001
+            pass
+    except WebSearchUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise WebSearchUnavailable(str(exc)) from exc
+
+    web = filter_web_snippets(name, web)
+    prev_http = os.environ.get("LINK_HTTP_CHECK")
+    os.environ["LINK_HTTP_CHECK"] = "1"
+    try:
+        links = verify_links(name=name, kind=kind, draft_md=md, web_snippets=web)
+    finally:
+        if prev_http is None:
+            os.environ.pop("LINK_HTTP_CHECK", None)
+        else:
+            os.environ["LINK_HTTP_CHECK"] = prev_http
+    return web, links
+
+
 def audit_one(
     vault: Path,
     item: dict[str, Any],
@@ -286,41 +316,26 @@ def audit_one(
             )
         return {"ok": False, "verdict": "reject_junk", "reason": "missing_page", "page": page}
 
-    try:
-        web = tool_web_search(f"{name} official documentation", max_results=5)
-        web = assert_web_usable(web)
-        # second query for kind context
-        try:
-            web2 = tool_web_search(f"{name} {kind}", max_results=3)
-            if web2 and web2.strip() not in ("No results",):
-                web = web + "\n" + web2
-        except Exception:  # noqa: BLE001
-            pass
-    except WebSearchUnavailable as exc:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise WebSearchUnavailable(str(exc)) from exc
-
-    web = filter_web_snippets(name, web)
-    prev_http = os.environ.get("LINK_HTTP_CHECK")
-    os.environ["LINK_HTTP_CHECK"] = "1"
-    try:
-        links = verify_links(name=name, kind=kind, draft_md=md, web_snippets=web)
-    finally:
-        if prev_http is None:
-            os.environ.pop("LINK_HTTP_CHECK", None)
-        else:
-            os.environ["LINK_HTTP_CHECK"] = prev_http
-
-    judge = judge_claims(
-        name=name,
-        kind=kind,
-        page_md=md,
-        web=web,
-        source_paths=list(item.get("source_paths") or []),
-        model=model,
-        max_tokens=max_tokens,
-    )
+    provenance = provenance_report(md)
+    low_provenance = provenance.ratio < config.wiki_provenance_min_ratio()
+    if low_provenance:
+        web, links = "", {}
+        judge = {
+            "verdict": "needs_fix",
+            "reasons": ["provenance_low"],
+            "suspicious_claims": [],
+        }
+    else:
+        web, links = _gather_web(name, kind, md)
+        judge = judge_claims(
+            name=name,
+            kind=kind,
+            page_md=md,
+            web=web,
+            source_paths=list(item.get("source_paths") or []),
+            model=model,
+            max_tokens=max_tokens,
+        )
     verdict = judge.get("verdict") or "needs_fix"
     web_urls = _parse_urls_from_web_blob(web)
     # drop URLs that failed link verify if they appear in page
@@ -339,6 +354,13 @@ def audit_one(
         "latency_sec": round(time.time() - started, 2),
         "dry_run": dry_run,
     }
+    if low_provenance:
+        result["reason"] = "provenance_low"
+        result["provenance"] = {
+            "total_claims": provenance.total_claims,
+            "cited_claims": provenance.cited_claims,
+            "ratio": round(provenance.ratio, 3),
+        }
 
     if dry_run:
         return result
