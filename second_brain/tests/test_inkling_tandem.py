@@ -14,12 +14,12 @@ def test_delegate_inkling_tools_are_pure_web() -> None:
     )
 
     assert {"sequentialthinking", "web_search", "fetch_url", "scrape_site", "calendar_now"} <= DELEGATE_INKLING_TOOLS
-    assert {"duckdb_query", "duckdb_schema", "jupyter_exec", "todowrite", "todoread"} <= DELEGATE_INKLING_TOOLS
+    assert {"python_calc", "todowrite", "todoread"} <= DELEGATE_INKLING_TOOLS
     assert "vault_rag" not in DELEGATE_INKLING_TOOLS
     assert "obsidian_put" in VAULT_HANDS_INKLING_TOOLS
     assert "vault_rag" in VAULT_HANDS_INKLING_TOOLS
     assert "web_search" not in VAULT_HANDS_INKLING_TOOLS
-    assert {"duckdb_query", "jupyter_exec", "todowrite"} <= VAULT_HANDS_INKLING_TOOLS
+    assert {"python_calc", "todowrite"} <= VAULT_HANDS_INKLING_TOOLS
     assert "vault_rag" in INKLING_VAULT_RESEARCH_TOOLS
     assert "obsidian_get" in INKLING_VAULT_RESEARCH_TOOLS
     assert "obsidian_put" not in INKLING_VAULT_RESEARCH_TOOLS

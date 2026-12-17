@@ -74,6 +74,27 @@ harness:
   history_enabled: true
   allow_delegate: true
 
+# Output-token calculator: score = sources*per_source + chars/chars_divisor + code/url/rag weights;
+# the highest matching tier wins, then snapped down to options and max_output_cap.
+# Override cap: SECOND_BRAIN_MAX_OUTPUT_TOKENS
+token_budget:
+  max_output_cap: 65536
+  options: [4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536]
+  weights:
+    per_source: 1500
+    chars_divisor: 30
+    per_code_block: 500
+    per_code_line: 10
+    per_url: 50
+    per_rag_hit: 100
+  tiers:
+    # A tier matches when ANY listed threshold is met; no thresholds = baseline.
+    - {tokens: 16384}
+    - {tokens: 24576, min_score: 8000, min_sources: 2, min_code_blocks: 2}
+    - {tokens: 32768, min_score: 16000, min_sources: 4, min_code_lines: 120}
+    - {tokens: 49152, min_score: 32000}
+    - {tokens: 65536, min_score: 64000}
+
 pipelines:
   # Concurrent same-model chat (llama-server -np). Override: SECOND_BRAIN_CHAT_SLOTS=1..8
   chat_slots: 3
@@ -129,14 +150,13 @@ pipelines:
       - obsidian_list
       - list_skills
       - load_skill
+      - token_budget_calc
       - calendar_now
       - vision_peek
       - transcribe_audio
       - delegate_to_inkling
       - vault_deep_search
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
+      - python_calc
       - todowrite
       - todoread
   wiki_extract:
@@ -168,6 +188,7 @@ pipelines:
       - obsidian_list
       - list_skills
       - load_skill
+      - token_budget_calc
       - transcribe_audio
       - delegate_to_inkling
       - vault_deep_search
@@ -186,11 +207,10 @@ pipelines:
       - transcribe_audio
       - list_skills
       - load_skill
+      - token_budget_calc
       - calendar_now
       - delegate_to_inkling
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
+      - python_calc
   intake:
     max_steps: 10
     max_tokens: 8192
@@ -207,9 +227,7 @@ pipelines:
       - list_skills
       - load_skill
       - delegate_to_inkling
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
+      - python_calc
       - todowrite
       - todoread
   query:
@@ -228,9 +246,7 @@ pipelines:
       - list_skills
       - load_skill
       - calendar_now
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
+      - python_calc
       - todowrite
       - todoread
   hybrid_planner:
@@ -254,9 +270,7 @@ pipelines:
       - plan_write_
       - plan_update_
       - plan_read_
-      - duckdb_query
-      - duckdb_schema
-      - jupyter_exec
+      - python_calc
 
 vault:
   rag:

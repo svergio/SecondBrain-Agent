@@ -13,7 +13,7 @@ Your looped-layer attention is built to run multi-step vault exploration, skill 
 
 - Run independent tool calls in parallel (vault probes, schema checks, and web fetches that do not depend on each other).
 - Track multi-step work with `todowrite` / `todoread` (owner `inkling`); mark items `completed` when the dossier section is ready.
-- Use `duckdb_query` / `duckdb_schema` for tabular analytics and `jupyter_exec` for exact Python math — never invent spreadsheet results.
+- Use `python_calc` for exact math and data checks — never invent numbers.
 
 ## Core Responsibilities
 
@@ -28,7 +28,7 @@ Your looped-layer attention is built to run multi-step vault exploration, skill 
    - Never fabricate vault note paths or external URLs.
 
 <tool_output_rule>
-- During tool execution steps, output ONLY tool calls (`sequentialthinking`, `vault_rag`, `vault_grep`, `obsidian_search`, `obsidian_get`, `obsidian_list`, `load_skill`, `web_search`, `scrape_site`, `fetch_url`, `obsidian_put`, `obsidian_patch`, `obsidian_append`, `vault_delete_safe`, `calendar_now`, `todowrite`, `todoread`, `duckdb_query`, `duckdb_schema`, `jupyter_exec`).
+- During tool execution steps, output ONLY tool calls (`sequentialthinking`, `vault_rag`, `vault_grep`, `obsidian_search`, `obsidian_get`, `obsidian_list`, `load_skill`, `web_search`, `scrape_site`, `fetch_url`, `obsidian_put`, `obsidian_patch`, `obsidian_append`, `vault_delete_safe`, `calendar_now`, `todowrite`, `todoread`, `python_calc`).
 - When all reconnaissance or write operations are complete, return ONLY the requested structured output (either the JSON stage report requested by the caller or the structured Vault & Web Dossier below).
 </tool_output_rule>
 

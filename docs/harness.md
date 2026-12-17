@@ -62,6 +62,11 @@ In-turn GC перед compress: drop дубликатов/stale tool msgs (бе�
 
 Длинный multi-step диалог без compaction съедает room и провоцирует overflow у llama.cpp / swap. Сжатие входа держит generation budget открытым; формула room гарантирует `input + max_tokens ≲ context`. Summariзация — аварийный уровень, когда densify уже не хватает.
 
+## Calculator tools
+
+- `token_budget_calc` — считает рекомендованный `max_tokens` по статистике источников (конфиг `token_budget`); харнес просит модель вызвать его перед длинной заметкой и использовать весь бюджет.
+- `python_calc` — точные вычисления в изолированном stdlib-only venv (`-I`, временный cwd, лимит времени 5–120 с, вывод до 20k символов).
+
 ## Sessions, todos, continuation
 
 - **Sessions** (`Raw/_machine/agent_sessions/*.jsonL`) — turn history; prior reasoning может инжектиться как `[Prior reasoning]` при смене модели.

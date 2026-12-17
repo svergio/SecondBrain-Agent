@@ -372,7 +372,7 @@ def test_run_inkling_delegate_deep_search_contract(tmp_path: Path) -> None:
     tools = set(captured.get("include_tools") or [])
     assert tools == set(mb.DELEGATE_INKLING_TOOLS)
     assert {"sequentialthinking", "web_search", "fetch_url", "scrape_site", "calendar_now"} <= tools
-    assert {"duckdb_query", "jupyter_exec", "todowrite", "todoread"} <= tools
+    assert {"python_calc", "todowrite", "todoread"} <= tools
     assert "vault_rag" not in tools
     assert "vault_rag" not in tools
     prompt = str(captured.get("system_prompt") or "")

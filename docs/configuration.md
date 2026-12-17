@@ -226,3 +226,16 @@ models:
 4. Уберите веб-тулы, если нет SearXNG; уберите `obsidian_*`, если работаете только с ФС (не рекомендуется для UI Obsidian).
 
 После исчерпания `max_steps` харнес отключает `tools` и просит финальный ответ по уже полученным `ToolMessage` — см. [architecture.md](architecture.md).
+
+## Калькулятор токенов (`token_budget`)
+
+Секция `token_budget` в `config/second_brain.yaml` задаёт, сколько токенов на выходе получает заметка:
+
+- `options` — допустимые значения `max_tokens` (добавляйте варианты для более длинных заметок).
+- `max_output_cap` — потолок; env `SECOND_BRAIN_MAX_OUTPUT_TOKENS` переопределяет.
+- `weights` — вклад источников, символов, блоков кода, URL и RAG-хитов в score.
+- `tiers` — пороги `min_score` / `min_sources` / `min_code_blocks` / `min_code_lines`; tier подходит, если выполнен любой порог, tier без порогов — база. Побеждает самый высокий подходящий.
+
+Результат подгоняется под `options` и `max_output_cap`. Пайплайн `wiki_write` пересчитывает бюджет под размер собранного контекста, но не ниже `pipelines.wiki_write.max_tokens`. Модель может сама вызвать тул `token_budget_calc` (он включён в `curate_write`, `wiki_write`, `thought_write`).
+
+Тул `python_calc` выполняет Python в изолированном venv (только stdlib), путь `Raw/_machine/calc-venv` или env `SECOND_BRAIN_CALC_VENV`; создаётся при первом вызове.

@@ -762,6 +762,11 @@ def draft_wiki_page(
 ) -> str:
     kind = item.get("kind", "term")
     name = item.get("name")
+    max_tokens = config.calc_token_budget(
+        total_chars=len(web) + len(vault_ctx),
+        urls_count=web.count("http"),
+        floor=max_tokens,
+    )
     want_delegate = _wiki_allow_delegate() and broker is not None
     lang_instruction = config.note_language_instruction()
     labels = config.wiki_locale_labels()
@@ -1342,13 +1347,15 @@ def run_wiki_write(
     model: str,
     max_items: int = 20,
     max_steps: int = 10,
-    max_tokens: int = 1600,
+    max_tokens: int | None = None,
     pause_ms: int = 2000,
     loop: bool = False,
     sleep_seconds: int = 10,
     pick_names: list[str] | None = None,
 ) -> dict[str, Any]:
     del max_steps  # hybrid path does not use ReAct step budget
+    if max_tokens is None:
+        max_tokens = config.pipeline_max_tokens("wiki_write", default=12288)
     machine = vault / "Wiki" / "_machine"
     write_priority = machine / "WRITE_PRIORITY"
     search_priority = machine / "SEARCH_PRIORITY"

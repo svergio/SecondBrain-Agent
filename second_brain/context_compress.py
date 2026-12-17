@@ -30,14 +30,17 @@ def compute_dynamic_output_limit(
     context_limit: int | None = None,
     headroom_ratio: float = 0.01,
     min_output_tokens: int = 1024,
-    max_output_cap: int = 32768,
+    max_output_cap: int | None = None,
 ) -> int:
     """OpenCode-style room = floor(context * (1 - headroom)) - input, then clamp."""
+    from . import config
+
+    cap = int(max_output_cap if max_output_cap is not None else config.token_budget_max_output())
     ctx = int(context_limit if context_limit is not None else headroom_model_limit())
     req = max(1, int(requested_max_tokens or 0))
     room = int(ctx * (1.0 - float(headroom_ratio))) - int(float(input_tokens) * 1.10)
     desired = max(req, int(min_output_tokens))
-    return max(int(min_output_tokens), min(desired, max(1, room), int(max_output_cap)))
+    return max(int(min_output_tokens), min(desired, max(1, room), cap))
 
 
 def _content_hash(content: Any) -> str:

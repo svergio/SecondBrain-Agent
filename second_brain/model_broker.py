@@ -38,7 +38,6 @@ from .omlx_models import fetch_running_models, list_available_models, model_is_r
 from .revisions import gc_snapshots
 from .stop_flag import stop_requested
 
-TOKEN_BUDGETS = (8192, 12288, 16384, 24576, 32768)
 DEFAULT_SWAP_COOLDOWN_SEC = 8.0
 HEAVY_SWAP_COOLDOWN_SEC = 20.0
 HEAVY_SWAP_COOLDOWN_MAX_SEC = 120.0
@@ -786,17 +785,15 @@ def heuristic_token_budget(
     urls_count: int = 0,
     rag_hits_count: int = 0,
 ) -> int:
-    """Generous deterministic token budget for exhaustive long-form synthesis (floor 16384)."""
-    n = max(1, int(source_count))
-    chars = max(0, int(total_chars))
-    code_lines = max(0, int(code_lines_total))
-    score = n * 1500 + chars // 30 + code_blocks_count * 500 + code_lines * 10
-    score += urls_count * 50 + rag_hits_count * 100
-    if n >= 4 or score >= 16000 or code_lines >= 120:
-        return 32768
-    if n >= 2 or score >= 8000 or code_blocks_count >= 2:
-        return 24576
-    return 16384
+    """Deterministic token budget from yaml token_budget (weights, tiers, options)."""
+    return config.calc_token_budget(
+        source_count=source_count,
+        total_chars=total_chars,
+        code_blocks_count=code_blocks_count,
+        code_lines_total=code_lines_total,
+        urls_count=urls_count,
+        rag_hits_count=rag_hits_count,
+    )
 
 
 def clamp_token_budget(value: Any, *, default: int = 16384) -> int:
@@ -804,10 +801,10 @@ def clamp_token_budget(value: Any, *, default: int = 16384) -> int:
         n = int(value)
     except (TypeError, ValueError):
         n = default
-    if n in TOKEN_BUDGETS:
+    options = config.token_budget_options()
+    if n in options:
         return n
-    # snap to nearest allowed budget
-    return min(TOKEN_BUDGETS, key=lambda b: abs(b - n))
+    return min(options, key=lambda b: abs(b - n))
 
 
 def decide_token_budget_with_inkling(
@@ -816,7 +813,7 @@ def decide_token_budget_with_inkling(
     model: str = "",
     broker: ModelBroker | None = None,
 ) -> dict[str, Any]:
-    """Select generous max_tokens in {16384..32768} without burning LLM wall time by default."""
+    """Select max_tokens from yaml token_budget options without burning LLM wall time by default."""
     emodel = (model or config.agent_model()).strip()
     fallback = heuristic_token_budget(
         source_count=int(metrics.get("source_count") or 1),
@@ -843,7 +840,7 @@ def decide_token_budget_with_inkling(
     system = (
         f"Ты исполнительный агент `{emodel}`. Выбери бюджет генерации `max_tokens` "
         "для одной заметки второго мозга.\n"
-        f"Допустимые значения ТОЛЬКО: {list(TOKEN_BUDGETS)}.\n"
+        f"Допустимые значения ТОЛЬКО: {list(config.token_budget_options())}.\n"
         "Правила:\n"
         "- 4096: одиночная короткая заметка без крупного кода\n"
         "- 6144: 1-2 чата или 1-2 блока кода\n"
@@ -911,9 +908,7 @@ DELEGATE_INKLING_TOOLS = frozenset(
         "fetch_url",
         "scrape_site",
         "calendar_now",
-        "duckdb_query",
-        "duckdb_schema",
-        "jupyter_exec",
+        "python_calc",
         "todowrite",
         "todoread",
     }
@@ -951,9 +946,7 @@ VAULT_HANDS_INKLING_TOOLS = frozenset(
         "load_skill",
         "list_skills",
         "calendar_now",
-        "duckdb_query",
-        "duckdb_schema",
-        "jupyter_exec",
+        "python_calc",
         "todowrite",
         "todoread",
     }
