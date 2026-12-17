@@ -58,9 +58,7 @@ DEFAULT_PROTECTED_FOLDERS = ["Важно"]
 
 _COMPUTE_TODO_TOOLS = frozenset(
     {
-        "duckdb_query",
-        "duckdb_schema",
-        "jupyter_exec",
+        "python_calc",
         "todowrite",
         "todoread",
     }
@@ -112,14 +110,13 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "obsidian_list",
             "list_skills",
             "load_skill",
+            "token_budget_calc",
             "calendar_now",
             "vision_peek",
             "transcribe_audio",
             "delegate_to_inkling",
             "vault_deep_search",
-            "duckdb_query",
-            "duckdb_schema",
-            "jupyter_exec",
+            "python_calc",
             "todowrite",
             "todoread",
         }
@@ -150,6 +147,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "obsidian_list",
             "list_skills",
             "load_skill",
+            "token_budget_calc",
             "transcribe_audio",
             "delegate_to_inkling",
             "vault_deep_search",
@@ -167,11 +165,10 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "transcribe_audio",
             "list_skills",
             "load_skill",
+            "token_budget_calc",
             "calendar_now",
             "delegate_to_inkling",
-            "duckdb_query",
-            "duckdb_schema",
-            "jupyter_exec",
+            "python_calc",
         }
     ),
     "intake": frozenset(
@@ -188,9 +185,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "list_skills",
             "load_skill",
             "delegate_to_inkling",
-            "duckdb_query",
-            "duckdb_schema",
-            "jupyter_exec",
+            "python_calc",
             "todowrite",
             "todoread",
         }
@@ -229,9 +224,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "plan_write_",
             "plan_update_",
             "plan_read_",
-            "duckdb_query",
-            "duckdb_schema",
-            "jupyter_exec",
+            "python_calc",
         }
     ),
     "family_heal": frozenset(
@@ -1101,6 +1094,118 @@ def context_summarize_protect_default() -> int:
         return max(2, int(raw))
     except ValueError:
         return 6
+
+
+_TOKEN_OPTIONS_DEFAULT = (4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536)
+_TOKEN_WEIGHTS_DEFAULT = {
+    "per_source": 1500,
+    "chars_divisor": 30,
+    "per_code_block": 500,
+    "per_code_line": 10,
+    "per_url": 50,
+    "per_rag_hit": 100,
+}
+_TOKEN_TIERS_DEFAULT = (
+    {"tokens": 16384},
+    {"tokens": 24576, "min_score": 8000, "min_sources": 2, "min_code_blocks": 2},
+    {"tokens": 32768, "min_score": 16000, "min_sources": 4, "min_code_lines": 120},
+    {"tokens": 49152, "min_score": 32000},
+    {"tokens": 65536, "min_score": 64000},
+)
+
+
+_TIER_KEYS = ("tokens", "min_score", "min_sources", "min_code_blocks", "min_code_lines")
+
+
+def _token_budget_section() -> dict[str, Any]:
+    raw = yaml_get("token_budget", default={})
+    return raw if isinstance(raw, dict) else {}
+
+
+def token_budget_options() -> tuple[int, ...]:
+    raw = _token_budget_section().get("options")
+    vals: list[int] = []
+    if isinstance(raw, list):
+        for item in raw:
+            try:
+                vals.append(max(256, int(item)))
+            except (TypeError, ValueError):
+                continue
+    return tuple(sorted(set(vals))) if vals else _TOKEN_OPTIONS_DEFAULT
+
+
+def token_budget_max_output() -> int:
+    raw = env("SECOND_BRAIN_MAX_OUTPUT_TOKENS") or _token_budget_section().get("max_output_cap")
+    try:
+        return max(1024, int(raw))
+    except (TypeError, ValueError):
+        return max(token_budget_options())
+
+
+def token_budget_weights() -> dict[str, int]:
+    out = dict(_TOKEN_WEIGHTS_DEFAULT)
+    raw = _token_budget_section().get("weights")
+    if isinstance(raw, dict):
+        for key in out:
+            try:
+                out[key] = max(1, int(raw[key])) if key in raw else out[key]
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def token_budget_tiers() -> tuple[dict[str, int], ...]:
+    raw = _token_budget_section().get("tiers")
+    tiers: list[dict[str, int]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                tier = {k: int(v) for k, v in item.items() if k in _TIER_KEYS}
+            except (TypeError, ValueError):
+                continue
+            if tier.get("tokens"):
+                tiers.append(tier)
+    return tuple(sorted(tiers, key=lambda t: t["tokens"])) if tiers else _TOKEN_TIERS_DEFAULT
+
+
+def snap_token_budget(value: int) -> int:
+    options = token_budget_options()
+    capped = min(int(value), token_budget_max_output())
+    fits = [o for o in options if o <= capped]
+    return fits[-1] if fits else options[0]
+
+
+def calc_token_budget(
+    *,
+    source_count: int = 1,
+    total_chars: int = 0,
+    code_blocks_count: int = 0,
+    code_lines_total: int = 0,
+    urls_count: int = 0,
+    rag_hits_count: int = 0,
+    floor: int = 0,
+) -> int:
+    w = token_budget_weights()
+    n = max(1, int(source_count))
+    score = n * w["per_source"] + max(0, int(total_chars)) // w["chars_divisor"]
+    score += max(0, int(code_blocks_count)) * w["per_code_block"]
+    score += max(0, int(code_lines_total)) * w["per_code_line"]
+    score += max(0, int(urls_count)) * w["per_url"] + max(0, int(rag_hits_count)) * w["per_rag_hit"]
+    facts = {
+        "min_score": score,
+        "min_sources": n,
+        "min_code_blocks": max(0, int(code_blocks_count)),
+        "min_code_lines": max(0, int(code_lines_total)),
+    }
+    tokens = 0
+    for tier in token_budget_tiers():
+        conds = [k for k in facts if k in tier]
+        # A tier matches when any of its thresholds is met; a tier with none is the baseline.
+        if not conds or any(facts[k] >= tier[k] for k in conds):
+            tokens = tier["tokens"]
+    return snap_token_budget(max(tokens, int(floor)))
 
 
 def context_summarize_max_tokens_default() -> int:

@@ -10,7 +10,7 @@ _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 _NAME_RE = re.compile(r"(?m)^name:\s*[\"']?([^\"'\n]+)[\"']?\s*$")
 _DESC_RE = re.compile(r"(?m)^description:\s*[\"']?(.+?)[\"']?\s*$")
 
-# Obsidian Second Brain only — never Jupyter/DuckDB/Telegram/coding packs.
+# Obsidian Second Brain only — never analytics/Telegram/coding packs.
 SECOND_BRAIN_SKILLS_ALLOWLIST = frozenset(
     {
         "agent-tool-discipline",

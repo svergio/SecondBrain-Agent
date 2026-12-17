@@ -585,9 +585,14 @@ def run_agent_loop(
             harness_lines.append(
                 "- Use todowrite/todoread for multi-step plans; mark items in_progress and completed.\n"
             )
-        if "duckdb_query" in tools_set or "jupyter_exec" in tools_set:
+        if "python_calc" in tools_set:
             harness_lines.append(
-                "- Prefer duckdb_query for tabular math and jupyter_exec for Python calculations.\n"
+                "- Use python_calc (print the result) for exact arithmetic and data checks; never guess numbers.\n"
+            )
+        if "token_budget_calc" in tools_set:
+            harness_lines.append(
+                "- Call token_budget_calc with source stats (chars, sources, code, urls) to get your output "
+                "token budget; use the full budget to write a thorough, detailed note instead of a summary.\n"
             )
         resolved_system += "".join(harness_lines)
 

@@ -106,9 +106,7 @@ PLANNER_AGENT_TOOLS = frozenset(
         "plan_write_",
         "plan_update_",
         "plan_read_",
-        "duckdb_query",
-        "duckdb_schema",
-        "jupyter_exec",
+        "python_calc",
     }
 )
 
@@ -1027,7 +1025,13 @@ def _run_step(
             vault, model=model, max_files=mf, max_steps=12, max_tokens=1600, pause_ms=400, loop=False
         )
     if cmd == "thought-batch":
-        return run_thought_batch(vault, model=model, max_items=mi, max_tokens=1800, pause_ms=200)
+        return run_thought_batch(
+            vault,
+            model=model,
+            max_items=mi,
+            max_tokens=config.pipeline_max_tokens("thought_write", default=16384),
+            pause_ms=200,
+        )
     if cmd == "raw-drain":
         return run_raw_drain(vault, dry_run=False, force=False)
     if cmd in ("wiki-search", "wiki-extract", "wiki-write", "wiki-link", "wiki-audit"):

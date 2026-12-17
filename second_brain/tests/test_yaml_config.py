@@ -109,7 +109,7 @@ def test_pipeline_tools_and_steps_from_yaml() -> None:
     assert config.pipeline_max_tokens("hybrid_planner") == 4096
     assert "intake" in (config.load_yaml_config().get("pipelines") or {})
     assert "query" in (config.load_yaml_config().get("pipelines") or {})
-    assert "duckdb_query" in config.pipeline_tools("hybrid_planner")
+    assert "python_calc" in config.pipeline_tools("hybrid_planner")
     assert "todowrite" in config.pipeline_tools("hybrid_planner")
     assert "plan_write_" in config.pipeline_tools("hybrid_planner")
     assert "plan_update_" in config.pipeline_tools("hybrid_planner")
@@ -169,3 +169,20 @@ def test_example_yaml_exists() -> None:
     write_tools = set(data["pipelines"]["wiki_write"].get("tools") or [])
     assert "web_search" not in write_tools
     assert "delegate_to_inkling" in write_tools
+
+
+def test_token_budget_calculator_from_yaml():
+    from second_brain import config
+
+    assert config.calc_token_budget(source_count=1, total_chars=500) == 16384
+    assert config.calc_token_budget(source_count=2, total_chars=500) == 24576
+    assert config.calc_token_budget(source_count=4, total_chars=2_000_000) == 65536
+    assert config.calc_token_budget(source_count=1, floor=12288) >= 12288
+    assert config.snap_token_budget(100_000) == config.token_budget_max_output()
+
+
+def test_token_budget_calc_tool_registered():
+    from second_brain import config
+
+    for name in ("wiki_write", "thought_write", "curate_write"):
+        assert "token_budget_calc" in config.pipeline_tools(name)
