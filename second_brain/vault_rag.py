@@ -525,28 +525,28 @@ def _rrf(rank_lists: list[list[int]], k: int = 60) -> dict[int, float]:
     return scores
 
 
-def jev_rerank_rag_hits(
+def decisions_rerank_rag_hits(
     query: str,
     hits: list[dict[str, Any]],
     *,
     keep: int | None = None,
     force: bool = False,
 ) -> list[dict[str, Any]]:
-    """Rerank hybrid hits with OpenJev scores (0..3). Drops score==0 unless all zero."""
+    """Rerank hybrid hits with Decisions scores (0..3). Drops score==0 unless all zero."""
     if not hits:
         return []
     if not force:
-        if not config.jev_rerank_enabled():
+        if not config.decisions_rerank_enabled():
             return hits
-        from . import jev_client
+        from . import decisions_client
 
-        if not jev_client.jev_enabled():
+        if not decisions_client.decisions_enabled():
             return hits
-        if not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
-            # Avoid unloading Qwen/Inkling mid-ReAct; caller can force in a JEV phase.
+        if not decisions_client.decisions_can_run_without_thrash(allow_if_unloaded=False):
+            # Avoid unloading Qwen/Inkling mid-ReAct; caller can force in a Decisions phase.
             return hits
 
-    from . import jev_client
+    from . import decisions_client
 
     q = (query or "").strip()
     keep_n = max(1, int(keep or len(hits)))
@@ -571,9 +571,9 @@ def jev_rerank_rag_hits(
             ],
         }
     try:
-        resp = jev_client.ask_many(state, questions)
+        resp = decisions_client.ask_many(state, questions)
     except Exception as exc:  # noqa: BLE001
-        log.warning("jev_rerank_rag_hits failed: %s", exc)
+        log.warning("decisions_rerank_rag_hits failed: %s", exc)
         return hits[:keep_n]
     if resp.get("disabled"):
         return hits[:keep_n]
@@ -586,14 +586,14 @@ def jev_rerank_rag_hits(
         except (TypeError, ValueError):
             jscore = 1.0
         row = dict(h)
-        row["jev_score"] = jscore
+        row["decision_score"] = jscore
         row["score"] = round(float(h.get("score") or 0.0) + (jscore * 0.5), 6)
         scored.append((jscore, row))
     for h in hits[16:]:
         scored.append((1.0, dict(h)))
     non_zero = [row for jscore, row in scored if jscore > 0]
     pool = non_zero if non_zero else [row for _, row in scored]
-    pool.sort(key=lambda r: (float(r.get("jev_score") or 0.0), float(r.get("score") or 0.0)), reverse=True)
+    pool.sort(key=lambda r: (float(r.get("decision_score") or 0.0), float(r.get("score") or 0.0)), reverse=True)
     return pool[:keep_n]
 
 
@@ -608,7 +608,7 @@ def search(
     if not q:
         return []
     k = max(1, min(int(k or DEFAULT_K), 20))
-    fetch_n = k * 2 if (rerank is not False and config.jev_rerank_enabled()) else k
+    fetch_n = k * 2 if (rerank is not False and config.decisions_rerank_enabled()) else k
     conn = connect()
     try:
         fts_ids: list[int] = []
@@ -670,9 +670,9 @@ def search(
                     "source": "+".join(src) if src else "unknown",
                 }
             )
-        do_rerank = config.jev_rerank_enabled() if rerank is None else bool(rerank)
+        do_rerank = config.decisions_rerank_enabled() if rerank is None else bool(rerank)
         if do_rerank and results:
-            return jev_rerank_rag_hits(q, results, keep=k, force=False)
+            return decisions_rerank_rag_hits(q, results, keep=k, force=False)
         return results[:k]
     finally:
         conn.close()

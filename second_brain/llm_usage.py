@@ -27,7 +27,8 @@ _GGUF_ALIAS_HINTS: tuple[tuple[str, str], ...] = (
     ("qwen4-35b-uncensored", "qwen4-35b-uncensored"),
     ("inkling-2-mini-uncensored", "inkling-2-mini-uncensored"),
     ("inkling-2-mini", "inkling-2-mini"),
-    ("openjev-2", "openjev-2"),
+    ("nemotron-decision", "nemotron-decision"),
+    ("openjev-2", "nemotron-decision"),
     ("qwen38-neo-coder", "qwen38-neo-coder-iq2"),
     ("qwen25-vl", "qwen25-vl-7b"),
 )
@@ -86,8 +87,8 @@ def normalize_model_id(model: str) -> str:
             return "inkling-2-mini-uncensored"
         if "inkling" in low:
             return "inkling-2-mini"
-        if "openjev" in low:
-            return "openjev-2"
+        if "nemotron" in low or "openjev" in low or low in {"jev", "decision"}:
+            return "nemotron-decision"
         if "neo-coder" in low or ("qwen38" in low and "coder" in low):
             return "qwen38-neo-coder-iq2"
         if "qwen25-vl" in low or "qwen2.5-vl" in low:
@@ -157,7 +158,7 @@ def record_usage_row(
     wall_ms: int | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Append one usage row from raw token counts (forensics / JEV / tests)."""
+    """Append one usage row from raw token counts (forensics / Decisions / tests)."""
     if os.environ.get("SECOND_BRAIN_USAGE_LOG", "1").strip().lower() in {"0", "false", "off", "no"}:
         return None
     path = _log_path

@@ -1,6 +1,6 @@
 """Link research/verify agent for wiki drafts.
 
-Local heuristics always on. Optional TypeSafe Jev (Score/Noul) rates whether
+Local heuristics always on. Optional TypeSafe Decisions (Score/Noul) rates whether
 each URL is a real/relevant source for the page topic — not a third-party
 jev-second-brain product.
 """
@@ -15,7 +15,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlparse
 
-from . import jev_client
+from . import decisions_client
 
 log = logging.getLogger(__name__)
 
@@ -93,7 +93,7 @@ SCORE_LEVELS = [
 
 
 def link_verify_enabled() -> bool:
-    """Local verify always conceptually on; this gates HTTP + Jev depth."""
+    """Local verify always conceptually on; this gates HTTP + Decisions depth."""
     return os.environ.get("LINK_VERIFY", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 
@@ -101,13 +101,13 @@ def http_check_enabled() -> bool:
     return os.environ.get("LINK_HTTP_CHECK", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def jev_link_enabled() -> bool:
-    """Jev URL research uses same key as quality gate, optional separate flag."""
-    if os.environ.get("JEV_LINK_VERIFY", "").strip().lower() in {"0", "false", "off", "no"}:
+def decisions_link_enabled() -> bool:
+    """Decisions URL research uses same key as quality gate, optional separate flag."""
+    if os.environ.get("DECISIONS_LINK_VERIFY", "").strip().lower() in {"0", "false", "off", "no"}:
         return False
-    if os.environ.get("JEV_LINK_VERIFY", "").strip().lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("DECISIONS_LINK_VERIFY", "").strip().lower() in {"1", "true", "yes", "on"}:
         return True
-    return jev_client.jev_enabled()
+    return decisions_client.decisions_enabled()
 
 
 def extract_urls(text: str) -> list[str]:
@@ -157,20 +157,20 @@ def http_probe(url: str, *, timeout: float = 4.0) -> dict[str, Any]:
         return {"ok": False, "status": None, "error": str(exc)[:200]}
 
 
-def jev_filter_searx_snippets(
+def decisions_filter_searx_snippets(
     topic: str,
     snippets_text: str,
     *,
     force: bool = False,
 ) -> str:
-    """Drop SEO/wrong-product SearXNG lines via OpenJev before fetch/scrape."""
+    """Drop SEO/wrong-product SearXNG lines via Decisions before fetch/scrape."""
     text = snippets_text or ""
     if not text.strip():
         return text
-    if not jev_link_enabled() and not force:
+    if not decisions_link_enabled() and not force:
         return filter_web_snippets(topic, text)
-    # Inline JEV only if openjev already loaded — never cold-start during plan/inkling.
-    if not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
+    # Inline Decisions only if openjev already loaded — never cold-start during plan/inkling.
+    if not decisions_client.decisions_can_run_without_thrash(allow_if_unloaded=False):
         return filter_web_snippets(topic, text)
 
     # Split into result blocks (lines starting with "- ").
@@ -205,9 +205,9 @@ def jev_filter_searx_snippets(
             },
         }
     try:
-        resp = jev_client.ask_many(state, questions)
+        resp = decisions_client.ask_many(state, questions)
     except Exception as exc:  # noqa: BLE001
-        log.warning("jev_filter_searx_snippets failed: %s", exc)
+        log.warning("decisions_filter_searx_snippets failed: %s", exc)
         return filter_web_snippets(topic, text)
     if resp.get("disabled"):
         return filter_web_snippets(topic, text)
@@ -223,14 +223,14 @@ def jev_filter_searx_snippets(
     return "\n".join(kept)
 
 
-def jev_rate_urls(*, name: str, kind: str, urls: list[str], web_snippets: str = "") -> dict[str, Any]:
+def decisions_rate_urls(*, name: str, kind: str, urls: list[str], web_snippets: str = "") -> dict[str, Any]:
     if not urls:
         return {"disabled": False, "ratings": {}, "bad": []}
-    if not jev_link_enabled():
+    if not decisions_link_enabled():
         return {"disabled": True, "ratings": {}, "bad": []}
-    if not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
+    if not decisions_client.decisions_can_run_without_thrash(allow_if_unloaded=False):
         # Skip unless openjev already in VRAM; never cold-start mid plan/inkling.
-        return {"disabled": True, "ratings": {}, "bad": [], "deferred": "jev_not_ready"}
+        return {"disabled": True, "ratings": {}, "bad": [], "deferred": "decisions_not_ready"}
 
     # Cap to keep System One state small / cheap
     urls = urls[:8]
@@ -276,9 +276,9 @@ def jev_rate_urls(*, name: str, kind: str, urls: list[str], web_snippets: str = 
         }
 
     try:
-        resp = jev_client.ask_many(state, questions)
+        resp = decisions_client.ask_many(state, questions)
     except Exception as exc:  # noqa: BLE001
-        log.warning("Jev link verify failed: %s", exc)
+        log.warning("Decisions link verify failed: %s", exc)
         return {"disabled": False, "error": str(exc), "ratings": {}, "bad": []}
 
     if resp.get("disabled"):
@@ -358,14 +358,14 @@ def verify_links(
                 bad_urls.append(u)
                 problems.append(f"http_fail:{u[:120]}:{probe.get('status') or probe.get('error')}")
 
-    jev_report = jev_rate_urls(name=name, kind=kind, urls=[u for u in urls if u not in bad_urls], web_snippets=web_snippets)
-    for row in jev_report.get("bad") or []:
+    decision_report = decisions_rate_urls(name=name, kind=kind, urls=[u for u in urls if u not in bad_urls], web_snippets=web_snippets)
+    for row in decision_report.get("bad") or []:
         u = row["url"]
         if u not in bad_urls:
             bad_urls.append(u)
             problems.append(f"jev_bad_url:{u[:120]}:noul={row.get('noul')}:label={row.get('label')}")
 
-    overall = jev_report.get("overall_score")
+    overall = decision_report.get("overall_score")
     if overall is not None and overall < 1.2 and urls:
         problems.append(f"jev_web_score_low:{overall:.2f}")
 
@@ -378,11 +378,11 @@ def verify_links(
             "urls": urls,
             "local_hits": local_hits,
             "http": http_results,
-            "jev": {
-                "disabled": jev_report.get("disabled"),
+            "decisions": {
+                "disabled": decision_report.get("disabled"),
                 "overall_score": overall,
-                "bad": jev_report.get("bad"),
-                "error": jev_report.get("error"),
+                "bad": decision_report.get("bad"),
+                "error": decision_report.get("error"),
             },
         },
         "sanitized_md": sanitized,

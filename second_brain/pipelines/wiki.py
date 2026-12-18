@@ -20,7 +20,7 @@ try:
     from ..harness import build_continuation_prompt
 except ImportError:  # Agent 1 not merged yet
     build_continuation_prompt = None  # type: ignore[assignment]
-from ..jev_judge import judge_wiki_draft
+from ..decisions_judge import judge_wiki_draft
 from ..link_verify import filter_web_snippets, verify_links
 from ..model_broker import ModelBroker, run_inkling_delegate
 from ..obsidian_format import ensure_frontmatter, sanitize_obsidian_note, strip_frontmatter
@@ -914,7 +914,7 @@ def write_one_hybrid(
     attempts = int(item.get("attempts") or 0) + 1
     item["attempts"] = attempts
 
-    # 2) Local medicine/lifestyle / chat-noise skip (no Jev key needed)
+    # 2) Local medicine/lifestyle / chat-noise skip (no Decisions key needed)
     skip = local_skip_reason(item)
     if skip:
         page = page_rel(item)
@@ -926,7 +926,7 @@ def write_one_hybrid(
             "page": page,
             "latency_sec": round(time.time() - started, 2),
             "schema_ok": True,
-            "jev": {"decision": "reject", "reasons": [skip], "disabled": True},
+            "decisions": {"decision": "reject", "reasons": [skip], "disabled": True},
             "links": {},
         }
 
@@ -951,7 +951,7 @@ def write_one_hybrid(
             "page": page,
             "latency_sec": round(time.time() - started, 2),
             "schema_ok": False,
-            "jev": {"decision": "pass", "reasons": ["search_down"], "disabled": True},
+            "decisions": {"decision": "pass", "reasons": ["search_down"], "disabled": True},
             "links": {},
             "search_down": True,
         }
@@ -999,9 +999,9 @@ def _finish_wiki_from_draft(
         all_probs = list(schema_probs) + list(links.get("problems") or [])
         return all_probs, j, links
 
-    # Run JEV gates on classifier slot (one rotate for the batch of asks), then return to writer model.
+    # Run Decisions gates on classifier slot (one rotate for the batch of asks), then return to writer model.
     if broker is not None:
-        problems, judge, links = broker.run_jev_batch(
+        problems, judge, links = broker.run_decisions_batch(
             lambda: _gates(draft),
             lock_name="wiki-jev-gate",
             skip_lock=True,
@@ -1010,7 +1010,7 @@ def _finish_wiki_from_draft(
     else:
         problems, judge, links = _gates(draft)
 
-    # Apply Jev/local kind suggestion when present
+    # Apply Decisions/local kind suggestion when present
     suggested = judge.get("suggested_kind")
     if suggested in KIND_DIRS and suggested != kind:
         apply_kind(item, suggested)
@@ -1049,7 +1049,7 @@ def _finish_wiki_from_draft(
                         "schema_or_links": problems,
                         "bad_urls": links.get("bad_urls"),
                         "kind_now": kind,
-                        "jev": judge.get("reasons"),
+                        "decisions": judge.get("reasons"),
                         "hint": (
                             "Do not invent URLs. Drop example.com/your-username/localhost. "
                             "Use only WEB RESULTS / delegate_to_inkling facts. "
@@ -1063,7 +1063,7 @@ def _finish_wiki_from_draft(
                 broker=broker if config.chat_slots() <= 1 else None,
             )
         if broker is not None:
-            problems, judge, links = broker.run_jev_batch(
+            problems, judge, links = broker.run_decisions_batch(
                 lambda: _gates(draft),
                 lock_name="wiki-jev-gate-rewrite",
                 skip_lock=True,
@@ -1080,7 +1080,7 @@ def _finish_wiki_from_draft(
             "page": page,
             "latency_sec": round(time.time() - started, 2),
             "schema_ok": not problems,
-            "jev": judge,
+            "decisions": judge,
             "links": links.get("report"),
         }
 
@@ -1105,7 +1105,7 @@ def _finish_wiki_from_draft(
             "page": page,
             "latency_sec": round(time.time() - started, 2),
             "schema_ok": False,
-            "jev": judge,
+            "decisions": judge,
             "links": links.get("report"),
         }
 
@@ -1145,7 +1145,7 @@ def _finish_wiki_from_draft(
             "page": page,
             "latency_sec": round(time.time() - started, 2),
             "schema_ok": False,
-            "jev": judge,
+            "decisions": judge,
             "links": post_links.get("report"),
         }
 
@@ -1155,7 +1155,7 @@ def _finish_wiki_from_draft(
         "page": page,
         "latency_sec": round(time.time() - started, 2),
         "schema_ok": True,
-        "jev": judge,
+        "decisions": judge,
         "links": links.get("report"),
         "backend": "hybrid-omlx-obsidian-jev",
     }
@@ -1189,7 +1189,7 @@ def _apply_wiki_write_result(
     item["page_path"] = out.get("page")
     item["write_backend"] = out.get("backend") or item.get("write_backend")
     item["skip_reason"] = None if out.get("ok") else out.get("reason")
-    item["jev_decision"] = (out.get("jev") or {}).get("decision")
+    item["decisions_verdict"] = (out.get("decisions") or {}).get("decision")
     item["updated_at"] = now_utc()
     link_rep = out.get("links") or {}
     append_metric(
@@ -1201,9 +1201,9 @@ def _apply_wiki_write_result(
             "status": out.get("status"),
             "latency_sec": out.get("latency_sec"),
             "schema_ok": out.get("schema_ok"),
-            "jev": (out.get("jev") or {}).get("decision"),
+            "decisions": (out.get("decisions") or {}).get("decision"),
             "bad_urls": len((link_rep.get("local_hits") or {}))
-            + len((link_rep.get("jev") or {}).get("bad") or []),
+            + len((link_rep.get("decisions") or {}).get("bad") or []),
             "attempts": item.get("attempts"),
         },
     )
@@ -1213,7 +1213,7 @@ def _apply_wiki_write_result(
             item.get("name"),
             out.get("page"),
             out.get("latency_sec"),
-            (out.get("jev") or {}).get("decision"),
+            (out.get("decisions") or {}).get("decision"),
         )
     else:
         logging.error("Write outcome %s: %s", item.get("name"), out.get("reason"))
@@ -1236,7 +1236,7 @@ def _run_wiki_write_parallel(
     slots: int,
     pause_ms: int,
 ) -> bool:
-    """Serial inkling/context prep → parallel Qwen drafts → serial JEV+put."""
+    """Serial inkling/context prep → parallel Qwen drafts → serial Decisions+put."""
     from ..chat_slots import chat_slot
 
     prepped: list[dict[str, Any]] = []
@@ -1255,7 +1255,7 @@ def _run_wiki_write_parallel(
                 "page": page,
                 "latency_sec": round(time.time() - started, 2),
                 "schema_ok": True,
-                "jev": {"decision": "reject", "reasons": [skip], "disabled": True},
+                "decisions": {"decision": "reject", "reasons": [skip], "disabled": True},
                 "links": {},
             }
             if _apply_wiki_write_result(vault, state, item, out, pause_ms=0):
@@ -1275,7 +1275,7 @@ def _run_wiki_write_parallel(
                 "page": page_rel(item),
                 "latency_sec": round(time.time() - started, 2),
                 "schema_ok": False,
-                "jev": {"decision": "pass", "reasons": ["search_down"], "disabled": True},
+                "decisions": {"decision": "pass", "reasons": ["search_down"], "disabled": True},
                 "links": {},
                 "search_down": True,
             }

@@ -21,6 +21,7 @@ def test_env_overrides_yaml_models(monkeypatch) -> None:
     from second_brain import config
 
     config.invalidate_yaml_cache()
+    monkeypatch.delenv("LOCAL_AGENT_MODEL", raising=False)
     monkeypatch.setenv("LOCAL_DECISION_MODEL", "env-decision-xyz")
     monkeypatch.setenv("LOCAL_TOOLS_MODEL", "env-tools-xyz")
     monkeypatch.setenv("LOCAL_VLM_MODEL", "env-vision-xyz")

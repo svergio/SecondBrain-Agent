@@ -245,12 +245,13 @@ def swap_unload_model(model_id: str, *, base_url: str = "", api_key: str = "", t
         return {"ok": False, "error": "model_id required"}
     import urllib.parse
 
-    return _post_on_base(
-        base_url or config.api_base(),
-        f"/models/{urllib.parse.quote(mid, safe='')}/unload",
-        timeout=timeout,
-        api_key=api_key,
-    )
+    base = base_url or config.api_base()
+    quoted = urllib.parse.quote(mid, safe="")
+    out = _post_on_base(base, f"/models/{quoted}/unload", timeout=timeout, api_key=api_key)
+    if out.get("ok") is False and "404" in str(out.get("error") or ""):
+        root = config.normalize_api_base(base).rstrip("/").removesuffix("/v1")
+        out = _post_on_base(root, f"/api/models/unload/{quoted}", timeout=timeout, api_key=api_key)
+    return out
 
 
 def swap_load_model(model_id: str, *, base_url: str = "", api_key: str = "", timeout: float = 120.0) -> dict[str, Any]:

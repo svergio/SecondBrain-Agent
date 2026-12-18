@@ -1,4 +1,4 @@
-"""Local triage + optional OpenJev batch triage for wiki candidates."""
+"""Local triage + optional Decisions batch triage for wiki candidates."""
 
 from __future__ import annotations
 
@@ -217,20 +217,20 @@ def kind_after_schema_fail(item: dict[str, Any], problems: list[str]) -> str | N
     return None
 
 
-def jev_triage_candidates(
+def decisions_triage_candidates(
     items: list[dict[str, Any]],
     *,
     max_items: int = 24,
     force: bool = False,
 ) -> list[dict[str, Any]]:
-    """Batch OpenJev triage: is_worthy + kind. Mutates items; returns skip reports."""
-    from . import jev_client
+    """Batch Decisions triage: is_worthy + kind. Mutates items; returns skip reports."""
+    from . import decisions_client
 
     if not items:
         return []
-    if not jev_client.jev_enabled():
+    if not decisions_client.decisions_enabled():
         return []
-    if not force and not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
+    if not force and not decisions_client.decisions_can_run_without_thrash(allow_if_unloaded=False):
         return []
 
     batch = items[: max(1, int(max_items))]
@@ -265,9 +265,9 @@ def jev_triage_candidates(
             },
         }
     try:
-        resp = jev_client.ask_many(state, questions)
+        resp = decisions_client.ask_many(state, questions)
     except Exception as exc:  # noqa: BLE001
-        logging.warning("jev_triage_candidates failed: %s", exc)
+        logging.warning("decisions_triage_candidates failed: %s", exc)
         return []
     if resp.get("disabled"):
         return []
@@ -281,7 +281,7 @@ def jev_triage_candidates(
             apply_kind(item, kind)
             item["jev_kind"] = kind
         if worth < 0.4:
-            reason = f"jev_skip:not_worthy={worth:.2f}"
-            item["jev_skip"] = reason
+            reason = f"decision_skip:not_worthy={worth:.2f}"
+            item["decision_skip"] = reason
             skipped.append({"name": item.get("name"), "reason": reason})
     return skipped

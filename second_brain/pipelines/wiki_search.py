@@ -15,7 +15,7 @@ from ..llm import extract_message_text, make_chat_openai
 
 from .. import config
 from ..pidlock import PidLock, _pid_alive
-from ..wiki_triage import infer_kind, jev_triage_candidates, local_skip_reason
+from ..wiki_triage import infer_kind, decisions_triage_candidates, local_skip_reason
 from .wiki import (
     SKIP_DIR_NAMES,
     _parse_json_answer,
@@ -124,12 +124,12 @@ def stage_candidates(state: dict[str, Any], raw_items: list[dict[str, Any]], sou
             continue
         staged.append(item)
     if staged:
-        skipped = jev_triage_candidates(staged, force=False)
+        skipped = decisions_triage_candidates(staged, force=False)
         if skipped:
-            logging.info("wiki-search jev skipped %s candidates from %s", len(skipped), source_rel)
+            logging.info("wiki-search decisions skipped %s candidates from %s", len(skipped), source_rel)
         keep: list[dict[str, Any]] = []
         for item in staged:
-            if item.get("jev_skip"):
+            if item.get("decision_skip"):
                 continue
             upsert_extract_item(state, item, source_rel)
             known.add(normalize_key(item["name"]))

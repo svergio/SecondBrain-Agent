@@ -323,6 +323,49 @@ def test_synthesize_passes_broker_and_tools(tmp_path: Path) -> None:
     assert res.get("ok") is True
 
 
+def test_decide_curation_plan_digest_mode_skips_tools(tmp_path: Path) -> None:
+    from second_brain.pipelines import curation as cur
+
+    loop_calls: list[Any] = []
+    oneshot: list[str] = []
+
+    def fake_loop(task: str, **kwargs: Any) -> dict[str, Any]:
+        loop_calls.append(kwargs.get("agent_name"))
+        return {"ok": True, "answer": ""}
+
+    def fake_oneshot(**kwargs: Any) -> str:
+        oneshot.append(kwargs["user"])
+        return '{"delete":[],"groups":[],"singles":[{"title":"T","family":"Homelab","rel":"Raw/a.md"}]}'
+
+    orig_loop, orig_one = cur.run_agent_loop, cur._oneshot_text
+    cur.run_agent_loop = fake_loop  # type: ignore[assignment]
+    cur._oneshot_text = fake_oneshot  # type: ignore[assignment]
+    try:
+        plan = cur.decide_curation_plan(
+            Path(tmp_path),
+            [
+                {
+                    "rel": "Raw/a.md",
+                    "chars": 100,
+                    "turns_count": 2,
+                    "is_smoke_hint": False,
+                    "title": "a",
+                    "user_preview": "hi",
+                    "assistant_preview": "yo",
+                }
+            ],
+            decision_model="qwen4-35b-iq2",
+            findings="KEEP Raw/a.md | topic | Homelab | -",
+        )
+    finally:
+        cur.run_agent_loop = orig_loop  # type: ignore[assignment]
+        cur._oneshot_text = orig_one  # type: ignore[assignment]
+
+    assert not loop_calls
+    assert oneshot and "FINDINGS:\nKEEP Raw/a.md" in oneshot[0]
+    assert plan["singles"][0]["rel"] == "Raw/a.md"
+
+
 if __name__ == "__main__":
     import tempfile
 
@@ -338,3 +381,50 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         test_synthesize_passes_broker_and_tools(Path(td))
     print("ok")
+
+
+def test_research_curation_parallel_shards_and_merges(tmp_path) -> None:
+    from unittest.mock import patch
+
+    import threading
+
+    from second_brain.pipelines import curation
+
+    summaries = [
+        {"rel": f"Raw/{i}.md", "title": f"t{i}", "decision_family_hint": "A" if i < 6 else "B"}
+        for i in range(18)
+    ]
+    seen: list[list[str]] = []
+    threads: set[int] = set()
+    lock = threading.Lock()
+
+    def fake_batch(_vault, shard, **_kw):
+        with lock:
+            seen.append([s["rel"] for s in shard])
+            threads.add(threading.get_ident())
+        return f"KEEP {shard[0]['rel']} | x"
+
+    shard_cfg = {"parallel_shards": 3, "min_candidates_per_shard": 6}
+    with (
+        patch.object(curation.config, "chat_slots", return_value=3),
+        patch.object(curation.config, "pipeline_int", side_effect=lambda _p, k, d=0: shard_cfg.get(k, d)),
+        patch.object(curation, "research_curation_batch", side_effect=fake_batch),
+    ):
+        out = curation.research_curation_parallel(tmp_path, summaries, executor_model="m")
+    assert len(seen) == 3
+    assert sorted(r for sh in seen for r in sh) == sorted(s["rel"] for s in summaries)
+    assert len(out.splitlines()) == 3
+    assert any(set(sh) == {f"Raw/{i}.md" for i in range(6)} for sh in seen)
+
+
+def test_research_curation_parallel_small_batch_stays_single(tmp_path) -> None:
+    from unittest.mock import patch
+
+    from second_brain.pipelines import curation
+
+    summaries = [{"rel": f"Raw/{i}.md", "title": f"t{i}"} for i in range(8)]
+    with patch.object(curation.config, "chat_slots", return_value=3):
+        with patch.object(curation, "research_curation_batch", return_value="KEEP a | b") as m:
+            out = curation.research_curation_parallel(tmp_path, summaries, executor_model="m")
+    assert m.call_count == 1
+    assert out == "KEEP a | b"

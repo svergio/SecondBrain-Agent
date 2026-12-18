@@ -27,8 +27,8 @@ models:
   tools: your-tools-model
   vision: your-vision-model
   coder: your-coder-model
-  # OpenJev-2 / local classifier slot (aliases often: jev, openjev)
-  jev: jev
+  # Decisions classifier slot (Nemotron Decision / aliases: decisions, decision, openjev-2)
+  decisions: nemotron-decision
   # Speech-to-text: GigaAM (https://github.com/salute-developers/GigaAM) or Whisper/Qwen via /audio/transcriptions
   stt: v4_rnnt
   embeddings:
@@ -39,10 +39,10 @@ models:
   # Models that trigger longer VRAM swap cooldown when rotating between them
   heavy: []
 
-# Local OpenJev via llama-swap /v1/chat/completions (letter A/B/C/D). Optional JEV_MODE=systemone for TypeSafe.
-jev:
+# Decision models via llama-swap /v1/systemone. Legacy letter protocol: mode=chat_completions.
+decisions:
   enabled: true
-  mode: chat_completions
+  mode: systemone
   max_tokens: 4
   rerank_enabled: true
 
@@ -74,9 +74,13 @@ harness:
   headroom_model_limit: 200000
   # OpenCode-style: when context pressure high, LLM-summarize old turns (keeps recent).
   context_summarize_enabled: true
-  context_summarize_ratio: 0.85
+  context_summarize_ratio: 0.80
+  # Optional absolute trigger cap (prompt tokens); 0 = ratio of headroom_model_limit only.
+  context_summarize_max_input_tokens: 0
+  # After compaction: first task message + summary + recent turns fit this budget (OpenCode/Cursor style).
+  context_summarize_target_tokens: 20000
   context_summarize_protect_recent: 6
-  context_summarize_max_tokens: 900
+  context_summarize_max_tokens: 1500
   history_enabled: true
   allow_delegate: true
 
@@ -105,7 +109,7 @@ pipelines:
   # Concurrent same-model chat (llama-server -np). Override: SECOND_BRAIN_CHAT_SLOTS=1..8
   chat_slots: 3
   curate_decide:
-    # JEV = prior/filter tool for decide; agent still reads notes and regroups.
+    # Decisions = prior/filter tool for decide; agent still reads notes and regroups.
     # Soft per-call timeout: generous but finite, so a wedged slot self-recovers.
     max_steps: 16
     max_tokens: 8192
@@ -124,6 +128,21 @@ pipelines:
       - calendar_now
       - todowrite
       - todoread
+  curate_research:
+    # Inkling (tools model) walks the vault and returns a compact FINDINGS digest.
+    # Qwen decide never sees tool JSON: it gets FINDINGS only and answers with the plan JSON.
+    max_steps: 10
+    max_tokens: 2048
+    timeout_sec: 900
+    tools:
+      - wiki_toc
+      - vault_links
+      - vault_rag
+      - vault_grep
+      - obsidian_search
+      - obsidian_list
+      - obsidian_get
+      - calendar_now
   curate_stage:
     # Batch stage loop is OFF by default (CURATION_INKLING_AGENT_LOOP=0). Cap kept low if re-enabled.
     max_steps: 8
@@ -277,6 +296,7 @@ pipelines:
       - plan_update_
       - plan_read_
       - python_calc
+      - set_reasoning
 
 vault:
   rag:

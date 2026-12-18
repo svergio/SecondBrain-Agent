@@ -107,6 +107,7 @@ PLANNER_AGENT_TOOLS = frozenset(
         "plan_update_",
         "plan_read_",
         "python_calc",
+        "set_reasoning",
     }
 )
 
@@ -1134,6 +1135,12 @@ def run_hybrid_orchestrate(
 
     config.invalidate_api_base_cache()
     config.invalidate_planner_cache()
+    try:
+        from ..slot_watchdog import start_slot_watchdog
+
+        start_slot_watchdog()
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("[hybrid] slot-watchdog not started: %s", exc)
     try:
         from .incoming_convert import maybe_convert_incoming
 
