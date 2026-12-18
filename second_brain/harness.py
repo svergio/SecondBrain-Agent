@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from typing import Any, Callable
 
 from langchain.agents import create_agent
@@ -646,6 +647,7 @@ def run_agent_loop(
     read_max_chars: int = 0,
     summarize_trigger_tokens: int = 0,
     final_format: str = "",
+    deadline_sec: float = 0,
 ) -> dict[str, Any]:
     thinking_session = SequentialThinkingSession()
     tool_step: dict[str, int] = {"n": 0, "doom_loop": 0, "deferred": 0}
@@ -759,6 +761,8 @@ def run_agent_loop(
         use_timeout = float(timeout)  # type: ignore[arg-type]
         if use_timeout <= 0:
             use_timeout = 86400.0
+    if deadline_sec > 0:
+        use_timeout = min(use_timeout, float(deadline_sec))
     # Long MoE thinks: never HTTP-retry the full window (was 600+600=20min then fail).
     llm_retries = config.chat_http_retries(use_timeout)
 
@@ -834,18 +838,24 @@ def run_agent_loop(
         prior = load_session_messages(sid)
     invoke_messages: list[Any] = list(prior) + [HumanMessage(content=grounded_task)]
 
+    # Streamed so a timeout or deadline still returns the tool results gathered so far.
+    result: dict[str, Any] = {"messages": invoke_messages}
+    started = time.monotonic()
     try:
-        result = agent.invoke(
+        for result in agent.stream(
             {"messages": invoke_messages},
             config={"recursion_limit": max(64, max_steps * 12)},
-        )
+            stream_mode="values",
+        ):
+            if deadline_sec > 0 and time.monotonic() - started > deadline_sec:
+                raise TimeoutError(f"deadline {deadline_sec:.0f}s exceeded")
     except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
             "error": f"langgraph error: {exc}",
             "mode": "langgraph",
             "thoughtHistoryLength": len(thinking_session.thought_history),
-            "trace": [],
+            "trace": _build_trace(list(result.get("messages") or [])),
             "session_id": sid or None,
         }
 

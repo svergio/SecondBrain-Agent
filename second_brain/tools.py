@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -386,12 +387,31 @@ def tool_obsidian_search(query: str, max_results: int = 10) -> str:
         return f"http=200\n{json.dumps(hits, ensure_ascii=False)}"
 
 
+_RAG_CYCLE: dict[str, str] | None = None
+
+
+@contextlib.contextmanager
+def vault_rag_cycle_cache():
+    global _RAG_CYCLE
+    _RAG_CYCLE = {}
+    try:
+        yield
+    finally:
+        _RAG_CYCLE = None
+
+
 def tool_vault_rag(query: str, k: int = 8) -> str:
     """Hybrid semantic+FTS search over the curated second-brain vault index."""
     from . import vault_rag
 
-    hits = vault_rag.search(config.vault_root(), query, k=k)
-    return vault_rag.format_hits(hits)
+    cache = _RAG_CYCLE
+    key = f"{k}:{' '.join(query.casefold().split())}"
+    if cache is not None and key in cache:
+        return "(repeat of an earlier vault_rag query this cycle; same hits)\n" + cache[key][:600]
+    out = vault_rag.format_hits(vault_rag.search(config.vault_root(), query, k=k))
+    if cache is not None:
+        cache[key] = out
+    return out
 
 
 def tool_wiki_toc(query: str = "", kind: str = "", max_items: int = 60) -> str:

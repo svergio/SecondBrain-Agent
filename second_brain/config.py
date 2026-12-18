@@ -269,7 +269,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
 
 _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
     "curate_decide": 16,
-    "curate_research": 30,
+    "curate_research": 12,
     "curate_stage": 32,
     "curate_write": 6,
     "wiki_extract": 8,
@@ -304,6 +304,10 @@ _PIPELINE_INT_DEFAULTS: dict[str, dict[str, int]] = {
         "max_parallel_tools": 12,
         "read_max_chars": 2000,
         "context_summarize_max_input_tokens": 30000,
+        "max_candidates_per_shard": 10,
+        "parallel_shards": 1,
+        "final_max_tokens": 1536,
+        "final_timeout_sec": 180,
     },
 }
 
