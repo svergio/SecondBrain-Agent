@@ -1113,6 +1113,7 @@ def run_inkling_delegate(
     target_note: str = "",
     questions: str = "",
     scope_families: str = "",
+    skip_rotate: bool = False,
 ) -> str:
     """Rotate to inkling, run a DeepSearch tool loop, rotate back, return dossier.
 
@@ -1172,27 +1173,31 @@ def run_inkling_delegate(
     )
     rotate_out: dict[str, Any] = {}
     rotate_back: dict[str, Any] = {}
+    from .chat_slots import chat_slot
+
+    prompt_chars = len(subagent_system) + len(enveloped)
     try:
-        # Parent job already holds wiki-write/curate-raw GPU lock — do not re-acquire.
-        rotate_out = broker.rotate_to(
-            inkling,
-            lock_name="delegate-inkling",
-            allow_mid_batch=allow_mid_batch_delegate,
-            skip_lock=True,
-        )
-        log_event(
-            "delegate_inkling",
-            phase="rotated_to_inkling",
-            from_model=str(rotate_out.get("from") or ""),
-            to_model=str(rotate_out.get("to") or inkling),
-            via=str(rotate_out.get("via") or ""),
-            mode=mode_s,
-        )
+        if not skip_rotate:
+            # Parent job already holds wiki-write/curate-raw GPU lock — do not re-acquire.
+            rotate_out = broker.rotate_to(
+                inkling,
+                lock_name="delegate-inkling",
+                allow_mid_batch=allow_mid_batch_delegate,
+                skip_lock=True,
+            )
+            log_event(
+                "delegate_inkling",
+                phase="rotated_to_inkling",
+                from_model=str(rotate_out.get("from") or ""),
+                to_model=str(rotate_out.get("to") or inkling),
+                via=str(rotate_out.get("via") or ""),
+                mode=mode_s,
+            )
         set_call_context(phase="delegate-inkling", command=command, model=inkling)
         delegate_timeout = config.adaptive_chat_timeout_sec(
             pipeline="wiki_write" if mode_s == "vault" else "curate_write",
             steps=step_cap,
-            input_chars=len(subagent_system) + len(enveloped),
+            input_chars=prompt_chars,
         )
         loop_kwargs: dict[str, Any] = {
             "model": inkling,
@@ -1212,29 +1217,29 @@ def run_inkling_delegate(
             "max_continuations": 2,
             "timeout": delegate_timeout,
         }
-        try:
-            result = run_agent_loop(enveloped, **loop_kwargs)
-        except TypeError:
-            # Agent 1 may not have landed new kwargs yet — retry with known-safe set.
-            safe = {
-                k: v
-                for k, v in loop_kwargs.items()
-                if k
-                in {
-                    "model",
-                    "max_steps",
-                    "max_tokens",
-                    "system_prompt",
-                    "include_tools",
-                    "agent_name",
-                    "session_id",
-                    "enable_history",
-                    "enable_grounding",
-                    "enable_delegate",
-                    "broker",
+        with chat_slot(input_chars=prompt_chars, max_tokens=max_tokens):
+            try:
+                result = run_agent_loop(enveloped, **loop_kwargs)
+            except TypeError:
+                safe = {
+                    k: v
+                    for k, v in loop_kwargs.items()
+                    if k
+                    in {
+                        "model",
+                        "max_steps",
+                        "max_tokens",
+                        "system_prompt",
+                        "include_tools",
+                        "agent_name",
+                        "session_id",
+                        "enable_history",
+                        "enable_grounding",
+                        "enable_delegate",
+                        "broker",
+                    }
                 }
-            }
-            result = run_agent_loop(enveloped, **safe)
+                result = run_agent_loop(enveloped, **safe)
         answer = str(result.get("answer") or "").strip()
         answer = answer[: max(500, int(max_answer_chars))]
         trace = result.get("trace") or []
@@ -1288,21 +1293,22 @@ def run_inkling_delegate(
         log_event("delegate_inkling", phase="error", error=str(exc)[:500], mode=mode_s)
         return f"TOOL_ERROR {command}: {type(exc).__name__}: {exc}"
     finally:
-        try:
-            rotate_back = broker.rotate_to(
-                parent,
-                lock_name="delegate-inkling-return",
-                allow_mid_batch=allow_mid_batch_delegate,
-                skip_lock=True,
-            )
-            log_event(
-                "delegate_inkling",
-                phase="rotated_back",
-                parent_model=parent,
-                via=str(rotate_back.get("via") or ""),
-                mode=mode_s,
-            )
-            set_call_context(phase="delegate-return", command=command, model=parent)
-        except Exception as exc:  # noqa: BLE001
-            logging.error("[delegate] rotate back to %s failed: %s", parent, exc)
-            log_event("delegate_inkling", phase="rotate_back_failed", error=str(exc)[:500])
+        if not skip_rotate:
+            try:
+                rotate_back = broker.rotate_to(
+                    parent,
+                    lock_name="delegate-inkling-return",
+                    allow_mid_batch=allow_mid_batch_delegate,
+                    skip_lock=True,
+                )
+                log_event(
+                    "delegate_inkling",
+                    phase="rotated_back",
+                    parent_model=parent,
+                    via=str(rotate_back.get("via") or ""),
+                    mode=mode_s,
+                )
+                set_call_context(phase="delegate-return", command=command, model=parent)
+            except Exception as exc:  # noqa: BLE001
+                logging.error("[delegate] rotate back to %s failed: %s", parent, exc)
+                log_event("delegate_inkling", phase="rotate_back_failed", error=str(exc)[:500])
