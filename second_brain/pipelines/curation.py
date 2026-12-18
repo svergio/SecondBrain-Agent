@@ -1412,6 +1412,14 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
     except Exception as exc:  # noqa: BLE001
         logging.warning("[curate-write] agent loop error for %s: %s", dest_rel, exc)
         loop_res = {"ok": False, "error": str(exc), "steps": 0, "trace": []}
+    if (len(draft.strip()) < 200 or "# " not in draft) and dest_path.is_file():
+        try:
+            if dest_path.stat().st_mtime > pre_mtime:
+                disk_text = dest_path.read_text(encoding="utf-8", errors="replace")
+                if len(disk_text.strip()) > len(draft.strip()):
+                    draft = disk_text
+        except OSError:
+            pass
     if draft.strip():
         status_hits = agent_status_hits(draft)
         missing = _missing_required_headings(draft, req_headings)
@@ -1423,14 +1431,6 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
                 missing,
             )
             draft = ""
-    if (len(draft.strip()) < 200 or "# " not in draft) and dest_path.is_file():
-        try:
-            if dest_path.stat().st_mtime > pre_mtime > 0:
-                disk_text = dest_path.read_text(encoding="utf-8", errors="replace")
-                if len(disk_text.strip()) > len(draft.strip()):
-                    draft = disk_text
-        except OSError:
-            pass
     if not draft.strip():
         draft = _oneshot_text(
             model=wmodel,
