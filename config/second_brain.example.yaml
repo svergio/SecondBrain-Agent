@@ -110,9 +110,10 @@ pipelines:
   chat_slots: 3
   curate_decide:
     # Decisions = prior/filter tool for decide; agent still reads notes and regroups.
-    # Soft per-call timeout: generous but finite, so a wedged slot self-recovers.
+    # Per-call timeout is sized by prompt and max_tokens, capped at slot watchdog + 60s;
+    # timeout_sec is only an upper bound. The JSON plan fits in 4096 tokens.
     max_steps: 16
-    max_tokens: 8192
+    max_tokens: 4096
     timeout_sec: 1500
     tools:
       - sequentialthinking
@@ -169,6 +170,7 @@ pipelines:
       - todowrite
       - todoread
   curate_write:
+    # Upper bound only: each call is sized by prompt and max_tokens, capped at slot watchdog + 60s.
     timeout_sec: 1800
     max_steps: 6
     max_tokens: 24576

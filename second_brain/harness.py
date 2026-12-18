@@ -25,7 +25,13 @@ from .context_compress import (
     headroom_enabled,
     headroom_model_limit,
 )
-from .llm import extract_reasoning_text, finish_reason_of, make_chat_openai, reasoning_chat_template_kwargs
+from .llm import (
+    call_with_upstream_retry,
+    extract_reasoning_text,
+    finish_reason_of,
+    make_chat_openai,
+    reasoning_chat_template_kwargs,
+)
 from .skills import skills_catalog_block
 from .thinking import SequentialThinkingSession
 from .tools import build_tools, http_json, obsidian_request
@@ -375,6 +381,22 @@ class ReasoningMiddleware(AgentMiddleware):
         settings = dict(request.model_settings or {})
         settings["extra_body"] = {"chat_template_kwargs": reasoning_chat_template_kwargs(self.model, level)}
         return handler(request.override(model_settings=settings))
+
+
+class UpstreamRetryMiddleware(AgentMiddleware):
+    """Retry a model call once when MainW drops the slot (5xx) or the tunnel blips; never on timeouts."""
+
+    tools = ()
+
+    def __init__(self, *, phase: str) -> None:
+        self.phase = phase
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        return call_with_upstream_retry(lambda: handler(request), phase=self.phase)
 
 
 def _default_system() -> str:
@@ -824,6 +846,7 @@ def run_agent_loop(
     if reasoning_state is not None:
         middleware.append(ReasoningMiddleware(model=chosen, state=reasoning_state))
     middleware.append(budget_mw)
+    middleware.append(UpstreamRetryMiddleware(phase=agent_name))
 
     agent = create_agent(
         model=llm,

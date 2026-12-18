@@ -21,13 +21,7 @@ log = logging.getLogger(__name__)
 
 
 def stuck_after_sec() -> int:
-    raw = config.env("SECOND_BRAIN_SLOT_WATCHDOG_SEC") or str(
-        config.yaml_get("harness", "slot_watchdog_stuck_sec", default=600) or 0
-    )
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return 600
+    return config.slot_watchdog_sec()
 
 
 def _slots(model: str) -> list[dict[str, Any]] | None:
