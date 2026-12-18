@@ -29,7 +29,10 @@ Details (docs are written in Russian): [docs/harness.md](docs/harness.md) · [do
 
 ## Key decisions
 
-- **Soft landing** — when the step budget runs out: `tool_choice=none`, tool schemas are **not stripped** (the system+tools KV prefix stays reusable). → [harness.md](docs/harness.md#soft-landing)
+- **Soft landing** — when the step budget runs out: `tool_choice=none`, tool schemas are **not stripped** (the system+tools KV prefix stays reusable). An agent with a defined deliverable (a note with required sections, an answer format) is asked for the deliverable itself, not for a progress report. → [harness.md](docs/harness.md#soft-landing)
+- **Write gate** — a curated note must have every required section with real text and no agent status report; only then are its Raw sources deleted, each with a snapshot in `revisions`. Raw files that contain keys or passwords are never deleted and go to `needs-review.jsonl`. → [curation.md](docs/curation.md)
+- **Dynamic slot budget** — parallel calls on both `decision` (Qwen) and `tools` (Inkling) share `chat_slot_max_chars` (80k) and the `--kv-unified` token pool (85% of `headroom_model_limit`): light shards/notes run 2-3 wide, while 60-100k-char prompts automatically run solo. → [model-broker.md](docs/model-broker.md#чат-слоты-и-динамический-бюджет)
+- **Provider failures** — one retry on 5xx and connection errors inside the agent loop and one-shot calls; call timeouts are sized by prompt and `max_tokens` and capped by the slot watchdog. → [curation.md](docs/curation.md#сбои-провайдера)
 - **Doom-loop detection** — canonicalized `(tool, args)`; 3x in a row or an A-B-A-B pattern stops early; page paths are normalized, so `Wiki/X.md`, `/Wiki/X` and `[[Wiki/X|X]]` count as one call. → [harness.md](docs/harness.md#doom-loop)
 - **Hybrid RAG** — FTS5 + dense embeddings; brute-force cosine by default, optional spherical IVF (e-means) with fallback. → [architecture.md](docs/architecture.md) · `vault_rag*.py`
 - **Token budget calculator** — output `max_tokens` comes from a config-driven calculator (`token_budget:` in YAML: options, weights, tiers, cap), also exposed to the model as the `token_budget_calc` tool.
@@ -65,7 +68,8 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 
 | Command | What it does | Budget (guideline) | Role |
 |---|---|---|---|
-| `curate-raw` | Raw triage → delete / merge / single note | decide 16x8k · stage 32x12k · write from the calculator | decision → tools → decision |
+| `curate-raw` | Raw triage → delete / merge / single note | research 12 steps per shard of 10 (300 s) · decide 4k · write 6 steps, `max_tokens` from the calculator | decisions → tools → decision |
+| `curate-repair` | restore sources of scaffold notes into Raw, mark notes as drafts, revert Wiki overwrites | dry-run by default, `--apply` | — |
 | `wiki-*` | extract / write / link / audit | extract ~8 steps · write from the calculator (12k floor) | decision (+ tools research) |
 | `thought-*` | deep evergreen notes | calculator + continuation | decision |
 | `orchestrate-hybrid` | phase planner on top of the pipelines | planner 24x4k | decision plans, tools execute |
@@ -93,17 +97,19 @@ Score = sources, characters, code, URLs and RAG hits weighted from `weights:`. T
 
 | Document | Topic |
 |---|---|
-| [docs/harness.md](docs/harness.md) | Middleware, sessions, continuation |
+| [docs/harness.md](docs/harness.md) | Middleware, soft landing, streaming, retries, sessions |
+| [docs/curation.md](docs/curation.md) | `curate-raw` write gate, Raw deletion, secrets, research budget, `curate-repair`, run audit |
 | [docs/architecture.md](docs/architecture.md) | Layers, broker, pipelines, RAG |
 | [docs/getting-started.md](docs/getting-started.md) | First run |
 | [docs/installation.md](docs/installation.md) | Installation |
 | [docs/configuration.md](docs/configuration.md) | `.env` / YAML |
 | [docs/vault-rag.md](docs/vault-rag.md) | Hybrid search: FTS5 + embeddings, RRF, IVF, rerank |
-| [docs/model-broker.md](docs/model-broker.md) | Phases, model rotation, chat slots, token calculator |
+| [docs/model-broker.md](docs/model-broker.md) | Phases, model rotation, stop handling, chat slots, token calculator |
 | [docs/skills.md](docs/skills.md) | Bundled skills, allowlist, `list_skills` / `load_skill` |
 | [docs/wiki-navigation.md](docs/wiki-navigation.md) | `_HOME.md`, `wiki_toc`, `vault_links`, incremental updates |
 | [docs/paths.md](docs/paths.md) | Vault layout |
 | [docs/obsidian.md](docs/obsidian.md) | Sections, bases, protection |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes |
 | [SECURITY.md](SECURITY.md) | Security |
 | [LICENSE](LICENSE) | MIT |
 
@@ -111,7 +117,7 @@ Score = sources, characters, code, URLs and RAG hits weighted from `weights:`. T
 
 | Topic | Status |
 |---|---|
-| CI pytest on the `test` branch | in progress |
+| CI pytest on the `test` branch | done |
 | English translation of `docs/` | planned |
 
 ```

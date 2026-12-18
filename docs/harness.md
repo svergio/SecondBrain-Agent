@@ -9,8 +9,22 @@
 1. Собирает tools (+ optional delegate), system prompt, skills catalog.
 2. Строит LangGraph-агента с middleware-стеком.
 3. Считает динамический `max_tokens` от доступного room после сжатия входа.
-4. Пишет `[agent-step]` (thought preview + tool names) в лог.
+4. Гонит агента через `stream(stream_mode="values")` и пишет `[agent-step]` сразу после каждого шага: тул с аргументами, размер результата, длину ответа.
 5. При `finish_reason=length` — до N авто-продолжений со склейкой текста.
+
+Формат лога:
+
+```text
+[agent-step] agent=curate-research step=3 tool=vault_rag args={"query": "imac target display"} thought=...
+[agent-step] agent=curate-research result tool=vault_rag chars=1834
+[agent-step] agent=curate-research answer chars=912 thought=...
+```
+
+### Сбой, таймаут и дедлайн
+
+Если цикл падает (таймаут провайдера, ошибка LangGraph) или выходит за `deadline_sec`, `run_agent_loop` возвращает `ok: false` вместе с трейсом всех шагов, которые успели пройти. Вызывающий код может спасти результат из трейса; так делает research в curate-raw ([curation.md](curation.md#бюджет-research)).
+
+`deadline_sec` ограничивает весь цикл по wall-clock и одновременно служит потолком таймаута одного HTTP-вызова. Проверка идёт между шагами.
 
 ### Why this design
 
@@ -20,8 +34,10 @@
 
 Порядок (упрощённо):
 
-1. **ToolBudgetMiddleware** — счётчик tool-шагов + doom-loop → soft landing.
-2. **HeadroomCompressMiddleware** — in-turn GC, затем Headroom compress, затем dynamic `outputLimit`.
+1. **HeadroomCompressMiddleware** — in-turn GC, затем Headroom compress, затем dynamic `outputLimit`.
+2. **ReasoningMiddleware** — применяет уровень, который модель выбрала тулом `set_reasoning` (`off | low | medium | high`), ко всем следующим вызовам. Включается, только если `set_reasoning` есть в `tools` пайплайна; сейчас это hybrid-планировщик (`pipelines.hybrid_planner`).
+3. **ToolBudgetMiddleware** — счётчик tool-шагов + doom-loop → soft landing.
+4. **UpstreamRetryMiddleware** — один повтор вызова модели на 5xx и ошибке соединения; read timeout не повторяется (см. [curation.md](curation.md#сбои-провайдера)).
 
 ### Soft landing
 
@@ -34,6 +50,17 @@
 ### Why this design
 
 Сброс `tools=[]` на финальном шаге инвалидирует KV-префикс system+tools у локальных провайдеров и заставляет заново префиллить десятки тысяч токенов. Сохранение схем + запрет вызовов даёт тот же «ответь текстом», дешевле по префиллу.
+
+### Два режима landing
+
+| Режим | Когда | Что просит |
+|---|---|---|
+| deliverable (`DELIVERABLE_LANDING_MSG`) | у агента задан `target_note`, `required_headings` или `final_format` | выдать сам результат: документ со всеми обязательными секциями или ответ в заданном формате; запрещено подводить итоги, перечислять оставшиеся задачи и просить продолжения |
+| generic (`TOOL_BUDGET_LANDING_MSG`, `DOOM_LOOP_LANDING_MSG`) | у агента нет описанного результата (планировщик, query) | текстовую сводку по собранным результатам и список того, что не успели |
+
+### Why this design
+
+До 1.0.0 generic-сообщение получали все агенты. Writer с бюджетом 3 шага выполнял его буквально, и статус-отчёт («лимит шагов достигнут… Продолжите запрос») сохранялся как заметка. Агенту с известным результатом нужно требовать результат, а не отчёт.
 
 ### Doom-loop
 
@@ -79,3 +106,4 @@ In-turn GC перед compress: drop дубликатов/stale tool msgs (бе�
 
 - [architecture.md](architecture.md) — слои системы, broker, пайплайны, RAG
 - [configuration.md](configuration.md) — потолки `max_steps` / `max_tokens`
+- [curation.md](curation.md) — гейт записи, бюджет research, повторы вызовов

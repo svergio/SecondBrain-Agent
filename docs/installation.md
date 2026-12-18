@@ -23,6 +23,7 @@ pip install -r requirements.txt
 | `httpx` | HTTP к REST и провайдеру |
 | `sentence-transformers`, `numpy` | Локальные эмбеддинги для `vault_rag` |
 | `faiss-cpu` (опционально) | `vault.rag.vec_index: faiss_ivf` — IVF + e-means центроиды |
+| GigaAM (опционально) | STT `models.stt: v4_rnnt` — локально (`pip install` из [GigaAM](https://github.com/salute-developers/GigaAM)) или OpenAI-compatible `/audio/transcriptions` |
 | `headroom-ai` | Сжатие контекста в агентном цикле |
 | `python-docx` | Конвертация DOCX |
 | `pymupdf`, `pymupdf4llm` | Конвертация PDF → markdown |

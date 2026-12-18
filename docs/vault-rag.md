@@ -48,7 +48,7 @@
 
 Слияние по рангам, не по весам: `_rrf([fts_ids, vec_ids], k=60)`, вклад chunk = `1 / (60 + позиция + 1)` в каждом списке, вклады суммируются. Chunk из обоих списков поднимается выше. Режима "сначала лексика, плотный как запасной" в коде нет.
 
-В ответе: `path`, `heading`, `chunk_index`, `snippet` (до 500 символов), `score` (RRF), `source` (`fts`, `vec` или `fts+vec`). `fetch_n` = `k`, либо `2k`, когда включён JEV-реранк.
+В ответе: `path`, `heading`, `chunk_index`, `snippet` (до 500 символов), `score` (RRF), `source` (`fts`, `vec` или `fts+vec`). `fetch_n` = `k`, либо `2k`, когда включён Decisions-реранк.
 
 ## Векторный индекс
 
@@ -63,11 +63,11 @@
 
 Индекс пересобирается в конце `reindex` и командой `vault-rag-rebuild-vec`. `upsert_path` FAISS-индекс не трогает: новые chunks видны в нём только после пересборки. Устаревшие id из индекса при выдаче отбрасываются, если chunk уже удалён.
 
-## JEV-реранк
+## Decisions-реранк
 
-`jev_rerank_rag_hits` работает, если `JEV_RERANK` / `jev.rerank_enabled` включён (default `true`), JEV доступен и не вытеснит рабочую модель. Первые 16 кандидатов получают оценку 0..3, итоговый `score` = RRF + 0.5 * оценка. Оценка 0 отбрасывается, если не все нули. Сортировка по оценке, затем по score; остаётся `k`. При ошибке JEV возвращается `hits[:k]`.
+`decisions_rerank_rag_hits` работает, если `DECISIONS_RERANK` / `decisions.rerank_enabled` включён (default `true`), Decisions доступен и не вытеснит рабочую модель. Первые 16 кандидатов получают оценку 0..3, итоговый `score` = RRF + 0.5 * оценка. Оценка 0 отбрасывается, если не все нули. Сортировка по оценке, затем по score; остаётся `k`. При ошибке Decisions возвращается `hits[:k]`.
 
-Наблюдение: если реранк включён, но JEV недоступен или занят, функция возвращает список как есть, то есть до `2k` хитов.
+Наблюдение: если реранк включён, но Decisions недоступен или занят, функция возвращает список как есть, то есть до `2k` хитов.
 
 ## Точки входа
 
@@ -91,7 +91,7 @@
 | `VAULT_RAG_FAISS_NLIST` / `vault.rag.faiss_nlist` | число ячеек IVF, 0 = авто |
 | `VAULT_RAG_FAISS_NPROBE` / `vault.rag.faiss_nprobe` | число проверяемых ячеек, 0 = авто |
 | `VAULT_RAG_FAISS_MIN_VECTORS` / `vault.rag.faiss_min_vectors` | минимум векторов для IVF, default 512 |
-| `JEV_RERANK` / `jev.rerank_enabled` | JEV-реранк |
+| `DECISIONS_RERANK` / `decisions.rerank_enabled` | Decisions-реранк |
 
 ## Related
 

@@ -25,7 +25,7 @@ flowchart TB
   harness --> wiki
   harness --> thought
   broker[ModelBroker role routing] --> harness
-  jev[JEV Choice Score optional] --> wiki
+  decisions[Decisions classifier optional] --> wiki
 ```
 
 Конфиг загружается из `.env` + `config/second_brain.yaml` → `second_brain/config.py` → брокер, харнес и пайплайны.
@@ -54,7 +54,7 @@ flowchart LR
   llmCall -->|"tool_calls при step <= max_steps"| runTool[Исполнение тула]
   runTool -->|ToolMessage в контекст| compress[Headroom middleware]
   compress --> llmCall
-  llmCall -->|"step > max_steps"| finalCall["Финальный вызов LLM tools=[]"]
+  llmCall -->|"step > max_steps"| finalCall["Финальный вызов LLM tool_choice=none"]
   finalCall --> answer[Финальный JSON или Markdown]
 ```
 
@@ -65,8 +65,8 @@ flowchart LR
 3. `HeadroomCompressMiddleware` при необходимости сжимает длинный диалог, сохраняя связку `tool_calls` ↔ `ToolMessage`.
 4. Пока счётчик раундов `< max_steps`, модель свободно вызывает инструменты.
 5. Когда бюджет исчерпан, харнес делает **мягкое приземление**:
-   - передаёт `tools=[]`;
-   - добавляет подсказку сформировать финальный ответ по уже полученным `ToolMessage`;
+   - оставляет схемы тулов, но ставит `tool_choice="none"` (KV-префикс не сбрасывается);
+   - добавляет landing-сообщение: агенту с заданным результатом (заметка с обязательными секциями, формат ответа) — выдать сам результат, остальным — ответ по уже полученным `ToolMessage` ([harness.md](harness.md#soft-landing));
    - модель синтезирует JSON/Markdown вместо падения с `RecursionError`.
 
 Так устроены `curate-decide`, wiki/thought write, query и hybrid-планировщик.
@@ -77,7 +77,9 @@ flowchart LR
 
 | Контекст | Ориентир `max_steps` | Заметки |
 |---|---|---|
-| `curate_decide` | 6–8 | RAG + поиск по vault + при необходимости web |
+| `curate_research` | 12 на шард (≤10 кандидатов, 300 с) | роль `tools` собирает digest `NOISE / MERGE / KEEP` |
+| `curate_decide` | 16 | JSON-план по digest и подсказкам Decisions |
+| `curate_write` | 6 | синтез заметки; гейт записи перед удалением Raw |
 | wiki / thought write | 8–10 | vault tools + проверка ссылок |
 | hybrid planner | 6–8 | один whitelisted CLI-шаг за цикл |
 | query | до 10 | опциональный web |
@@ -124,11 +126,13 @@ Machine-логи hybrid/curate лежат под `Raw/_machine/`.
 ### curate-raw
 
 1. Опционально `incoming-convert`, если включён в YAML/`SECOND_BRAIN_INCOMING_CONVERT`.
-2. Суммаризация кандидатов из Raw.
-3. `curate-decide`: агентный цикл на роли `decision` с vault RAG / search / web → JSON-план.
-4. Oneshot-fallback, если цикл сорвался.
-5. Стадия prep на роли `tools` (бюджеты).
-6. Синтез заметок на роли `decision`; drain обработанного Raw.
+2. Каталог кандидатов из Raw и pre-triage классификатором Decisions.
+3. `curate-research`: шарды по ≤10 кандидатов на роли `tools` → digest `NOISE / MERGE / KEEP`.
+4. `curate-decide` на роли `decision` → JSON-план; oneshot-fallback, если цикл сорвался.
+5. Стадия prep (удаление шума, RAG связей, бюджеты).
+6. Синтез заметок на роли `decision`. Raw удаляется только за заметкой, прошедшей гейт записи, и только со снимком в `revisions`.
+
+Контракт записи, защита секретов, бюджет research и `curate-repair`: [curation.md](curation.md).
 
 ### incoming-convert
 
@@ -141,28 +145,27 @@ Machine-логи hybrid/curate лежат под `Raw/_machine/`.
 
 ### hybrid-оркестратор
 
-Планировщик на роли `decision` (Qwen) выбирает один whitelisted CLI-шаг за цикл по снимку vault (+ опциональный vision peek). Внутри шага роль `tools` (Inkling) делает tool/web hands; JEV валидирует где включено. Повтор до idle / `HYBRID_MAX_CYCLES`.
+Планировщик на роли `decision` (Qwen) выбирает один whitelisted CLI-шаг за цикл по снимку vault (+ опциональный vision peek). Внутри шага роль `tools` (Inkling) делает tool/web hands; Decisions валидирует где включено. Повтор до idle / `HYBRID_MAX_CYCLES`.
 
 ### wiki / thought
 
-Агентные циклы с vault-тулами. Wiki-путь может проходить JEV-гейт и проверку ссылок перед `obsidian_put`.
+Агентные циклы с vault-тулами. Wiki-путь может проходить Decisions-гейт и проверку ссылок перед `obsidian_put`.
 
 ### Parallel same-model chat (`chat_slots`)
 
 MainW llama-server может держать N concurrent `/v1/chat/completions` на одной загруженной модели (`-np`). В коде:
 
-- `SECOND_BRAIN_CHAT_SLOTS` / `pipelines.chat_slots` (default 3) — семафор параллельных синтезов (curate PHASE3, wiki drafts).
-- Смена модели (`ModelBroker.rotate_to`, JEV, inkling) — exclusive: ждёт drain всех chat-слотов.
+- `SECOND_BRAIN_CHAT_SLOTS` / `pipelines.chat_slots` (default 3) — потолок параллельных слотов одной модели (curate research и PHASE3, wiki inkling prep и drafts); реальный параллелизм взвешивается по сумме символов промптов (`chat_slot_max_chars`, default 80k) и бюджету `--kv-unified` (`chat_slot_kv_tokens`, default 85% от `headroom_model_limit`).
+- Смена модели (`ModelBroker.rotate_to`, Decisions, inkling) — exclusive: ждёт drain всех chat-слотов.
 - `obsidian_put` и shared state — `vault_write_lock`.
-- При `chat_slots > 1` mid-write `delegate_to_inkling` на фазе синтеза отключён (inkling prep для wiki остаётся serial).
-- Контекст на слот на стороне MainW уменьшается с ростом `-np` (`-c / np`) — это настройка оператора, не кода.
+- При `chat_slots > 1` `wiki-write` делает одну ротацию на Inkling для параллельного сбора веб-досье и одну ротацию обратно на Qwen для черновиков.
 
 ### family-review
 
 Ревью атомарных заметок в папках семей (не Wiki): triage → миграция между семьями с рерайтом `[[wikilinks]]` и снапшотами в `Raw/_machine/revisions/` → self-heal слабых/битых заметок по скиллу `obsidian-markdown` → опциональный `{Family}/_Map.canvas` по скиллу `json-canvas` (LLM решает, нужен ли map). Команда CLI / hybrid: `family-review`.
 
-### JEV (OpenJev-2)
+### Decision classifier (Nemotron / systemone)
 
-Локальный классификатор на слоте `jev` / `openjev` в llama-swap через `/v1/chat/completions` (буквенный протокол A/B/C/D, `max_tokens: 4`, `temperature: 0`, `enable_thinking: false`). Фазово через `ModelBroker.run_jev_batch`, чтобы не выгружать Qwen/Inkling mid-ReAct.
+Локальный decision-классификатор (Nemotron Decision 8B и аналоги) на слоте `models.decisions` через llama-swap **`/v1/systemone`** (native choice/score/noul + probabilities). Фазово через `ModelBroker.run_decisions_batch`, чтобы не выгружать Qwen/Inkling mid-ReAct. Контекст слота обычно **8192** токенов — pre-triage режет чанки.
 
-Используется для: wiki quality gate + link verify, wiki candidate triage, curate-raw pre-triage, intake family route, family-review hints, реранк `vault_rag` и фильтрация SearXNG. Legacy `/v1/systemone` — только при `JEV_MODE=systemone`.
+Используется для: wiki quality gate + link verify, wiki candidate triage, curate-raw pre-triage, intake family route, family-review hints, реранк `vault_rag` и фильтрация SearXNG. Legacy letter protocol (`DECISIONS_MODE=chat_completions`) оставлен только как fallback.
