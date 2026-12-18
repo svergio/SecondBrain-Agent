@@ -726,8 +726,10 @@ def research_curation_parallel(
     from ..chat_slots import chat_slot
 
     per_shard = max(1, config.pipeline_int("curate_research", "max_candidates_per_shard", 10))
-    workers = max(1, min(config.pipeline_int("curate_research", "parallel_shards", 1) or 1, config.chat_slots()))
+    cfg_shards = config.pipeline_int("curate_research", "parallel_shards", 0)
+    max_slots = config.chat_slots()
     shards_n = max(1, -(-len(summaries) // per_shard))
+    workers = max(1, min(cfg_shards if cfg_shards > 0 else max_slots, max_slots, shards_n))
     # Related notes stay adjacent so one shard sees the whole thread; cross-shard merges are left to the curator.
     ordered = sorted(
         summaries,
@@ -739,10 +741,12 @@ def research_curation_parallel(
         "[curate-research] shards=%s sizes=%s workers=%s", len(shards), [len(s) for s in shards], workers
     )
     max_chars = max(4000, 12000 // len(shards))
+    slot_tokens = config.pipeline_max_tokens("curate_research", default=2048) + 8192
 
     def _one(shard: list[dict[str, Any]]) -> str:
+        shard_chars = 2500 + sum(min(520, int(s.get("chars") or 0)) + 260 for s in shard)
         try:
-            with chat_slot():
+            with chat_slot(input_chars=shard_chars, max_tokens=slot_tokens):
                 return research_curation_batch(vault, shard, executor_model=executor_model, max_chars=max_chars)
         except Exception as exc:  # noqa: BLE001
             logging.warning("[curate-research] shard failed: %s", exc)
@@ -1203,45 +1207,49 @@ def repair_missing_sections(
     sid = f"curate-write-{(family or 'vault').lower()}-{dt.date.today().isoformat()}"
     dest_rel = str(task.get("dest_rel") or "")
     req_headings = [*h2, *h3]
+    from ..chat_slots import chat_slot
+
     addon = ""
-    try:
-        loop_res = _compat_call(
-            run_agent_loop,
-            user,
-            model=wmodel,
-            max_steps=min(3, config.pipeline_max_steps("curate_write", default=6)),
-            max_tokens=8192,
-            timeout=_write_timeout(system, user, 8192),
-            system_prompt=system,
-            include_tools=tools,
-            agent_name="curate-repair",
-            session_id=sid,
-            enable_history=False,
-            enable_grounding=True,
-            enable_delegate=want_delegate,
-            broker=broker if want_delegate else None,
-            target_note=dest_rel,
-            allowed_write_paths={dest_rel} if dest_rel else None,
-            max_written_notes=1,
-            required_headings=req_headings,
-            max_continuations=2,
-            thinking=True,
-        )
-        if loop_res.get("ok"):
-            addon = str(loop_res.get("answer") or "")
-    except Exception as exc:  # noqa: BLE001
-        logging.warning("[curate-repair] agent loop error: %s", exc)
-    if not addon.strip():
-        addon = _oneshot_text(
-            model=wmodel,
-            system=system,
-            user=user,
-            max_tokens=8192,
-            phase="curate-repair",
-            timeout=_write_timeout(system, user, 8192),
-            required_headings=req_headings,
-            max_continuations=2,
-        )
+    repair_timeout = _write_timeout(system, user, 8192)
+    with chat_slot(input_chars=len(system) + len(user), max_tokens=8192):
+        try:
+            loop_res = _compat_call(
+                run_agent_loop,
+                user,
+                model=wmodel,
+                max_steps=min(3, config.pipeline_max_steps("curate_write", default=6)),
+                max_tokens=8192,
+                timeout=repair_timeout,
+                system_prompt=system,
+                include_tools=tools,
+                agent_name="curate-repair",
+                session_id=sid,
+                enable_history=False,
+                enable_grounding=True,
+                enable_delegate=want_delegate,
+                broker=broker if want_delegate else None,
+                target_note=dest_rel,
+                allowed_write_paths={dest_rel} if dest_rel else None,
+                max_written_notes=1,
+                required_headings=req_headings,
+                max_continuations=2,
+                thinking=True,
+            )
+            if loop_res.get("ok"):
+                addon = str(loop_res.get("answer") or "")
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[curate-repair] agent loop error: %s", exc)
+        if not addon.strip():
+            addon = _oneshot_text(
+                model=wmodel,
+                system=system,
+                user=user,
+                max_tokens=8192,
+                phase="curate-repair",
+                timeout=repair_timeout,
+                required_headings=req_headings,
+                max_continuations=2,
+            )
     addon = _strip_md_fences(addon)
     if not addon.strip():
         body = draft
@@ -1420,70 +1428,74 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
     pre_mtime = dest_path.stat().st_mtime if dest_path.is_file() else 0.0
     h2, h3 = config.required_thought_headings()
     req_headings = [*h2, *h3]
+    from ..chat_slots import chat_slot
+
     draft = ""
     loop_res: dict[str, Any] | None = None
+    prompt_chars = len(system) + len(user)
     write_timeout = _write_timeout(system, user, budget)
-    try:
-        loop_res = _compat_call(
-            run_agent_loop,
-            user,
-            model=wmodel,
-            max_steps=config.pipeline_max_steps("curate_write", default=6),
-            timeout=write_timeout,
-            max_tokens=budget,
-            system_prompt=system,
-            include_tools=tools,
-            agent_name="curate-write",
-            session_id=sid,
-            enable_history=False,
-            enable_grounding=True,
-            enable_delegate=want_delegate,
-            broker=broker if want_delegate else None,
-            target_note=dest_rel,
-            allowed_write_paths={dest_rel},
-            max_written_notes=1,
-            required_headings=req_headings,
-            max_continuations=3,
-            thinking=True,
-        )
-        if loop_res.get("ok"):
-            draft = str(loop_res.get("answer") or "")
-        else:
-            logging.warning("[curate-write] agent loop failed for %s: %s", dest_rel, loop_res.get("error"))
-    except Exception as exc:  # noqa: BLE001
-        logging.warning("[curate-write] agent loop error for %s: %s", dest_rel, exc)
-        loop_res = {"ok": False, "error": str(exc), "steps": 0, "trace": []}
-    if (len(draft.strip()) < 200 or "# " not in draft) and dest_path.is_file():
+    with chat_slot(input_chars=prompt_chars, max_tokens=budget):
         try:
-            if dest_path.stat().st_mtime > pre_mtime:
-                disk_text = dest_path.read_text(encoding="utf-8", errors="replace")
-                if len(disk_text.strip()) > len(draft.strip()):
-                    draft = disk_text
-        except OSError:
-            pass
-    if draft.strip():
-        status_hits = agent_status_hits(draft)
-        missing = _missing_required_headings(draft, req_headings)
-        if status_hits or missing:
-            logging.warning(
-                "[curate-write] agent draft rejected for %s: status=%s missing=%s; oneshot fallback",
-                dest_rel,
-                status_hits,
-                missing,
+            loop_res = _compat_call(
+                run_agent_loop,
+                user,
+                model=wmodel,
+                max_steps=config.pipeline_max_steps("curate_write", default=6),
+                timeout=write_timeout,
+                max_tokens=budget,
+                system_prompt=system,
+                include_tools=tools,
+                agent_name="curate-write",
+                session_id=sid,
+                enable_history=False,
+                enable_grounding=True,
+                enable_delegate=want_delegate,
+                broker=broker if want_delegate else None,
+                target_note=dest_rel,
+                allowed_write_paths={dest_rel},
+                max_written_notes=1,
+                required_headings=req_headings,
+                max_continuations=3,
+                thinking=True,
             )
-            draft = ""
-    if not draft.strip():
-        draft = _oneshot_text(
-            model=wmodel,
-            system=system,
-            user=user,
-            max_tokens=budget,
-            phase="curate-write",
-            temperature=0.2,
-            timeout=write_timeout,
-            required_headings=req_headings,
-            max_continuations=3,
-        )
+            if loop_res.get("ok"):
+                draft = str(loop_res.get("answer") or "")
+            else:
+                logging.warning("[curate-write] agent loop failed for %s: %s", dest_rel, loop_res.get("error"))
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[curate-write] agent loop error for %s: %s", dest_rel, exc)
+            loop_res = {"ok": False, "error": str(exc), "steps": 0, "trace": []}
+        if (len(draft.strip()) < 200 or "# " not in draft) and dest_path.is_file():
+            try:
+                if dest_path.stat().st_mtime > pre_mtime:
+                    disk_text = dest_path.read_text(encoding="utf-8", errors="replace")
+                    if len(disk_text.strip()) > len(draft.strip()):
+                        draft = disk_text
+            except OSError:
+                pass
+        if draft.strip():
+            status_hits = agent_status_hits(draft)
+            missing = _missing_required_headings(draft, req_headings)
+            if status_hits or missing:
+                logging.warning(
+                    "[curate-write] agent draft rejected for %s: status=%s missing=%s; oneshot fallback",
+                    dest_rel,
+                    status_hits,
+                    missing,
+                )
+                draft = ""
+        if not draft.strip():
+            draft = _oneshot_text(
+                model=wmodel,
+                system=system,
+                user=user,
+                max_tokens=budget,
+                phase="curate-write",
+                temperature=0.2,
+                timeout=write_timeout,
+                required_headings=req_headings,
+                max_continuations=3,
+            )
     draft = _strip_md_fences(draft)
     draft = _strip_prompt_echo(draft)
     draft = _inject_required_links(draft, required_links)
@@ -2107,24 +2119,13 @@ def run_curate_raw(
             )
 
         def _phase3_one(task: dict[str, Any]) -> dict[str, Any]:
-            from ..chat_slots import chat_slot
-
-            # Parallel: no mid-write delegate/rotate. Serial (slots=1): allow broker.
-            if slots > 1:
-                with chat_slot():
-                    return synthesize_curated_note(
-                        vault,
-                        task,
-                        writer_model=decision,
-                        max_tokens=int(task.get("recommended_max_tokens") or 0),
-                        broker=None,
-                    )
+            # Parallel: no mid-write delegate/rotate; synthesize_curated_note acquires chat_slot by prompt chars + KV.
             return synthesize_curated_note(
                 vault,
                 task,
                 writer_model=decision,
                 max_tokens=int(task.get("recommended_max_tokens") or 0),
-                broker=broker,
+                broker=None if slots > 1 else broker,
             )
 
         def _phase3_handler(job: dict[str, Any]) -> dict[str, Any]:

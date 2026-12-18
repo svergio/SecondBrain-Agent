@@ -569,12 +569,18 @@ class HeadroomCompressMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse:
+        from .chat_slots import available_context_tokens, update_current_slot
+
         msgs = list(request.messages or [])
         if len(msgs) >= self.min_messages:
             try:
                 msgs = gc_turn_messages(msgs, protect_recent=self.protect_recent)
             except Exception as exc:  # noqa: BLE001
                 log.warning("[gc-turn] skipped: %s", exc)
+        req_max = int((request.model_settings or {}).get("max_tokens") or 8192)
+        msg_chars = sum(len(str(getattr(m, "content", "") or "")) for m in msgs)
+        update_current_slot(input_chars=msg_chars, max_tokens=req_max)
+        eff_limit = min(self.model_limit, available_context_tokens(self.model_limit))
         if not self.enabled or len(msgs) < self.min_messages:
             if msgs is not request.messages:
                 return handler(request.override(messages=msgs))
@@ -583,18 +589,21 @@ class HeadroomCompressMiddleware(AgentMiddleware):
             compressed, before, after = compress_lc_messages(
                 msgs,
                 model=self.model_name,
-                model_limit=self.model_limit,
+                model_limit=eff_limit,
                 protect_recent=self.protect_recent,
                 summarize_trigger_tokens=self.summarize_trigger_tokens,
             )
             _log_compress(before, after, model=self.model_name)
+            comp_chars = sum(len(str(getattr(m, "content", "") or "")) for m in compressed)
+            update_current_slot(input_chars=comp_chars, max_tokens=req_max)
+            eff_limit = min(self.model_limit, available_context_tokens(self.model_limit))
             request = request.override(messages=compressed)
             # Prefer larger generation room after compression shrinks input.
             try:
                 room = compute_dynamic_output_limit(
                     8192,
                     input_tokens=after or before,
-                    context_limit=self.model_limit,
+                    context_limit=eff_limit,
                 )
                 log.debug("[headroom] dynamic room=%s after=%s", room, after)
             except Exception:  # noqa: BLE001

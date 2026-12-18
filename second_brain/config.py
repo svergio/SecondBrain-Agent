@@ -305,7 +305,7 @@ _PIPELINE_INT_DEFAULTS: dict[str, dict[str, int]] = {
         "read_max_chars": 2000,
         "context_summarize_max_input_tokens": 30000,
         "max_candidates_per_shard": 10,
-        "parallel_shards": 1,
+        "parallel_shards": 0,
         "final_max_tokens": 1536,
         "final_timeout_sec": 180,
     },
@@ -1348,6 +1348,39 @@ def chat_slots() -> int:
         return max(1, min(8, int(raw if raw is not None else 3)))
     except (TypeError, ValueError):
         return 3
+
+
+def chat_slot_max_chars() -> int:
+    env_raw = (env("SECOND_BRAIN_CHAT_SLOT_MAX_CHARS", "") or "").strip()
+    if env_raw:
+        try:
+            return max(0, int(env_raw))
+        except ValueError:
+            pass
+    raw = yaml_get("pipelines", "chat_slot_max_chars", default=80_000)
+    try:
+        return max(0, int(raw if raw is not None else 80_000))
+    except (TypeError, ValueError):
+        return 80_000
+
+
+def chat_slot_kv_tokens() -> int:
+    env_raw = (env("SECOND_BRAIN_CHAT_SLOT_KV_TOKENS", "") or "").strip()
+    if env_raw:
+        try:
+            val = int(env_raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    raw = yaml_get("pipelines", "chat_slot_kv_tokens", default=0)
+    try:
+        val = int(raw or 0)
+    except (TypeError, ValueError):
+        val = 0
+    if val > 0:
+        return val
+    return int(headroom_model_limit_default() * 0.85)
 
 
 def pipeline_max_steps(name: str, default: int | None = None) -> int:

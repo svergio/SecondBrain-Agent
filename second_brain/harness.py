@@ -786,12 +786,13 @@ def run_agent_loop(
             )
         resolved_system += "".join(harness_lines)
 
-    # Rough input estimate for dynamic room (refined after headroom if present)
-    est_input = max(500, (len(resolved_system) + len(task)) // 4)
+    from .chat_slots import available_context_tokens, estimate_prompt_tokens
+
+    est_input = max(500, estimate_prompt_tokens(len(resolved_system) + len(task)))
     dyn_max = compute_dynamic_output_limit(
         max_tokens,
         input_tokens=est_input,
-        context_limit=headroom_model_limit(),
+        context_limit=available_context_tokens(headroom_model_limit()),
     )
 
     provider_timeout = float(config.provider_timeout_sec())

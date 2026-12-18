@@ -106,8 +106,11 @@ token_budget:
     - {tokens: 65536, min_score: 64000}
 
 pipelines:
-  # Concurrent same-model chat (llama-server -np). Override: SECOND_BRAIN_CHAT_SLOTS=1..8
+  # Max concurrent same-model slots (llama-server -np / --kv-unified). Override: SECOND_BRAIN_CHAT_SLOTS=1..8
+  # Actual parallelism is throttled dynamically by in-flight input chars and unified KV budget.
   chat_slots: 3
+  chat_slot_max_chars: 80000
+  chat_slot_kv_tokens: 0
   curate_decide:
     # Decisions = prior/filter tool for decide; agent still reads notes and regroups.
     # Per-call timeout is sized by prompt and max_tokens, capped at slot watchdog + 60s;
@@ -135,12 +138,12 @@ pipelines:
     # One shard = at most max_candidates_per_shard candidates and max_steps tool calls.
     # timeout_sec is the wall deadline per shard; an empty answer gets one tool-less final turn
     # (final_max_tokens, reasoning off), then NOISE/MERGE/KEEP lines are salvaged from the trace.
-    # Shards run one at a time on a single MainW (parallel_shards: 1).
+    # parallel_shards: 0 uses up to chat_slots workers, throttled dynamically by chat_slot_max_chars + KV.
     max_steps: 12
     max_tokens: 2048
     timeout_sec: 300
     max_candidates_per_shard: 10
-    parallel_shards: 1
+    parallel_shards: 0
     final_max_tokens: 1536
     final_timeout_sec: 180
     tools:
