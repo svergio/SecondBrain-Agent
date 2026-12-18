@@ -60,9 +60,10 @@
 | `SECOND_BRAIN_INCOMING_CONVERT` | `1` — автоконверт в начале curate/hybrid |
 | `INCOMING_PDF_USE_VLM` / `INCOMING_PDF_FORCE_VLM` | VLM-fallback для PDF |
 | `INCOMING_PDF_VISION_MIN_CHARS` | Порог «силы» текста на страницу |
-| `JEV_ENABLED` / `JEV_MODEL` / `JEV_MODE` | OpenJev-2 на llama-swap (`chat_completions` по умолчанию; `systemone` — legacy) |
-| `JEV_RERANK` / `jev.rerank_enabled` | Реранк vault_rag + фильтр SearXNG |
-| `JEV_BASE_URL` / `JEV_API_KEY` | Только для `JEV_MODE=systemone` |
+| `DECISIONS_ENABLED` / `DECISIONS_MODEL` / `DECISIONS_MODE` | Классификатор Decisions на llama-swap (`models.decisions`, секция `decisions:`; `systemone` по умолчанию, `chat_completions` — буквенный протокол). Старые `JEV_*` читаются как алиасы |
+| `DECISIONS_RERANK` / `decisions.rerank_enabled` | Реранк vault_rag + фильтр SearXNG |
+| `DECISIONS_BASE_URL` / `DECISIONS_API_KEY` | `/v1/systemone` (по умолчанию `{LLM_BASE_URL}/systemone`); ключ = `LLM_API_KEY` |
+| `SECOND_BRAIN_SLOT_WATCHDOG_SEC` | Через сколько секунд без прогресса slot watchdog выгружает модель (default 600, `0` — выкл) |
 | `LOCAL_STT_MODEL` / `LOCAL_STT_LANG` / `LOCAL_STT_PROMPT` | Перекрытие YAML `models.stt` / `audio.*` |
 | `LOCAL_AUDIO_BASE_URL` / `LOCAL_AUDIO_API_KEY` | Отдельный endpoint для `/audio/transcriptions` |
 | `VAULT_RAG_VEC_INDEX` | `bruteforce` (default) \| `faiss_ivf` |
@@ -112,12 +113,24 @@ harness:
   allow_delegate: true       # delegate на роль tools
 
 pipelines:
+  chat_slots: 3             # потолок слотов; реальный параллелизм режется по chars и unified KV
+  chat_slot_max_chars: 80000
+  chat_slot_kv_tokens: 0    # 0 = 85% от harness.headroom_model_limit
   curate_decide:
-    max_steps: 6
-    max_tokens: 8192
+    max_steps: 16
+    max_tokens: 4096          # JSON-плану хватает; промпт decide < 25k символов
+    timeout_sec: 1500         # верхняя граница; вызов считается по размеру промпта
     tools: [vault_rag, obsidian_search, web_search, fetch_url]
+  curate_research:
+    max_steps: 12             # вызовов тулов на шард
+    max_candidates_per_shard: 10
+    parallel_shards: 0        # 0 = до chat_slots, динамически по chat_slot_max_chars и KV
+    timeout_sec: 300          # дедлайн шарда (wall-clock)
+    final_max_tokens: 1536    # финальный ход без тулов, reasoning off
+    final_timeout_sec: 180
   curate_write:
-    max_steps: 8
+    max_steps: 6
+    timeout_sec: 1800         # верхняя граница; вызов считается по размеру промпта
     tools: [vault_rag, obsidian_get, obsidian_put]
   wiki_write:
     max_steps: 10
@@ -153,6 +166,8 @@ vault:
 `vault.families` — список **тематических разделов** (корневых папок). В терминах PARA это ближе к Areas / Resources, не к «семьям». Ключ `families` в YAML сохранён для совместимости с полем frontmatter `family:`.
 
 Подстройте `tools` и `max_steps` под свою задачу: меньше шагов — быстрее и дешевле; больше — глубже обход vault/web.
+
+Таймауты вызовов `curate_decide` и `curate_write` считаются по размеру промпта и `max_tokens` и ограничены `harness.slot_watchdog_stuck_sec + 60` (по умолчанию 600 + 60 с; env `SECOND_BRAIN_SLOT_WATCHDOG_SEC`, `0` выключает watchdog и этот потолок). Подробнее — [curation.md](curation.md#сбои-провайдера).
 
 ---
 
@@ -221,11 +236,11 @@ models:
 ## Настройка тулов и бюджета шагов
 
 1. Откройте `config/second_brain.yaml` → секция `pipelines.<имя>`.
-2. `max_steps` — сколько раундов tool_calls до мягкого приземления.
+2. `max_steps` — сколько вызовов тулов до мягкого приземления.
 3. `tools` — белый список имён инструментов для этого пайплайна.
 4. Уберите веб-тулы, если нет SearXNG; уберите `obsidian_*`, если работаете только с ФС (не рекомендуется для UI Obsidian).
 
-После исчерпания `max_steps` харнес отключает `tools` и просит финальный ответ по уже полученным `ToolMessage` — см. [architecture.md](architecture.md).
+После исчерпания `max_steps` харнес запрещает вызовы тулов (`tool_choice="none"`) и просит финальный ответ. Агенту с заданным результатом (`target_note`, обязательные заголовки, формат) landing требует сам результат, а не отчёт о работе — см. [harness.md](harness.md#soft-landing).
 
 ## Калькулятор токенов (`token_budget`)
 
