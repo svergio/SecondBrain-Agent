@@ -162,6 +162,11 @@ def delete_raw_source(vault: Path, rel: str) -> bool:
     path = vault / rel
     if not path.is_file():
         return False
+    from ..revisions import snapshot_before_write
+
+    if snapshot_before_write(vault, rel, op="delete", command="delete_raw_source") is None:
+        logging.warning("thought kept Raw source %s: revision snapshot failed", rel)
+        return False
     path.unlink()
     logging.info("thought deleted Raw source %s", rel)
     return True

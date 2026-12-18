@@ -56,12 +56,20 @@ def test_parse_github_export() -> None:
     assert len(raw_text) > 6000 or True
 
 
-def test_ensure_thought_scaffold_passes_structural_verify() -> None:
+def _only_placeholder_problems(problems: list[str]) -> bool:
+    return bool(problems) and all(
+        p.startswith(("placeholder_sections:", "thin:")) for p in problems
+    )
+
+
+def test_ensure_thought_scaffold_is_structural_but_never_passes_verify() -> None:
     bare = "какой-то текст без заголовков и секций"
     once = ensure_thought_scaffold(bare, title="Адаптация делового письма")
-    assert verify_thought_markdown(once, code_blocks=[], allowed_urls=[], required_links=[]) == []
+    assert _only_placeholder_problems(
+        verify_thought_markdown(once, code_blocks=[], allowed_urls=[], required_links=[])
+    )
     twice = ensure_thought_scaffold(once, title="Адаптация делового письма")
-    assert verify_thought_markdown(twice, code_blocks=[], allowed_urls=[], required_links=[]) == []
+    assert twice == once
     assert "## Задача" in twice and "## Источники" in twice
     assert "### Заметки" in twice and "### Web" in twice
     assert twice.lstrip().startswith("# Адаптация делового письма")
@@ -79,7 +87,9 @@ def test_repair_missing_sections_scaffold_survives_empty_llm(monkeypatch, tmp_pa
         problems=["missing_h1", "missing:## Задача", "missing:## Вывод"],
         all_urls=[],
     )
-    assert verify_thought_markdown(out, code_blocks=[], allowed_urls=[], required_links=[]) == []
+    assert _only_placeholder_problems(
+        verify_thought_markdown(out, code_blocks=[], allowed_urls=[], required_links=[])
+    )
 
 
 def test_evidence_includes_failed_problems() -> None:

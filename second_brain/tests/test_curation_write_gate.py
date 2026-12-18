@@ -91,3 +91,34 @@ def test_rejected_agent_draft_falls_back_to_oneshot(vault: Path, monkeypatch: py
     assert res["_oneshot_calls"] == ["curate-write"]
     assert res["ok"] is True
     assert not (vault / "Raw" / "src.md").exists()
+
+
+def test_deleted_raw_has_revision_snapshot(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from second_brain.revisions import list_revisions
+
+    res = _synthesize(vault, monkeypatch, FULL_NOTE, FULL_NOTE)
+    assert res["ok"] is True
+    assert not (vault / "Raw" / "src.md").exists()
+    revs = list_revisions(vault, rel="Raw/src.md", limit=5)
+    assert revs and revs[0]["op"] == "delete"
+
+
+def test_wiki_backlink_skips_placeholder_notes(tmp_path: Path) -> None:
+    from second_brain.pipelines.wiki_link import incremental_update_wiki_from_note
+    from second_brain.thought_schema import ensure_thought_scaffold
+
+    body = ensure_thought_scaffold(STATUS_REPORT, title="Grok Bot")
+    res = incremental_update_wiki_from_note(tmp_path, "AI/Grok Bot.md", body)
+    assert res["skipped"] == "draft_or_placeholder"
+
+
+def test_wiki_context_drops_nested_marker_and_paths() -> None:
+    from second_brain.pipelines.wiki_link import _context_snippet_for_wiki
+
+    body = (
+        "# X\n\n- `AI/Верификация ссылок.md` (методология UNKNOWN-проверки, discoverability Agentic AI)\n"
+    )
+    snip = _context_snippet_for_wiki(body, "Agentic AI")
+    assert not snip.startswith("-")
+    assert ".md`" not in snip
+    assert "Agentic AI" in snip
