@@ -123,8 +123,8 @@ def test_run_agent_loop_create_agent_has_no_name() -> None:
     captured: dict[str, Any] = {}
 
     class _FakeAgent:
-        def invoke(self, *_a, **_k):
-            return {"messages": [AIMessage(content="hello from fake agent")]}
+        def stream(self, *_a, **_k):
+            yield {"messages": [AIMessage(content="hello from fake agent")]}
 
     def fake_create_agent(**kwargs):
         captured["kwargs"] = kwargs

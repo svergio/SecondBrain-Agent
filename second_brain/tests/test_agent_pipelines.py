@@ -404,7 +404,7 @@ def test_research_curation_parallel_shards_and_merges(tmp_path) -> None:
             threads.add(threading.get_ident())
         return f"KEEP {shard[0]['rel']} | x"
 
-    shard_cfg = {"parallel_shards": 3, "min_candidates_per_shard": 6}
+    shard_cfg = {"parallel_shards": 3, "max_candidates_per_shard": 6}
     with (
         patch.object(curation.config, "chat_slots", return_value=3),
         patch.object(curation.config, "pipeline_int", side_effect=lambda _p, k, d=0: shard_cfg.get(k, d)),

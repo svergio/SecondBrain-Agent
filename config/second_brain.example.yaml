@@ -131,9 +131,17 @@ pipelines:
   curate_research:
     # Inkling (tools model) walks the vault and returns a compact FINDINGS digest.
     # Qwen decide never sees tool JSON: it gets FINDINGS only and answers with the plan JSON.
-    max_steps: 10
+    # One shard = at most max_candidates_per_shard candidates and max_steps tool calls.
+    # timeout_sec is the wall deadline per shard; an empty answer gets one tool-less final turn
+    # (final_max_tokens, reasoning off), then NOISE/MERGE/KEEP lines are salvaged from the trace.
+    # Shards run one at a time on a single MainW (parallel_shards: 1).
+    max_steps: 12
     max_tokens: 2048
-    timeout_sec: 900
+    timeout_sec: 300
+    max_candidates_per_shard: 10
+    parallel_shards: 1
+    final_max_tokens: 1536
+    final_timeout_sec: 180
     tools:
       - wiki_toc
       - vault_links

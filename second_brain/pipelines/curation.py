@@ -60,7 +60,7 @@ from ..thought_schema import (
     placeholder_count,
     verify_thought_markdown,
 )
-from ..tools import tool_obsidian_put, tool_vault_delete_safe
+from ..tools import tool_obsidian_put, tool_vault_delete_safe, vault_rag_cycle_cache
 from ..wiki_junk import filter_required_links
 from .incoming_convert import maybe_convert_incoming
 from .intake import slugify_title
@@ -650,10 +650,7 @@ def research_curation_batch(
         "Check overlaps with existing wiki notes (wiki_toc / vault_rag / vault_grep) and spot threads that belong together.\n\n"
         f"EXISTING_FAMILIES:\n{json.dumps(families, ensure_ascii=False, separators=(',', ':'))}\n\n"
         f"CANDIDATES:\n{json.dumps(rows, ensure_ascii=False, separators=(',', ':'))}\n\n"
-        "Final answer format, one line per finding, no tool calls, max 60 lines:\n"
-        "NOISE <rel> | reason\n"
-        "MERGE <rel>,<rel>,... | shared thread\n"
-        "KEEP <rel> | durable topic | suggested family | existing wiki overlap or -\n"
+        f"Final answer format, one line per finding, no tool calls, max 60 lines:\n{_RESEARCH_FORMAT}"
     )
     set_call_context(phase="curate-research", command="curate-raw", decision_model=emodel)
     try:
@@ -669,29 +666,85 @@ def research_curation_batch(
             enable_history=False,
             enable_grounding=False,
             enable_delegate=False,
-            timeout=config.pipeline_timeout_sec("curate_research", default=900),
+            deadline_sec=config.pipeline_timeout_sec("curate_research", default=300),
             max_continuations=0,
             max_parallel_tools=fanout,
             read_max_chars=read_chars,
             summarize_trigger_tokens=config.pipeline_int(
                 "curate_research", "context_summarize_max_input_tokens"
             ),
+            final_format=_RESEARCH_FORMAT,
         )
     except Exception as exc:  # noqa: BLE001
         logging.warning("[curate-research] agent loop error: %s", exc)
-        return ""
+        res = {"ok": False, "error": str(exc), "trace": []}
     if not res.get("ok"):
         logging.warning("[curate-research] agent loop failed: %s", res.get("error"))
-        return ""
-    digest = str(res.get("answer") or "").strip()
+    trace = list(res.get("trace") or [])
+    digest = str(res.get("answer") or "").strip() if res.get("ok") else ""
+    source = "agent"
+    if not digest and trace:
+        digest = _force_research_answer(emodel, user, trace)
+        source = "forced"
+    if not digest:
+        digest = _salvage_research_lines(trace)
+        source = "trace"
     logging.info(
-        "[curate-research] model=%s digest_chars=%s tool_calls=%s deferred=%s",
+        "[curate-research] model=%s digest_chars=%s source=%s tool_calls=%s deferred=%s",
         emodel,
         len(digest),
-        res.get("steps"),
+        source,
+        res.get("steps") or len(trace),
         res.get("deferred_tools"),
     )
     return digest[:max_chars]
+
+
+_RESEARCH_FORMAT = (
+    "NOISE <rel> | reason\n"
+    "MERGE <rel>,<rel>,... | shared thread\n"
+    "KEEP <rel> | durable topic | suggested family | existing wiki overlap or -\n"
+)
+_RESEARCH_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?((?:NOISE|MERGE|KEEP)\s+\S.*?)\s*$", re.MULTILINE)
+
+
+def _force_research_answer(model: str, task: str, trace: list[dict[str, Any]]) -> str:
+    budget = 20000
+    notes: list[str] = []
+    for entry in trace:
+        if not entry.get("tool"):
+            continue
+        line = f"- {entry['tool']} {entry.get('args') or ''}\n  {str(entry.get('result') or '')[:800]}"
+        budget -= len(line)
+        if budget < 0:
+            break
+        notes.append(line)
+    user = (
+        f"{task}\n\nTOOL RESULTS GATHERED SO FAR:\n" + "\n".join(notes)
+        + "\n\nTools are closed. Reply now with the digest lines only, in the format above."
+    )
+    try:
+        return _oneshot_text(
+            model=model,
+            system="You turn vault tool results into a curation digest. Output only NOISE/MERGE/KEEP lines.",
+            user=user,
+            max_tokens=config.pipeline_int("curate_research", "final_max_tokens", 1536),
+            phase="curate-research-final",
+            timeout=config.pipeline_int("curate_research", "final_timeout_sec", 180),
+            max_continuations=0,
+        ).strip()
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("[curate-research] forced final answer failed: %s", exc)
+        return ""
+
+
+def _salvage_research_lines(trace: list[dict[str, Any]]) -> str:
+    seen: dict[str, None] = {}
+    for entry in trace:
+        for field in ("text", "reasoning"):
+            for match in _RESEARCH_LINE_RE.finditer(str(entry.get(field) or "")):
+                seen.setdefault(match.group(1), None)
+    return "\n".join(seen)
 
 
 def research_curation_parallel(
@@ -702,12 +755,9 @@ def research_curation_parallel(
 ) -> str:
     from ..chat_slots import chat_slot
 
-    min_per_shard = max(1, config.pipeline_int("curate_research", "min_candidates_per_shard", 6))
-    cap = config.pipeline_int("curate_research", "parallel_shards") or config.chat_slots()
-    shards_n = max(1, min(cap, config.chat_slots(), len(summaries) // min_per_shard))
-    if shards_n <= 1:
-        return research_curation_batch(vault, summaries, executor_model=executor_model)
-
+    per_shard = max(1, config.pipeline_int("curate_research", "max_candidates_per_shard", 10))
+    workers = max(1, min(config.pipeline_int("curate_research", "parallel_shards", 1) or 1, config.chat_slots()))
+    shards_n = max(1, -(-len(summaries) // per_shard))
     # Related notes stay adjacent so one shard sees the whole thread; cross-shard merges are left to the curator.
     ordered = sorted(
         summaries,
@@ -716,27 +766,25 @@ def research_curation_parallel(
     size = -(-len(ordered) // shards_n)
     shards = [ordered[i : i + size] for i in range(0, len(ordered), size)]
     logging.info(
-        "[curate-research] parallel shards=%s sizes=%s", len(shards), [len(s) for s in shards]
+        "[curate-research] shards=%s sizes=%s workers=%s", len(shards), [len(s) for s in shards], workers
     )
+    max_chars = max(4000, 12000 // len(shards))
 
     def _one(shard: list[dict[str, Any]]) -> str:
-        with chat_slot():
-            return research_curation_batch(
-                vault, shard, executor_model=executor_model, max_chars=max(4000, 12000 // len(shards))
-            )
+        try:
+            with chat_slot():
+                return research_curation_batch(vault, shard, executor_model=executor_model, max_chars=max_chars)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[curate-research] shard failed: %s", exc)
+            return ""
 
-    digests: list[str] = []
-    with ThreadPoolExecutor(max_workers=len(shards)) as pool:
-        futs = [pool.submit(_one, sh) for sh in shards]
-        for fut in futs:
-            try:
-                text = fut.result()
-            except Exception as exc:  # noqa: BLE001
-                logging.warning("[curate-research] shard failed: %s", exc)
-                continue
-            if text.strip():
-                digests.append(text.strip())
-    return "\n".join(digests)
+    with vault_rag_cycle_cache():
+        if workers == 1:
+            results = [_one(shard) for shard in shards]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_one, shards))
+    return "\n".join(text.strip() for text in results if text.strip())
 
 
 def decide_curation_plan(
