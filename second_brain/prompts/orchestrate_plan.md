@@ -79,6 +79,13 @@ First anchor on the concrete metrics, backlog distribution, family/wiki coverage
 **Light / Research:**
 - `vault-rag-search`, `web-research`, `vision-peek`, `query`
 
+## Reasoning depth (`set_reasoning`)
+
+Thinking costs MainW time and slots, so pick the depth before you plan:
+- Routine cycle (same command as last time, metrics moving as expected): call `set_reasoning(level="low")`, then plan.
+- Switching command, conflicting metrics, provider outages, or a backlog that stopped moving: call `set_reasoning(level="high")` before deciding.
+- Example: `set_reasoning(level="low", reason="Raw still draining 564 -> 551, repeat curate-raw")`.
+
 ## Output Format (Single JSON Object Only)
 
 ```json

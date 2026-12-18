@@ -27,6 +27,7 @@ from .context_compress import (
 )
 from .llm import (
     call_with_upstream_retry,
+    extract_message_text,
     extract_reasoning_text,
     finish_reason_of,
     make_chat_openai,
@@ -384,8 +385,6 @@ class ReasoningMiddleware(AgentMiddleware):
 
 
 class UpstreamRetryMiddleware(AgentMiddleware):
-    """Retry a model call once when MainW drops the slot (5xx) or the tunnel blips; never on timeouts."""
-
     tools = ()
 
     def __init__(self, *, phase: str) -> None:
@@ -442,6 +441,47 @@ def _ai_text_preview(msg: AIMessage) -> str:
     from .llm import extract_message_text
 
     return (extract_message_text(msg, record_usage=False) or "")[:400]
+
+
+class _AgentStepLog:
+    def __init__(self, agent_name: str, *, seen: int) -> None:
+        self.agent_name = agent_name
+        self.seen = seen
+        self.step = 0
+
+    def update(self, messages: list[Any]) -> None:
+        # Context compaction can shrink the list; then only the tail after the cut is new.
+        fresh = messages[self.seen :] if len(messages) >= self.seen else messages[-1:]
+        self.seen = len(messages)
+        for msg in fresh:
+            if isinstance(msg, AIMessage):
+                thought = (extract_reasoning_text(msg) or _ai_text_preview(msg) or "")[:160]
+                calls = getattr(msg, "tool_calls", None) or []
+                for call in calls:
+                    self.step += 1
+                    log.info(
+                        "[agent-step] agent=%s step=%s tool=%s args=%s thought=%s",
+                        self.agent_name,
+                        self.step,
+                        call.get("name"),
+                        json.dumps(call.get("args") or {}, ensure_ascii=False)[:240],
+                        thought,
+                    )
+                if not calls:
+                    log.info(
+                        "[agent-step] agent=%s answer chars=%s thought=%s",
+                        self.agent_name,
+                        len(extract_message_text(msg, record_usage=False) or ""),
+                        thought,
+                    )
+            elif isinstance(msg, ToolMessage):
+                content = msg.content if isinstance(msg.content, str) else str(msg.content)
+                log.info(
+                    "[agent-step] agent=%s result tool=%s chars=%s",
+                    self.agent_name,
+                    getattr(msg, "name", None) or "-",
+                    len(content),
+                )
 
 
 def _build_trace(messages: list[Any]) -> list[dict[str, Any]]:
@@ -864,12 +904,14 @@ def run_agent_loop(
     # Streamed so a timeout or deadline still returns the tool results gathered so far.
     result: dict[str, Any] = {"messages": invoke_messages}
     started = time.monotonic()
+    step_log = _AgentStepLog(agent_name, seen=len(invoke_messages))
     try:
         for result in agent.stream(
             {"messages": invoke_messages},
             config={"recursion_limit": max(64, max_steps * 12)},
             stream_mode="values",
         ):
+            step_log.update(list(result.get("messages") or []))
             if deadline_sec > 0 and time.monotonic() - started > deadline_sec:
                 raise TimeoutError(f"deadline {deadline_sec:.0f}s exceeded")
     except Exception as exc:  # noqa: BLE001
@@ -884,15 +926,6 @@ def run_agent_loop(
 
     messages = list(result.get("messages") or [])
     trace = _build_trace(messages)
-    for entry in trace:
-        if entry.get("reasoning") or entry.get("tool"):
-            log.info(
-                "[agent-step] agent=%s step=%s thought=%s tools=%s",
-                agent_name,
-                entry.get("step"),
-                (entry.get("reasoning") or entry.get("text") or "")[:160],
-                entry.get("tool") or "-",
-            )
 
     answer, messages = _continue_truncated_answer(
         llm=llm,
