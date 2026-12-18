@@ -16,7 +16,6 @@ import logging
 import os
 import re
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
@@ -31,7 +30,7 @@ try:
     from ..harness import build_continuation_prompt
 except ImportError:  # Agent 1 not merged yet
     build_continuation_prompt = None  # type: ignore[assignment]
-from ..llm import extract_message_text, finish_reason_of, make_chat_openai
+from ..llm import extract_message_text, finish_reason_of, invoke_with_upstream_retry, make_chat_openai
 from ..llm_usage import configure_usage_log
 from ..mainw_forensics import set_call_context
 from ..model_broker import (
@@ -517,44 +516,14 @@ def _oneshot_needs_continue(
     return False
 
 
-_TRANSIENT_STATUS = (500, 502, 503, 504)
-
-
-def _is_transient_upstream_error(exc: BaseException) -> bool:
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-    if status in _TRANSIENT_STATUS:
-        return True
-    name = type(exc).__name__
-    return name in {"APIConnectionError", "ConnectError", "RemoteProtocolError"}
-
-
-def _invoke_with_upstream_retry(llm: Any, msgs: list[Any], *, phase: str, attempts: int = 2) -> Any:
-    # Read timeouts are not retried: llama-server keeps prefilling the abandoned prompt.
-    # 5xx / connection errors mean the slot was already killed (slot-watchdog, ZT blip), so one retry is safe.
-    last: BaseException | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            return llm.invoke(msgs)
-        except Exception as exc:  # noqa: BLE001
-            last = exc
-            if attempt >= attempts or not _is_transient_upstream_error(exc):
-                raise
-            logging.warning(
-                "[curation] transient upstream error phase=%s attempt=%s/%s: %s",
-                phase,
-                attempt,
-                attempts,
-                exc,
-            )
-            config.invalidate_api_base_cache()
-            deadline = time.monotonic() + 180.0
-            while time.monotonic() < deadline:
-                if config.probe_api_base(config.api_base(), timeout=8.0):
-                    break
-                time.sleep(10.0)
-    raise last  # type: ignore[misc]
+def _write_timeout(system: str, user: str, max_tokens: int) -> int:
+    return int(
+        config.sized_call_timeout_sec(
+            input_chars=len(system) + len(user),
+            max_tokens=max_tokens,
+            ceiling=config.pipeline_timeout_sec("curate_write"),
+        )
+    )
 
 
 def _oneshot_text(
@@ -580,7 +549,7 @@ def _oneshot_text(
         max_retries=0,
     )
     msgs: list[Any] = [SystemMessage(content=system), HumanMessage(content=user)]
-    resp = _invoke_with_upstream_retry(llm, msgs, phase=phase)
+    resp = invoke_with_upstream_retry(llm, msgs, phase=phase)
     text = extract_message_text(resp, model=model, phase=phase, command="curate-raw")
     chunks = [text]
     working = msgs + [resp]
@@ -787,6 +756,9 @@ def research_curation_parallel(
     return "\n".join(text.strip() for text in results if text.strip())
 
 
+DECIDE_PROMPT_MAX_CHARS = 25_000
+
+
 def decide_curation_plan(
     vault: Path,
     summaries: list[dict[str, Any]],
@@ -804,7 +776,7 @@ def decide_curation_plan(
     families = config.vault_families()
     fam_overview = existing_families_overview(vault, max_titles=3)
     seed_rels = [str(s.get("rel") or "") for s in summaries if s.get("rel")]
-    related_raw = find_related_raw_from_catalog(catalog or [], seed_rels=seed_rels, limit=20)
+    related_raw = find_related_raw_from_catalog(catalog or [], seed_rels=seed_rels, limit=8)
     fallback_system = (
         f"You are the Strategic Curation Architect (`{dmodel}`) for the Obsidian Second Brain.\n"
         "Analyze Raw candidates and assign EVERY file to delete | groups | singles.\n"
@@ -817,21 +789,26 @@ def decide_curation_plan(
     system = with_skills(
         config.load_prompt("curate_decide.md", fallback_system),
         DECIDE_PRELOAD_DEFAULT,
-        max_chars=10_000,
+        max_chars=5_000,
     )
-    compact_rows = []
-    for s in summaries:
-        row: dict[str, Any] = {
-            "rel": s["rel"],
-            "chars": s["chars"],
-            "turns": s["turns_count"],
-            "title": s["title"],
-            "user": s["user_preview"][:200],
-            "assistant": s["assistant_preview"][:160],
-        }
-        if s["is_smoke_hint"]:
-            row["smoke"] = True
-        compact_rows.append(row)
+    def _rows(user_n: int, assistant_n: int) -> list[dict[str, Any]]:
+        rows = []
+        for s in summaries:
+            row: dict[str, Any] = {
+                "rel": s["rel"],
+                "chars": s["chars"],
+                "turns": s["turns_count"],
+                "title": s["title"],
+                "user": s["user_preview"][:user_n],
+            }
+            if assistant_n:
+                row["assistant"] = s["assistant_preview"][:assistant_n]
+            if s["is_smoke_hint"]:
+                row["smoke"] = True
+            rows.append(row)
+        return rows
+
+    compact_rows = _rows(120, 60)
     decision_hints = [
         {
             "rel": s.get("rel"),
@@ -847,7 +824,7 @@ def decide_curation_plan(
         {
             "rel": r.get("rel"),
             "title": r.get("title"),
-            "user": (r.get("first_user_line") or "")[:120],
+            "user": (r.get("first_user_line") or "")[:80],
         }
         for r in related_raw
     ]
@@ -869,26 +846,38 @@ def decide_curation_plan(
     def _blk(tag: str, data: Any) -> str:
         return f"{tag}:\n{json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
-    user = (
-        f"Batch candidates: {len(compact_rows)}.\n"
-        f"{hint_note}"
-        + (
-            "Skim hints and FINDINGS, regroup. ONLY valid JSON (delete / groups / singles).\n\n"
-            if digest_mode
-            else "Tool-loop: skim hints, open ambiguous/interesting notes, regroup. "
-            "Final turn: ONLY valid JSON (delete / groups / singles), no tool calls.\n\n"
+    def _user(rows: list[dict[str, Any]], related: list[dict[str, Any]]) -> str:
+        return (
+            f"Batch candidates: {len(rows)}.\n"
+            f"{hint_note}"
+            + (
+                "Skim hints and FINDINGS, regroup. ONLY valid JSON (delete / groups / singles).\n\n"
+                if digest_mode
+                else "Tool-loop: skim hints, open ambiguous/interesting notes, regroup. "
+                "Final turn: ONLY valid JSON (delete / groups / singles), no tool calls.\n\n"
+            )
+            + (f"FINDINGS:\n{findings.strip() or '(none)'}\n\n" if digest_mode else "")
+            + f"{_blk('EXISTING_FAMILIES', fam_overview)}"
+            f"{_blk('DECISION_HINTS', decision_hints)}"
+            f"{_blk('DECISION_SOFT_GROUPS', soft_groups)}"
+            f"{_blk('CANDIDATES_JSON', rows)}"
+            f"{_blk('RELATED_RAW_FROM_CATALOG', related).rstrip()}"
         )
-        + (f"FINDINGS:\n{findings.strip() or '(none)'}\n\n" if digest_mode else "")
-        + f"{_blk('EXISTING_FAMILIES', fam_overview)}"
-        f"{_blk('DECISION_HINTS', decision_hints)}"
-        f"{_blk('DECISION_SOFT_GROUPS', soft_groups)}"
-        f"{_blk('CANDIDATES_JSON', compact_rows)}"
-        f"{_blk('RELATED_RAW_FROM_CATALOG', related_compact).rstrip()}"
-    )
+
+    # Prefill on MainW is the cost: shed related rows, then preview text, until the prompt fits.
+    user = _user(compact_rows, related_compact)
+    for rows, related in ((compact_rows, []), (_rows(60, 0), []), (_rows(0, 0), [])):
+        if len(system) + len(user) < DECIDE_PROMPT_MAX_CHARS:
+            break
+        user = _user(rows, related)
     set_call_context(phase="curate-decide", command="curate-raw", decision_model=dmodel)
     sid = f"curate-decide-{dt.date.today().isoformat()}"
-    decide_timeout = config.pipeline_timeout_sec("curate_decide")
-    decide_tokens = config.pipeline_max_tokens("curate_decide", default=3200)
+    decide_tokens = config.pipeline_max_tokens("curate_decide", default=4096)
+    decide_timeout = config.sized_call_timeout_sec(
+        input_chars=len(system) + len(user),
+        max_tokens=decide_tokens,
+        ceiling=config.pipeline_timeout_sec("curate_decide"),
+    )
     decide_steps = config.pipeline_max_steps("curate_decide", default=16)
     # Decisions hints are a prior / filter — decide still tool-loops: read ambiguous notes, regroup, then JSON.
     text = ""
@@ -1221,6 +1210,7 @@ def repair_missing_sections(
             model=wmodel,
             max_steps=min(3, config.pipeline_max_steps("curate_write", default=6)),
             max_tokens=8192,
+            timeout=_write_timeout(system, user, 8192),
             system_prompt=system,
             include_tools=tools,
             agent_name="curate-repair",
@@ -1247,7 +1237,7 @@ def repair_missing_sections(
             user=user,
             max_tokens=8192,
             phase="curate-repair",
-            timeout=config.pipeline_timeout_sec("curate_write"),
+            timeout=_write_timeout(system, user, 8192),
             required_headings=req_headings,
             max_continuations=2,
         )
@@ -1431,12 +1421,14 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
     req_headings = [*h2, *h3]
     draft = ""
     loop_res: dict[str, Any] | None = None
+    write_timeout = _write_timeout(system, user, budget)
     try:
         loop_res = _compat_call(
             run_agent_loop,
             user,
             model=wmodel,
             max_steps=config.pipeline_max_steps("curate_write", default=6),
+            timeout=write_timeout,
             max_tokens=budget,
             system_prompt=system,
             include_tools=tools,
@@ -1487,7 +1479,7 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
             max_tokens=budget,
             phase="curate-write",
             temperature=0.2,
-            timeout=config.pipeline_timeout_sec("curate_write"),
+            timeout=write_timeout,
             required_headings=req_headings,
             max_continuations=3,
         )

@@ -283,7 +283,7 @@ _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
 }
 
 _PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
-    "curate_decide": 8192,
+    "curate_decide": 4096,
     "curate_research": 4096,
     "curate_stage": 12288,
     "curate_write": 24576,
@@ -1437,6 +1437,23 @@ def adaptive_chat_timeout_sec(
     step_budget = float(step_n * 180)
     size_budget = float(max(120, min(7200, (max(0, int(input_chars)) // 40))))
     return min(max(base, step_budget, size_budget), max(base, 7200.0))
+
+
+def slot_watchdog_sec() -> int:
+    raw = env("SECOND_BRAIN_SLOT_WATCHDOG_SEC") or str(yaml_get("harness", "slot_watchdog_stuck_sec", default=600) or 0)
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 600
+
+
+def sized_call_timeout_sec(*, input_chars: int, max_tokens: int, ceiling: float = 0) -> float:
+    # Prefill ~300 chars/s plus decode ~25 tok/s on MainW. With the watchdog on, waiting past it is
+    # pointless: a wedged slot is unloaded at stuck_sec and the client sees a retryable 502 instead.
+    sized = 180.0 + max(0, int(input_chars)) / 300.0 + max(0, int(max_tokens)) / 25.0
+    watchdog = slot_watchdog_sec()
+    caps = [c for c in (ceiling, watchdog + 60 if watchdog else 0) if c > 0]
+    return round(min([sized, *caps]), 1)
 
 
 def chat_http_retries(timeout_sec: float) -> int:
