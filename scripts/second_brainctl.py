@@ -39,6 +39,7 @@ from second_brain import config  # noqa: E402
 from second_brain.harness import health_status  # noqa: E402
 from second_brain.pipelines.chat_clean import run_chat_clean  # noqa: E402
 from second_brain.pipelines.chat_distill import run_chat_distill  # noqa: E402
+from second_brain.pipelines.curate_repair import run_curate_repair  # noqa: E402
 from second_brain.pipelines.curation import run_curate_raw  # noqa: E402
 from second_brain.pipelines.intake import load_state as load_raw_state  # noqa: E402
 from second_brain.pipelines.intake import run_intake  # noqa: E402
@@ -229,6 +230,7 @@ def main() -> int:
         "command",
         choices=[
             "curate-raw",
+            "curate-repair",
             "intake",
             "chat-clean",
             "chat-distill",
@@ -369,7 +371,13 @@ def main() -> int:
     parser.add_argument(
         "--apply",
         action="store_true",
-        help="hubs-update / maintain-*: apply changes (default dry-run for destructive maintain)",
+        help="hubs-update / maintain-* / curate-repair: apply changes (default dry-run for destructive maintain)",
+    )
+    parser.add_argument(
+        "--revert-revisions",
+        nargs="*",
+        default=[],
+        help="curate-repair: revision timestamp prefixes (YYYYMMDDTHHMMSSZ) whose Wiki overwrites to revert",
     )
     parser.add_argument("--keep", default="", help="refactor-apply: canonical note to keep")
     parser.add_argument("--id", default="", help="maintain-restore: revision id")
@@ -456,6 +464,14 @@ def main() -> int:
             max_files=args.max_files or 20,
             max_write_tasks=args.max_items or 5,
             dry_run=bool(args.dry_run),
+        )
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        return 0 if stats.get("ok") else 1
+    if args.command == "curate-repair":
+        stats = run_curate_repair(
+            vault,
+            apply=bool(args.apply) and not bool(args.dry_run),
+            revert_prefixes=list(args.revert_revisions or []),
         )
         print(json.dumps(stats, ensure_ascii=False, indent=2))
         return 0 if stats.get("ok") else 1

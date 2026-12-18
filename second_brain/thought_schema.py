@@ -15,6 +15,10 @@ _SECTION_PLACEHOLDER = "(черновик секции — заполнить с
 # Progress reports an agent writes when it runs out of steps instead of the document.
 AGENT_STATUS_MARKERS: tuple[str, ...] = (
     "лимит шагов",
+    "максимум шагов",
+    "шагов исчерпан",
+    "## Статус задачи",
+    "## Промежуточная сводка",
     "итоговая заметка ещё не записана",
     "Продолжите запрос",
     "Готов выдать полный текст",
