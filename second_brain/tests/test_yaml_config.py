@@ -102,7 +102,7 @@ def test_pipeline_tools_and_steps_from_yaml() -> None:
         assert "obsidian_patch" not in tools
         assert "obsidian_append" not in tools
 
-    assert config.pipeline_max_steps("curate_write") == 3
+    assert config.pipeline_max_steps("curate_write") == 6
     assert config.pipeline_max_tokens("curate_write") == 24576
     assert config.pipeline_max_tokens("thought_write") == 16384
     assert config.pipeline_max_tokens("wiki_write") == 12288
