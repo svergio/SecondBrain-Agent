@@ -949,3 +949,32 @@ if __name__ == "__main__":
         test_run_inkling_delegate_deep_search_contract(root)
         test_run_inkling_delegate_allows_max_steps_above_8()
     print("ok")
+
+
+def test_tool_budget_landing_asks_for_deliverable_not_progress_report() -> None:
+    from second_brain.harness import ToolBudgetMiddleware
+
+    counter = {"n": 3}
+    mw = ToolBudgetMiddleware(
+        max_tool_steps=3,
+        counter=counter,
+        deliverable="the complete note with sections: ## Задача, ## Вывод",
+    )
+    captured: dict[str, Any] = {}
+
+    def handler(request: ModelRequest) -> ModelResponse:
+        captured["messages"] = list(request.messages or [])
+        captured["tool_choice"] = request.tool_choice
+        return ModelResponse(result=[AIMessage(content="# Note")])
+
+    req = ModelRequest(
+        model=FakeListChatModel(responses=["x"]),
+        messages=[HumanMessage(content="write the note")],
+        tools=[{"type": "function", "function": {"name": "vault_rag"}}],
+    )
+    mw.wrap_model_call(req, handler)
+    landing = str(captured["messages"][-1].content)
+    assert captured["tool_choice"] == "none"
+    assert "## Задача" in landing
+    assert "summarizing work done" not in landing
+    assert "List any remaining tasks" not in landing
