@@ -167,7 +167,7 @@ vault:
 
 Подстройте `tools` и `max_steps` под свою задачу: меньше шагов — быстрее и дешевле; больше — глубже обход vault/web.
 
-Таймауты вызовов `curate_decide` и `curate_write` считаются по размеру промпта и `max_tokens` и ограничены `harness.slot_watchdog_stuck_sec + 60` (по умолчанию 600 + 60 с; env `SECOND_BRAIN_SLOT_WATCHDOG_SEC`, `0` выключает watchdog и этот потолок). Подробнее — [curation.md](curation.md#сбои-провайдера).
+Таймауты вызовов `curate_decide` и `curate_write` считаются по оценке токенов промпта (~30 tok/s prefill) и `max_tokens` (~25 tok/s decode). Slot watchdog (`harness.slot_watchdog_stuck_sec` / `SECOND_BRAIN_SLOT_WATCHDOG_SEC`) снимает только зависшие слоты и не ограничивает клиентский таймаут; явный `ceiling` / `timeout_sec` в YAML остаётся верхней границей. Подробнее — [curation.md](curation.md#сбои-провайдера).
 
 ---
 

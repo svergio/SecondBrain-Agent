@@ -21,7 +21,7 @@ First stable release. Closes the findings of the 2026-12-18 overnight hybrid run
 - Secret guard (`safety.secret_hits`): Raw with recovery phrases, credential assignments, private-key blocks, provider tokens or key-like base64 is never auto-deleted and is listed in `Raw/_machine/needs-review.jsonl`.
 - Dynamic slot budgeting (`chat_slot(input_chars=…, max_tokens=…)`): parallel Qwen and Inkling calls share `pipelines.chat_slot_max_chars` (default 80 000) and `chat_slot_kv_tokens` (default 85% of `headroom_model_limit` under `--kv-unified`). Light tasks run 2-3 wide; oversized prompts automatically run solo, and `HeadroomCompressMiddleware` updates slot usage and remaining context live across ReAct turns.
 - `UpstreamRetryMiddleware` and `llm.call_with_upstream_retry`: one retry after an endpoint probe on 5xx and connection errors, in agent loops and one-shot calls. Read timeouts are not retried.
-- Size-based call timeouts for decide and write (`config.sized_call_timeout_sec`), capped at `harness.slot_watchdog_stuck_sec + 60`.
+- Size-based call timeouts for decide and write (`config.sized_call_timeout_sec`): ~30 tok/s prefill and ~25 tok/s decode from measured MainW rates; optional `ceiling` only (slot watchdog no longer caps the client timeout).
 - `set_reasoning` tool for the hybrid planner (`off | low | medium | high`) with `ReasoningMiddleware`.
 - Slot watchdog setting `SECOND_BRAIN_SLOT_WATCHDOG_SEC` / `harness.slot_watchdog_stuck_sec`.
 - `run_agent_loop(deadline_sec=…)`: wall-clock deadline for the whole loop; on failure or deadline the partial trace is returned.

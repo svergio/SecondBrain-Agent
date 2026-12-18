@@ -1481,12 +1481,16 @@ def slot_watchdog_sec() -> int:
 
 
 def sized_call_timeout_sec(*, input_chars: int, max_tokens: int, ceiling: float = 0) -> float:
-    # Prefill ~300 chars/s plus decode ~25 tok/s on MainW. With the watchdog on, waiting past it is
-    # pointless: a wedged slot is unloaded at stuck_sec and the client sees a retryable 502 instead.
-    sized = 180.0 + max(0, int(input_chars)) / 300.0 + max(0, int(max_tokens)) / 25.0
-    watchdog = slot_watchdog_sec()
-    caps = [c for c in (ceiling, watchdog + 60 if watchdog else 0) if c > 0]
-    return round(min([sized, *caps]), 1)
+    # Measured MainW Qwen IQ2 prefill ~30–37 tok/s; decode budget stays ~25 tok/s.
+    # Slot watchdog unloads frozen progress tuples only — do not cap client timeout at stuck_sec+60,
+    # or honest long prefills (e.g. ~26k prompt tok ≈ 12–14 min) die while still progressing.
+    from .chat_slots import estimate_prompt_tokens
+
+    prompt_tok = estimate_prompt_tokens(max(0, int(input_chars)))
+    sized = 120.0 + prompt_tok / 30.0 + max(0, int(max_tokens)) / 25.0
+    if ceiling > 0:
+        sized = min(sized, float(ceiling))
+    return round(sized, 1)
 
 
 def chat_http_retries(timeout_sec: float) -> int:

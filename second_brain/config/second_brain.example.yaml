@@ -113,7 +113,7 @@ pipelines:
   chat_slot_kv_tokens: 0
   curate_decide:
     # Decisions = prior/filter tool for decide; agent still reads notes and regroups.
-    # Per-call timeout is sized by prompt and max_tokens, capped at slot watchdog + 60s;
+    # Per-call timeout is sized by prompt tokens (~30 tok/s prefill) and max_tokens (~25 tok/s decode);
     # timeout_sec is only an upper bound. The JSON plan fits in 4096 tokens.
     max_steps: 16
     max_tokens: 4096
@@ -173,7 +173,7 @@ pipelines:
       - todowrite
       - todoread
   curate_write:
-    # Upper bound only: each call is sized by prompt and max_tokens, capped at slot watchdog + 60s.
+    # Upper bound only: each call is sized by prompt tokens (~30 tok/s) and max_tokens (~25 tok/s).
     timeout_sec: 1800
     max_steps: 6
     max_tokens: 24576

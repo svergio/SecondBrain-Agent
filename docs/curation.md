@@ -85,7 +85,7 @@ Raw с ключами, паролями или токенами не удаля�
 
 - **5xx и ошибки соединения** — один повтор после проверки endpoint (`llm.call_with_upstream_retry`): в `_oneshot_text` и в каждом вызове модели внутри агентного цикла (`UpstreamRetryMiddleware`). 5xx означает, что слот уже снят (например slot watchdog), поэтому повтор безопасен.
 - **Read timeout** не повторяется: llama-server продолжает префиллить брошенный промпт, повтор встал бы в очередь за ним.
-- **Таймаут вызова** decide и write считается по размеру промпта и `max_tokens` (`config.sized_call_timeout_sec`) с потолком `slot_watchdog_stuck_sec + 60` (по умолчанию 660 с). `timeout_sec` в YAML остаётся верхней границей.
+- **Таймаут вызова** decide и write считается по оценке токенов промпта и `max_tokens` (`config.sized_call_timeout_sec`: ~30 tok/s prefill, ~25 tok/s decode). Slot watchdog не режет клиентский таймаут — он снимает только зависшие слоты. `timeout_sec` / явный `ceiling` в YAML остаётся верхней границей.
 - **Промпт decide** держится меньше 25 000 символов: сначала отбрасываются связанные Raw из каталога, затем режутся превью. JSON-плану хватает `max_tokens: 4096`.
 
 ## Остановка

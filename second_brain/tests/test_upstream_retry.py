@@ -72,12 +72,15 @@ def test_agent_model_calls_retry_502() -> None:
     assert calls["n"] == 2
 
 
-def test_sized_timeout_grows_with_prompt_and_stays_under_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sized_timeout_grows_past_watchdog_and_respects_ceiling(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SECOND_BRAIN_SLOT_WATCHDOG_SEC", "600")
     small = config.sized_call_timeout_sec(input_chars=5_000, max_tokens=2048)
-    large = config.sized_call_timeout_sec(input_chars=60_000, max_tokens=24576)
-    assert 120 <= small < large
-    assert large <= 660
+    large = config.sized_call_timeout_sec(input_chars=76_000, max_tokens=16384)
+    assert small < large
+    assert large > 660
+    soft = config.sized_call_timeout_sec(input_chars=76_000, max_tokens=16384, ceiling=1800)
+    assert soft == min(large, 1800.0)
+    assert config.sized_call_timeout_sec(input_chars=76_000, max_tokens=16384, ceiling=900) == 900.0
 
 
 def test_decide_prompt_stays_under_25k_chars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
