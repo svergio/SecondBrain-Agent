@@ -831,6 +831,10 @@ def tool_vault_delete_safe(path: str) -> str:
     _vault, local = _vault_fs_path(rel)
     if local.is_dir():
         raise PermissionError("vault_delete_safe: directories not supported")
+    from .safety import raw_delete_blocked
+
+    if raw_delete_blocked(_vault, rel):
+        raise PermissionError(f"vault_delete_safe: {rel} contains secrets, kept as needs_review")
     _best_effort_snapshot(rel, op="delete", command="vault_delete_safe")
     try:
         status, _body = obsidian_request(
