@@ -25,7 +25,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from .. import config
 from ..gpu_lock import acquire_gpu
-from ..harness import CONTINUE_AFTER_OUTPUT_LIMIT, run_agent_loop
+from ..harness import CONTINUE_AFTER_OUTPUT_LIMIT, _missing_required_headings, run_agent_loop
 
 try:
     from ..harness import build_continuation_prompt
@@ -54,7 +54,12 @@ from ..temporal import (
     upsert_temporal_frontmatter,
 )
 from ..thought_parse import URL_RE, extract_code_blocks, extract_sys_meta, parse_export
-from ..thought_schema import ensure_thought_scaffold, verify_thought_markdown
+from ..thought_schema import (
+    agent_status_hits,
+    ensure_thought_scaffold,
+    placeholder_count,
+    verify_thought_markdown,
+)
 from ..tools import tool_obsidian_put, tool_vault_delete_safe
 from ..wiki_junk import filter_required_links
 from .incoming_convert import maybe_convert_incoming
@@ -1407,9 +1412,20 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
     except Exception as exc:  # noqa: BLE001
         logging.warning("[curate-write] agent loop error for %s: %s", dest_rel, exc)
         loop_res = {"ok": False, "error": str(exc), "steps": 0, "trace": []}
+    if draft.strip():
+        status_hits = agent_status_hits(draft)
+        missing = _missing_required_headings(draft, req_headings)
+        if status_hits or missing:
+            logging.warning(
+                "[curate-write] agent draft rejected for %s: status=%s missing=%s; oneshot fallback",
+                dest_rel,
+                status_hits,
+                missing,
+            )
+            draft = ""
     if (len(draft.strip()) < 200 or "# " not in draft) and dest_path.is_file():
         try:
-            if dest_path.stat().st_mtime >= pre_mtime and pre_mtime > 0:
+            if dest_path.stat().st_mtime > pre_mtime > 0:
                 disk_text = dest_path.read_text(encoding="utf-8", errors="replace")
                 if len(disk_text.strip()) > len(draft.strip()):
                     draft = disk_text
@@ -1573,6 +1589,8 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
                     "sources_n": len(rels),
                     "deleted_raw": 0,
                     "problems": hard,
+                    "placeholders": placeholder_count(draft),
+                    "status_report": bool(agent_status_hits(draft)),
                     "repaired": repaired,
                     "agent_steps": agent_steps,
                     "tool_counts": tool_counts,
@@ -1677,6 +1695,8 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
                 "deleted_raw": len(deleted_raws),
                 "repaired": repaired,
                 "verify_ok": True,
+                "placeholders": placeholder_count(draft),
+                "status_report": bool(agent_status_hits(draft)),
                 "agent_steps": agent_steps,
                 "tool_counts": tool_counts,
                 "obsidian_get": int(tool_counts.get("obsidian_get") or 0),
