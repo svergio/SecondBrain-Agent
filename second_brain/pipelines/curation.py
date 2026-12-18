@@ -59,6 +59,7 @@ from ..thought_schema import (
     placeholder_count,
     verify_thought_markdown,
 )
+from ..stop_flag import stop_requested
 from ..tools import tool_obsidian_put, tool_vault_delete_safe, vault_rag_cycle_cache
 from ..wiki_junk import filter_required_links
 from .incoming_convert import maybe_convert_incoming
@@ -1846,6 +1847,9 @@ def decisions_preclassify_raw_batch(
     def _run() -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for start in range(0, len(summaries), chunk_size):
+            if stop_requested():
+                logging.warning("[decisions] stop requested: %s candidates left without hints", len(summaries) - start)
+                return out + [dict(s) for s in summaries[start:]]
             chunk = summaries[start : start + chunk_size]
             lines = [
                 "Raw chat curation pre-triage.",

@@ -337,6 +337,14 @@ def _request_headers(base: str, extra: dict[str, str] | None = None) -> dict[str
     return hdrs
 
 
+def usage_tokens(usage: dict[str, Any]) -> tuple[int, int, int]:
+    # Some llama-server builds report completion_tokens=0 while total_tokens is right.
+    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    total = int(usage.get("total_tokens") or 0) or prompt + completion
+    return prompt, completion or max(0, total - prompt), total
+
+
 def _post_json(url: str, payload: dict[str, Any], *, timeout: int, headers: dict[str, str] | None = None) -> dict[str, Any]:
     import time
 
@@ -363,6 +371,7 @@ def _post_json(url: str, payload: dict[str, Any], *, timeout: int, headers: dict
                 try:
                     usage = out.get("usage") if isinstance(out, dict) else None
                     if isinstance(usage, dict):
+                        prompt_tokens, completion_tokens, total_tokens = usage_tokens(usage)
                         from .llm_usage import record_usage_row
                         from .mainw_forensics import snapshot_call_context
 
@@ -371,11 +380,9 @@ def _post_json(url: str, payload: dict[str, Any], *, timeout: int, headers: dict
                             model=str((payload.get("model") if isinstance(payload, dict) else "") or "nemotron-decision"),
                             phase=str(snap.get("phase") or "decisions"),
                             command=str(snap.get("command") or "decisions"),
-                            prompt_tokens=int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
-                            completion_tokens=int(
-                                usage.get("completion_tokens") or usage.get("output_tokens") or 0
-                            ),
-                            total_tokens=int(usage.get("total_tokens") or 0),
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            total_tokens=total_tokens,
                             wall_ms=int(wall_ms),
                             extra={"source": "decisions"},
                         )

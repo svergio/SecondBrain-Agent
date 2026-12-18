@@ -36,7 +36,7 @@ from .mainw_forensics import (
 )
 from .omlx_models import fetch_running_models, list_available_models, model_is_ready, swap_unload_model
 from .revisions import gc_snapshots
-from .stop_flag import stop_requested
+from .stop_flag import raise_if_stopped, stop_requested
 
 DEFAULT_SWAP_COOLDOWN_SEC = 8.0
 HEAVY_SWAP_COOLDOWN_SEC = 20.0
@@ -381,6 +381,7 @@ class ModelBroker:
         target = (target_model or "").strip()
         if not target:
             raise ValueError("target_model required")
+        raise_if_stopped(f"rotate to {target}")
         current = str(self._state.get("active_model") or "").strip()
 
         if current and current != target and not allow_mid_batch:
@@ -740,7 +741,7 @@ class ModelBroker:
             log_event("decisions_phase", phase="error", model=mid, error=str(exc)[:400])
             raise
         finally:
-            if parent:
+            if parent and not stop_requested():
                 try:
                     self.rotate_to(
                         parent,
