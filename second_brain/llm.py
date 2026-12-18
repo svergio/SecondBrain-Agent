@@ -28,12 +28,22 @@ def _is_inkling_model(model: str) -> bool:
     return bool(agent and (agent == mid or agent in mid or mid in agent))
 
 
-def _thinking_chat_template_kwargs(model: str, *, thinking: bool) -> dict[str, Any]:
+REASONING_LEVELS = ("off", "low", "medium", "high")
+
+
+def reasoning_chat_template_kwargs(model: str, level: str) -> dict[str, Any]:
+    lvl = (level or "off").strip().lower()
+    if lvl not in REASONING_LEVELS:
+        lvl = "medium"
     # Inkling chat template: reasoning_effort only (no enable_thinking).
-    # Qwen/others: enable_thinking boolean.
+    # Qwen/others: enable_thinking boolean, no graded effort.
     if _is_inkling_model(model):
-        return {"reasoning_effort": "medium" if thinking else "none"}
-    return {"enable_thinking": bool(thinking)}
+        return {"reasoning_effort": "none" if lvl == "off" else lvl}
+    return {"enable_thinking": lvl != "off"}
+
+
+def _thinking_chat_template_kwargs(model: str, *, thinking: bool) -> dict[str, Any]:
+    return reasoning_chat_template_kwargs(model, "medium" if thinking else "off")
 
 
 def openai_client_kwargs(

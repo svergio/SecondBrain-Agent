@@ -198,7 +198,7 @@ def run_nav(vault: Path, q: Question, *, hops: int = 2, entries: int = ENTRY_LIM
 def default_rag_backend(vault: Path, query: str, k: int) -> list[dict[str, Any]]:
     from . import vault_rag
 
-    # rerank=False keeps the run free of the JEV LLM judge
+    # rerank=False keeps the run free of the Decisions LLM judge
     return vault_rag.search(vault, query, k=k, rerank=False)
 
 

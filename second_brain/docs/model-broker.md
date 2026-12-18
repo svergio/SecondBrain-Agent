@@ -15,7 +15,7 @@
 | `vision` | `vision_model()` | `LOCAL_VLM_MODEL`, `OMLX_VISION_MODEL`, `MLX_VISION_MODEL` | `models.vision` |
 | `stt` | `stt_model()` | `LOCAL_STT_MODEL` | `models.stt` |
 
-В коде брокера нет ветвей для `vision` и `stt`. `vlm_ingest` кладёт задачи vision-модели в очередь как обычные. Пайплайн `audio_stt` брокер не использует. Отдельный слот `jev` крутится через `run_jev_batch`.
+В коде брокера нет ветвей для `vision` и `stt`. `vlm_ingest` кладёт задачи vision-модели в очередь как обычные. Пайплайн `audio_stt` брокер не использует. Отдельный слот `jev` крутится через `run_decisions_batch`.
 
 ## Очередь фаз
 

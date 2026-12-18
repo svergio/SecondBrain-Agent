@@ -16,8 +16,8 @@ Load deeper references on demand via `load_skill("agent-tool-discipline", ref="p
 - **Two cycles or attempts with zero metric delta** -> **Attack the Premise**:
   - Two runs that share one premise and fail the same gate (`written=0`, `promoted_ok=0`, `queued=0`) mean the premise is false.
   - State the premise in one sentence, verify paths/state with `wiki_toc`, `obsidian_list`, or `vault_grep`, and change the command or `paths` before retrying.
-- **Prior hints (`JEV_HINTS`) vs raw text** -> **Fix Root Causes**:
-  - JEV is a fast prior filter, not final truth. Read ambiguous or high-value candidates with `obsidian_get` before deleting or merging unrelated threads.
+- **Prior hints (`DECISION_HINTS`) vs raw text** -> **Fix Root Causes**:
+  - Decisions is a fast prior filter, not final truth. Read ambiguous or high-value candidates with `obsidian_get` before deleting or merging unrelated threads.
 - **Any claim in `reason`, `plan_update_`, or a note** -> **Explain the Number & Prove It Works**:
   - Cite the exact metric (`pending=29`, `wrote=2`, `sources=3`) and real vault path (`[[Family/Note]]`). Never write vague status prose.
 - **3+ full notes to inspect or open-web verification** -> **Guard the Context Window**:
@@ -45,7 +45,7 @@ Load deeper references on demand via `load_skill("agent-tool-discipline", ref="p
 - Mark `in_progress` before dispatch; record measured delta in `evidence` (`wrote=2; pending=27`).
 - Never dispatch the same command three times without a metric change.
 
-## JEV / VRAM & Screenshots
+## Decisions / VRAM & Screenshots
 
-- Classification batches go through `ModelBroker.run_jev_batch` only.
+- Classification batches go through `ModelBroker.run_decisions_batch` only.
 - When a screenshot belongs to a project note, embed with `![[Raw/скрины/<file.png>|600]]`.

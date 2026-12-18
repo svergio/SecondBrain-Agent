@@ -70,7 +70,7 @@ def test_stash_restore_model_queue(tmp_path: Path) -> None:
     assert stages[2] == "new"
 
 
-def test_run_jev_batch_mid_batch_when_queue_blocked(tmp_path: Path, monkeypatch) -> None:
+def test_run_decisions_batch_mid_batch_when_queue_blocked(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "Raw" / "_machine").mkdir(parents=True, exist_ok=True)
     broker = ModelBroker(tmp_path, persist=True)
     broker._state["active_model"] = "qwen4-35b-iq2"
@@ -92,14 +92,14 @@ def test_run_jev_batch_mid_batch_when_queue_blocked(tmp_path: Path, monkeypatch)
 
     monkeypatch.setattr(broker, "rotate_to", fake_rotate)
     monkeypatch.setattr(
-        "second_brain.jev_client.jev_can_run_without_thrash",
+        "second_brain.decisions_client.decisions_can_run_without_thrash",
         lambda **_: False,
     )
 
     # Keep queue in place to force Refuse rotate -> mid-batch fallback.
-    out = broker.run_jev_batch(
+    out = broker.run_decisions_batch(
         lambda: "ok",
-        lock_name="test-jev",
+        lock_name="test-decisions",
         skip_lock=True,
         return_model="",
         stash_parent_queue=False,

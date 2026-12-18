@@ -16,11 +16,11 @@ for _p in (ROOT, ROOT / "tools"):
 
 
 def _load_dotenv() -> None:
-    """Pull LLM_*/OMLX_*/LOCAL_* from repo .env if not already set."""
+    """Personal tools/second_brain/.env only — not host local-llm-agent/.env."""
     import os
 
-    path = ROOT / ".env"
-    if not path.exists():
+    path = ROOT / "tools" / "second_brain" / ".env"
+    if not path.is_file():
         return
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
@@ -29,7 +29,7 @@ def _load_dotenv() -> None:
         key, _, val = line.partition("=")
         key = key.strip()
         val = val.strip().strip('"').strip("'")
-        if key and key not in os.environ:
+        if key:
             os.environ[key] = val
 
 
@@ -80,6 +80,10 @@ from second_brain.pipelines.wiki_link import run_wiki_link  # noqa: E402
 from second_brain.pipelines.wiki_search import run_wiki_search  # noqa: E402
 from second_brain.pipelines.notes_sanitize import run_notes_sanitize  # noqa: E402
 from second_brain.pipelines.raw_drain import run_raw_drain  # noqa: E402
+from second_brain.pipelines.raw_testdata import (  # noqa: E402
+    run_raw_refill_exports,
+    run_raw_sync_screens,
+)
 from second_brain.pipelines.vault_reset import run_vault_reset  # noqa: E402
 
 
@@ -143,7 +147,7 @@ def cmd_status(vault: Path) -> int:
 
 
 def cmd_monitor(vault: Path) -> int:
-    from second_brain import jev_client
+    from second_brain import decisions_client
     from second_brain.wiki_schema import verify_wiki_markdown
 
     health = health_status()
@@ -180,7 +184,7 @@ def cmd_monitor(vault: Path) -> int:
                         schema_ok += 1
     metrics_file = vault / "Wiki" / "_machine" / "write-metrics.jsonl"
     latencies: list[float] = []
-    jev_counts: dict[str, int] = {}
+    decisions_counts: dict[str, int] = {}
     if metrics_file.exists():
         for line in metrics_file.read_text(encoding="utf-8").splitlines()[-200:]:
             try:
@@ -189,8 +193,8 @@ def cmd_monitor(vault: Path) -> int:
                 continue
             if row.get("latency_sec") is not None:
                 latencies.append(float(row["latency_sec"]))
-            jd = row.get("jev") or "n/a"
-            jev_counts[str(jd)] = jev_counts.get(str(jd), 0) + 1
+            jd = row.get("decisions") or row.get("jev") or "n/a"
+            decisions_counts[str(jd)] = decisions_counts.get(str(jd), 0) + 1
     avg_lat = round(sum(latencies) / len(latencies), 2) if latencies else None
     schema_total = schema_ok + schema_bad
     schema_pass_pct = round(100.0 * schema_ok / schema_total, 1) if schema_total else None
@@ -206,8 +210,8 @@ def cmd_monitor(vault: Path) -> int:
                 "schema_ok": schema_ok,
                 "schema_bad": schema_bad,
                 "avg_latency_sec_recent": avg_lat,
-                "jev_enabled": jev_client.jev_enabled(),
-                "jev_decisions_recent": jev_counts,
+                "decisions_enabled": decisions_client.decisions_enabled(),
+                "decisions_recent": decisions_counts,
                 "write_backends": backends,
                 "pid_lock": str(vault / "Wiki" / "_machine" / "wiki-write.pid"),
                 "pid_lock_present": (vault / "Wiki" / "_machine" / "wiki-write.pid").exists(),
@@ -262,14 +266,16 @@ def main() -> int:
             "vault-rag-reindex",
             "vault-rag-rebuild-vec",
             "vault-rag-search",
-            "eval-nav",
             "vault-rag-status",
+            "eval-nav",
             "orchestrate",
             "orchestrate-hybrid",
             "evolve",
             "status",
             "monitor",
             "vault-reset",
+            "raw-refill-exports",
+            "raw-sync-screens",
         ],
     )
     parser.add_argument("--vault-root", default=str(config.vault_root()))
@@ -316,7 +322,7 @@ def main() -> int:
     parser.add_argument(
         "--family",
         default="",
-        help="family-review: limit to one family folder (e.g. Homelab)",
+        help="family-review: limit to one family folder (e.g. Startups)",
     )
     parser.add_argument(
         "--only-empty-web",
@@ -461,6 +467,22 @@ def main() -> int:
         # Admin hygiene only. Prefer scripts/vault_hygiene_reset.sh
         dry = bool(args.dry_run) or not bool(args.force)
         stats = run_vault_reset(vault, dry_run=dry)
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        return 0 if stats.get("ok") else 1
+    if args.command == "raw-refill-exports":
+        # Test data. Prefer scripts/raw_refill_from_exports.sh
+        dry = not bool(args.force) or bool(args.dry_run)
+        stats = run_raw_refill_exports(
+            vault,
+            dry_run=dry,
+            max_exports=args.max_files or 0,
+        )
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        return 0 if stats.get("ok") else 1
+    if args.command == "raw-sync-screens":
+        # Test data. Prefer scripts/raw_sync_screens.sh
+        dry = not bool(args.force) or bool(args.dry_run)
+        stats = run_raw_sync_screens(vault, dry_run=dry)
         print(json.dumps(stats, ensure_ascii=False, indent=2))
         return 0 if stats.get("ok") else 1
     if args.command == "intake":

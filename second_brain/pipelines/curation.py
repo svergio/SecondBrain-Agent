@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
@@ -511,6 +512,46 @@ def _oneshot_needs_continue(
     return False
 
 
+_TRANSIENT_STATUS = (500, 502, 503, 504)
+
+
+def _is_transient_upstream_error(exc: BaseException) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in _TRANSIENT_STATUS:
+        return True
+    name = type(exc).__name__
+    return name in {"APIConnectionError", "ConnectError", "RemoteProtocolError"}
+
+
+def _invoke_with_upstream_retry(llm: Any, msgs: list[Any], *, phase: str, attempts: int = 2) -> Any:
+    # Read timeouts are not retried: llama-server keeps prefilling the abandoned prompt.
+    # 5xx / connection errors mean the slot was already killed (slot-watchdog, ZT blip), so one retry is safe.
+    last: BaseException | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return llm.invoke(msgs)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if attempt >= attempts or not _is_transient_upstream_error(exc):
+                raise
+            logging.warning(
+                "[curation] transient upstream error phase=%s attempt=%s/%s: %s",
+                phase,
+                attempt,
+                attempts,
+                exc,
+            )
+            config.invalidate_api_base_cache()
+            deadline = time.monotonic() + 180.0
+            while time.monotonic() < deadline:
+                if config.probe_api_base(config.api_base(), timeout=8.0):
+                    break
+                time.sleep(10.0)
+    raise last  # type: ignore[misc]
+
+
 def _oneshot_text(
     *,
     model: str,
@@ -524,18 +565,17 @@ def _oneshot_text(
     required_headings: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     to = int(timeout) if timeout is not None else config.provider_timeout_sec()
-    # Long decide budgets should not double-wait on a retry of the same hung call.
-    retries = 0 if to >= 3600 else 1
+    # llama-server keeps prefilling a timed-out prompt until its batch ends; a retry queues a second crawl.
     llm = make_chat_openai(
         model,
         thinking=False,
         temperature=temperature,
         max_tokens=max_tokens,
         timeout=to,
-        max_retries=retries,
+        max_retries=0,
     )
     msgs: list[Any] = [SystemMessage(content=system), HumanMessage(content=user)]
-    resp = llm.invoke(msgs)
+    resp = _invoke_with_upstream_retry(llm, msgs, phase=phase)
     text = extract_message_text(resp, model=model, phase=phase, command="curate-raw")
     chunks = [text]
     working = msgs + [resp]
@@ -559,14 +599,154 @@ def _oneshot_text(
     return "".join(chunks)
 
 
+_CURATE_RAW_STAGES = frozenset(
+    {"curate-research", "decide-curation-plan", "inkling-stage-prep", "synthesize-note"}
+)
+
+
+def curate_research_enabled() -> bool:
+    raw = (config.env("CURATE_RESEARCH_INKLING", "1") or "1").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def research_curation_batch(
+    vault: Path,
+    summaries: list[dict[str, Any]],
+    *,
+    executor_model: str = "",
+    max_chars: int = 12000,
+) -> str:
+    emodel = (executor_model or config.agent_model()).strip()
+    rows = [
+        {
+            "rel": s.get("rel"),
+            "title": s.get("title"),
+            "chars": s.get("chars"),
+            "user": str(s.get("user_preview") or "")[:320],
+            "assistant": str(s.get("assistant_preview") or "")[:200],
+            "hint": s.get("decision_action_hint") or "",
+            "family_hint": s.get("decision_family_hint") or "",
+        }
+        for s in summaries
+    ]
+    families = existing_families_overview(vault, max_titles=3)
+    fanout = config.pipeline_int("curate_research", "max_parallel_tools")
+    read_chars = config.pipeline_int("curate_research", "read_max_chars")
+    system = (
+        f"You are the vault reconnaissance hands (`{emodel}`) for the curator model. "
+        "Use vault tools to verify candidates, then reply with a compact plain-text digest. "
+        "Never paste tool output or JSON into the answer; the curator reads only your digest."
+    )
+    user = (
+        f"Candidates: {len(rows)}. The previews below usually decide NOISE vs KEEP on their own. "
+        "Open a note (obsidian_get) only when its preview cannot decide the verdict or the thread; "
+        f"reads return the first ~{read_chars or 12000} chars, pass offset only if the head is not enough. "
+        f"Keep each turn to about 6-{fanout or 12} tool calls and prefer one vault_rag/vault_grep over many reads. "
+        "Check overlaps with existing wiki notes (wiki_toc / vault_rag / vault_grep) and spot threads that belong together.\n\n"
+        f"EXISTING_FAMILIES:\n{json.dumps(families, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        f"CANDIDATES:\n{json.dumps(rows, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        "Final answer format, one line per finding, no tool calls, max 60 lines:\n"
+        "NOISE <rel> | reason\n"
+        "MERGE <rel>,<rel>,... | shared thread\n"
+        "KEEP <rel> | durable topic | suggested family | existing wiki overlap or -\n"
+    )
+    set_call_context(phase="curate-research", command="curate-raw", decision_model=emodel)
+    try:
+        res = run_agent_loop(
+            user,
+            model=emodel,
+            max_steps=config.pipeline_max_steps("curate_research"),
+            max_tokens=config.pipeline_max_tokens("curate_research", default=2048),
+            system_prompt=system,
+            include_tools=set(config.pipeline_tools("curate_research")),
+            agent_name="curate-research",
+            session_id=f"curate-research-{dt.date.today().isoformat()}",
+            enable_history=False,
+            enable_grounding=False,
+            enable_delegate=False,
+            timeout=config.pipeline_timeout_sec("curate_research", default=900),
+            max_continuations=0,
+            max_parallel_tools=fanout,
+            read_max_chars=read_chars,
+            summarize_trigger_tokens=config.pipeline_int(
+                "curate_research", "context_summarize_max_input_tokens"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("[curate-research] agent loop error: %s", exc)
+        return ""
+    if not res.get("ok"):
+        logging.warning("[curate-research] agent loop failed: %s", res.get("error"))
+        return ""
+    digest = str(res.get("answer") or "").strip()
+    logging.info(
+        "[curate-research] model=%s digest_chars=%s tool_calls=%s deferred=%s",
+        emodel,
+        len(digest),
+        res.get("steps"),
+        res.get("deferred_tools"),
+    )
+    return digest[:max_chars]
+
+
+def research_curation_parallel(
+    vault: Path,
+    summaries: list[dict[str, Any]],
+    *,
+    executor_model: str = "",
+) -> str:
+    from ..chat_slots import chat_slot
+
+    min_per_shard = max(1, config.pipeline_int("curate_research", "min_candidates_per_shard", 6))
+    cap = config.pipeline_int("curate_research", "parallel_shards") or config.chat_slots()
+    shards_n = max(1, min(cap, config.chat_slots(), len(summaries) // min_per_shard))
+    if shards_n <= 1:
+        return research_curation_batch(vault, summaries, executor_model=executor_model)
+
+    # Related notes stay adjacent so one shard sees the whole thread; cross-shard merges are left to the curator.
+    ordered = sorted(
+        summaries,
+        key=lambda s: (str(s.get("decision_family_hint") or "~"), str(s.get("title") or "")),
+    )
+    size = -(-len(ordered) // shards_n)
+    shards = [ordered[i : i + size] for i in range(0, len(ordered), size)]
+    logging.info(
+        "[curate-research] parallel shards=%s sizes=%s", len(shards), [len(s) for s in shards]
+    )
+
+    def _one(shard: list[dict[str, Any]]) -> str:
+        with chat_slot():
+            return research_curation_batch(
+                vault, shard, executor_model=executor_model, max_chars=max(4000, 12000 // len(shards))
+            )
+
+    digests: list[str] = []
+    with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+        futs = [pool.submit(_one, sh) for sh in shards]
+        for fut in futs:
+            try:
+                text = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("[curate-research] shard failed: %s", exc)
+                continue
+            if text.strip():
+                digests.append(text.strip())
+    return "\n".join(digests)
+
+
 def decide_curation_plan(
     vault: Path,
     summaries: list[dict[str, Any]],
     *,
     decision_model: str = "",
     catalog: list[dict[str, Any]] | None = None,
+    findings: str | None = None,
 ) -> dict[str, Any]:
-    """Stage 1: decision model analyzes the batch and decides delete vs group-merge vs single."""
+    """Stage 1: decision model analyzes the batch and decides delete vs group-merge vs single.
+
+    findings is None: decision model runs its own tool loop (legacy).
+    findings is a str (may be empty): tools already ran on inkling; decision model only sees the digest.
+    """
     dmodel = (decision_model or config.decision_model()).strip()
     families = config.vault_families()
     fam_overview = existing_families_overview(vault, max_titles=3)
@@ -599,17 +779,17 @@ def decide_curation_plan(
         if s["is_smoke_hint"]:
             row["smoke"] = True
         compact_rows.append(row)
-    jev_hints = [
+    decision_hints = [
         {
             "rel": s.get("rel"),
-            "action": s.get("jev_action_hint") or "",
-            "family": s.get("jev_family_hint") or "",
+            "action": s.get("decision_action_hint") or "",
+            "family": s.get("decision_family_hint") or "",
             "smoke": bool(s.get("is_smoke_hint")),
         }
         for s in summaries
-        if (s.get("jev_action_hint") or s.get("jev_family_hint"))
+        if (s.get("decision_action_hint") or s.get("decision_family_hint"))
     ]
-    soft_groups = soft_groups_from_jev_hints(summaries)
+    soft_groups = soft_groups_from_decision_hints(summaries)
     related_compact = [
         {
             "rel": r.get("rel"),
@@ -618,13 +798,20 @@ def decide_curation_plan(
         }
         for r in related_raw
     ]
-    covered = len({h["rel"] for h in jev_hints})
+    covered = len({h["rel"] for h in decision_hints})
+    digest_mode = findings is not None
     hint_note = (
-        f"JEV_HINTS cover {covered}/{len(compact_rows)} files as a prior filter — "
+        f"DECISION_HINTS cover {covered}/{len(compact_rows)} files as a prior filter — "
         "read the notes you need (obsidian_get / vault_rag / vault_grep), then JSON.\n"
-        if jev_hints
-        else "No JEV_HINTS — inspect candidates with tools, then JSON.\n"
+        if decision_hints
+        else "No DECISION_HINTS — inspect candidates with tools, then JSON.\n"
     )
+    if digest_mode:
+        hint_note = (
+            f"DECISION_HINTS cover {covered}/{len(compact_rows)} files as a prior filter; "
+            "FINDINGS below come from a reconnaissance agent that already read the vault.\n"
+        )
+        system += "\n\nNo tools in this call: use FINDINGS and the previews. Reply with ONLY the JSON plan."
 
     def _blk(tag: str, data: Any) -> str:
         return f"{tag}:\n{json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n"
@@ -632,11 +819,16 @@ def decide_curation_plan(
     user = (
         f"Batch candidates: {len(compact_rows)}.\n"
         f"{hint_note}"
-        "Tool-loop: skim hints, open ambiguous/interesting notes, regroup. "
-        "Final turn: ONLY valid JSON (delete / groups / singles), no tool calls.\n\n"
-        f"{_blk('EXISTING_FAMILIES', fam_overview)}"
-        f"{_blk('JEV_HINTS', jev_hints)}"
-        f"{_blk('JEV_SOFT_GROUPS', soft_groups)}"
+        + (
+            "Skim hints and FINDINGS, regroup. ONLY valid JSON (delete / groups / singles).\n\n"
+            if digest_mode
+            else "Tool-loop: skim hints, open ambiguous/interesting notes, regroup. "
+            "Final turn: ONLY valid JSON (delete / groups / singles), no tool calls.\n\n"
+        )
+        + (f"FINDINGS:\n{findings.strip() or '(none)'}\n\n" if digest_mode else "")
+        + f"{_blk('EXISTING_FAMILIES', fam_overview)}"
+        f"{_blk('DECISION_HINTS', decision_hints)}"
+        f"{_blk('DECISION_SOFT_GROUPS', soft_groups)}"
         f"{_blk('CANDIDATES_JSON', compact_rows)}"
         f"{_blk('RELATED_RAW_FROM_CATALOG', related_compact).rstrip()}"
     )
@@ -645,36 +837,44 @@ def decide_curation_plan(
     decide_timeout = config.pipeline_timeout_sec("curate_decide")
     decide_tokens = config.pipeline_max_tokens("curate_decide", default=3200)
     decide_steps = config.pipeline_max_steps("curate_decide", default=16)
-    # JEV hints are a prior / filter — decide still tool-loops: read ambiguous notes, regroup, then JSON.
+    # Decisions hints are a prior / filter — decide still tool-loops: read ambiguous notes, regroup, then JSON.
     text = ""
-    logging.info(
-        "[curate-decide] agent loop steps=%s timeout=%ss jev_hints=%s/%s",
-        decide_steps,
-        int(decide_timeout),
-        covered,
-        len(compact_rows),
-    )
-    try:
-        loop_res = run_agent_loop(
-            user,
-            model=dmodel,
-            max_steps=decide_steps,
-            max_tokens=decide_tokens,
-            system_prompt=system,
-            include_tools=set(_curate_decide_tools()),
-            agent_name="curate-decide",
-            session_id=sid,
-            enable_history=False,
-            enable_grounding=True,
-            enable_delegate=False,
-            timeout=decide_timeout,
+    if digest_mode:
+        logging.info(
+            "[curate-decide] digest mode (no tools) findings_chars=%s decision_hints=%s/%s",
+            len(findings or ""),
+            covered,
+            len(compact_rows),
         )
-        if loop_res.get("ok"):
-            text = str(loop_res.get("answer") or "")
-        else:
-            logging.warning("[curate-decide] agent loop failed: %s", loop_res.get("error"))
-    except Exception as exc:  # noqa: BLE001
-        logging.warning("[curate-decide] agent loop error: %s", exc)
+    else:
+        logging.info(
+            "[curate-decide] agent loop steps=%s timeout=%ss decision_hints=%s/%s",
+            decide_steps,
+            int(decide_timeout),
+            covered,
+            len(compact_rows),
+        )
+        try:
+            loop_res = run_agent_loop(
+                user,
+                model=dmodel,
+                max_steps=decide_steps,
+                max_tokens=decide_tokens,
+                system_prompt=system,
+                include_tools=set(_curate_decide_tools()),
+                agent_name="curate-decide",
+                session_id=sid,
+                enable_history=False,
+                enable_grounding=True,
+                enable_delegate=False,
+                timeout=decide_timeout,
+            )
+            if loop_res.get("ok"):
+                text = str(loop_res.get("answer") or "")
+            else:
+                logging.warning("[curate-decide] agent loop failed: %s", loop_res.get("error"))
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[curate-decide] agent loop error: %s", exc)
     if not text.strip():
         text = _oneshot_text(
             model=dmodel,
@@ -1501,9 +1701,18 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
     }
 
 
-def _jev_family_criteria() -> dict[str, str]:
-    """OpenJev letter protocol is A-D: at most 3 existing families + new_ru_tech."""
-    families = [f for f in config.vault_families() if f][:3]
+def _decisions_family_criteria() -> dict[str, str]:
+    """Family choices for the decision slot (/v1/systemone).
+
+    Letter-protocol fallback (chat_completions) only supports A-D, so cap at 3+new there.
+    """
+    from .. import decisions_client
+
+    families = [f for f in config.vault_families() if f]
+    if decisions_client.decisions_mode() == "chat_completions":
+        families = families[:3]
+    else:
+        families = families[:16]
     criteria = {fam: f"belongs in existing family folder {fam}/" for fam in families}
     criteria["new_ru_tech"] = (
         "create a new organic Russian+tech family (e.g. Работа-DWH, Homelab-и-GPU); "
@@ -1512,19 +1721,19 @@ def _jev_family_criteria() -> dict[str, str]:
     return criteria
 
 
-def soft_groups_from_jev_hints(summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def soft_groups_from_decision_hints(summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Seed soft merge groups from consecutive merge_candidate hints (same family when set)."""
     groups: list[dict[str, Any]] = []
     bucket: list[str] = []
     fam = ""
     for s in summaries:
-        if (s.get("jev_action_hint") or "") != "merge_candidate":
+        if (s.get("decision_action_hint") or "") != "merge_candidate":
             if len(bucket) >= 2:
                 groups.append(
                     {
                         "rels": list(bucket),
                         "family_hint": fam or "new_ru_tech",
-                        "reason": "jev_merge_candidate_cluster",
+                        "reason": "decision_merge_candidate_cluster",
                     }
                 )
             bucket = []
@@ -1533,14 +1742,14 @@ def soft_groups_from_jev_hints(summaries: list[dict[str, Any]]) -> list[dict[str
         rel = str(s.get("rel") or "").strip()
         if not rel:
             continue
-        hint_fam = str(s.get("jev_family_hint") or "").strip()
+        hint_fam = str(s.get("decision_family_hint") or "").strip()
         if bucket and hint_fam and fam and hint_fam != fam and hint_fam != "new_ru_tech":
             if len(bucket) >= 2:
                 groups.append(
                     {
                         "rels": list(bucket),
                         "family_hint": fam or "new_ru_tech",
-                        "reason": "jev_merge_candidate_cluster",
+                        "reason": "decision_merge_candidate_cluster",
                     }
                 )
             bucket = []
@@ -1552,30 +1761,32 @@ def soft_groups_from_jev_hints(summaries: list[dict[str, Any]]) -> list[dict[str
             {
                 "rels": list(bucket),
                 "family_hint": fam or "new_ru_tech",
-                "reason": "jev_merge_candidate_cluster",
+                "reason": "decision_merge_candidate_cluster",
             }
         )
     return groups
 
 
-def jev_preclassify_raw_batch(
+def decisions_preclassify_raw_batch(
     summaries: list[dict[str, Any]],
     *,
     broker: ModelBroker | None = None,
     force: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fast OpenJev pre-triage of Raw candidates before heavy curate_decide."""
-    from .. import jev_client
+    """Fast decision-model pre-triage of Raw candidates before heavy curate_decide."""
+    from .. import decisions_client
 
-    if not summaries or not jev_client.jev_enabled():
+    if not summaries or not decisions_client.decisions_enabled():
         return summaries
-    family_criteria = _jev_family_criteria()
+    family_criteria = _decisions_family_criteria()
+    # systemone packs state+all questions into one 8k window; keep chunks small.
+    chunk_size = 4 if decisions_client.decisions_mode() == "systemone" else 12
+    preview_n = 120 if decisions_client.decisions_mode() == "systemone" else 180
 
     def _run() -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        # Process in chunks so STATE stays bounded.
-        for start in range(0, len(summaries), 12):
-            chunk = summaries[start : start + 12]
+        for start in range(0, len(summaries), chunk_size):
+            chunk = summaries[start : start + chunk_size]
             lines = [
                 "Raw chat curation pre-triage.",
                 "Prefer Russian+tech family folders when choosing destination.",
@@ -1586,8 +1797,8 @@ def jev_preclassify_raw_batch(
                 lines.append(
                     f"[{i}] rel={s.get('rel')} smoke_hint={s.get('is_smoke_hint')} "
                     f"chars={s.get('chars')} title={s.get('title')}\n"
-                    f"user={(s.get('user_preview') or '')[:180]}\n"
-                    f"asst={(s.get('assistant_preview') or '')[:180]}"
+                    f"user={(s.get('user_preview') or '')[:preview_n]}\n"
+                    f"asst={(s.get('assistant_preview') or '')[:preview_n]}"
                 )
             state = "\n".join(lines)
             questions: dict[str, Any] = {}
@@ -1610,9 +1821,9 @@ def jev_preclassify_raw_batch(
                     "criteria": family_criteria,
                 }
             try:
-                resp = jev_client.ask_many(state, questions)
+                resp = decisions_client.ask_many(state, questions)
             except Exception as exc:  # noqa: BLE001
-                logging.warning("jev_preclassify_raw_batch failed: %s", exc)
+                logging.warning("decisions_preclassify_raw_batch failed: %s", exc)
                 return summaries
             if resp.get("disabled"):
                 return summaries
@@ -1623,21 +1834,21 @@ def jev_preclassify_raw_batch(
                 fam = (answers.get(f"f{i}") or {}).get("choice") or ""
                 if action == "delete_noise":
                     fam = ""
-                row["jev_action_hint"] = action
-                row["jev_family_hint"] = fam
+                row["decision_action_hint"] = action
+                row["decision_family_hint"] = fam
                 out.append(row)
         return out
 
     if broker is not None:
-        return broker.run_jev_batch(
+        return broker.run_decisions_batch(
             _run,
-            lock_name="curate-jev-pre",
+            lock_name="curate-decisions-pre",
             skip_lock=True,
             return_model="",
             allow_mid_batch=True,
             stash_parent_queue=True,
         )
-    if force or jev_client.jev_can_run_without_thrash(allow_if_unloaded=True):
+    if force or decisions_client.decisions_can_run_without_thrash(allow_if_unloaded=True):
         return _run()
     return summaries
 
@@ -1683,27 +1894,48 @@ def run_curate_raw(
 
         summaries = [summarize_raw_candidate(vault, p) for p in candidates]
         try:
-            summaries = jev_preclassify_raw_batch(summaries, broker=broker, force=True)
-            jev_noise = [s for s in summaries if s.get("jev_action_hint") == "delete_noise"]
-            jev_merge = [s for s in summaries if s.get("jev_action_hint") == "merge_candidate"]
-            jev_fam = [s for s in summaries if s.get("jev_family_hint")]
+            summaries = decisions_preclassify_raw_batch(summaries, broker=broker, force=True)
+            decision_noise = [s for s in summaries if s.get("decision_action_hint") == "delete_noise"]
+            decision_merge = [s for s in summaries if s.get("decision_action_hint") == "merge_candidate"]
+            decision_fam = [s for s in summaries if s.get("decision_family_hint")]
             logging.info(
-                "[curate-raw] jev pre-triage delete=%s merge=%s family_hints=%s",
-                len(jev_noise),
-                len(jev_merge),
-                len(jev_fam),
+                "[curate-raw] decisions pre-triage delete=%s merge=%s family_hints=%s",
+                len(decision_noise),
+                len(decision_merge),
+                len(decision_fam),
             )
         except Exception as exc:  # noqa: BLE001
-            logging.warning("[curate-raw] jev pre-triage skipped: %s", exc)
+            logging.warning("[curate-raw] decisions pre-triage skipped: %s", exc)
 
-        # Phase 1: ALL decision work on qwen4, then rotate to inkling
+        plan_holder: dict[str, Any] = {}
+
+        # Jobs persisted by a killed run have no live handler; they would block every rotate.
+        for mid in {decision, executor}:
+            broker.drop_stages(mid, _CURATE_RAW_STAGES)
+
+        # Phase 0: inkling owns tool calls and hands qwen a plain-text digest
+        findings: str | None = None
+        if curate_research_enabled():
+            logging.info("[curate-raw] PHASE0 rotate/drain research=%s", executor)
+            broker.enqueue(executor, "curate-research", {"candidates": len(summaries)})
+            research_holder: dict[str, str] = {}
+
+            def _phase0_handler(_job: dict[str, Any]) -> dict[str, Any]:
+                research_holder["digest"] = research_curation_parallel(
+                    vault, summaries, executor_model=executor
+                )
+                return {"ok": True}
+
+            broker.drain_model_queue(executor, _phase0_handler, skip_lock=True)
+            findings = research_holder.get("digest", "")
+
+        # Phase 1: decision work on qwen4 (digest only when research ran), then rotate to inkling
         logging.info("[curate-raw] PHASE1 rotate/drain decision=%s", decision)
         broker.enqueue(decision, "decide-curation-plan", {"candidates": len(summaries)})
-        plan_holder: dict[str, Any] = {}
 
         def _phase1_handler(_job: dict[str, Any]) -> dict[str, Any]:
             plan_holder["plan"] = decide_curation_plan(
-                vault, summaries, decision_model=decision, catalog=catalog
+                vault, summaries, decision_model=decision, catalog=catalog, findings=findings
             )
             return {"ok": True}
 
@@ -1724,14 +1956,14 @@ def run_curate_raw(
             rel = str(s.get("rel") or "").strip()
             if not rel:
                 continue
-            # Never auto-delete protected / machine paths via Jev alone.
+            # Never auto-delete protected / machine paths via Decisions alone.
             if "/_machine/" in f"/{rel}/" or rel.startswith("Важно/"):
                 continue
             if s.get("is_smoke_hint") and rel not in delete_map:
                 delete_map[rel] = "smoke_test_pattern"
-            # Jev delete_noise applies even without smoke_hint (plan: stronger pre-triage).
-            if s.get("jev_action_hint") == "delete_noise" and rel not in delete_map:
-                delete_map[rel] = "jev_delete_noise"
+            # Decisions delete_noise applies even without smoke_hint (plan: stronger pre-triage).
+            if s.get("decision_action_hint") == "delete_noise" and rel not in delete_map:
+                delete_map[rel] = "decision_delete_noise"
 
         delete_items = [{"rel": r, "reason": reason} for r, reason in delete_map.items()]
         write_tasks: list[dict[str, Any]] = []

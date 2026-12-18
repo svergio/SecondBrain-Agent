@@ -25,7 +25,7 @@ flowchart TB
   harness --> wiki
   harness --> thought
   broker[ModelBroker role routing] --> harness
-  jev[JEV Choice Score optional] --> wiki
+  jev[Decisions Choice Score optional] --> wiki
 ```
 
 Конфиг загружается из `.env` + `config/second_brain.yaml` → `second_brain/config.py` → брокер, харнес и пайплайны.
@@ -141,18 +141,18 @@ Machine-логи hybrid/curate лежат под `Raw/_machine/`.
 
 ### hybrid-оркестратор
 
-Планировщик на роли `decision` (Qwen) выбирает один whitelisted CLI-шаг за цикл по снимку vault (+ опциональный vision peek). Внутри шага роль `tools` (Inkling) делает tool/web hands; JEV валидирует где включено. Повтор до idle / `HYBRID_MAX_CYCLES`.
+Планировщик на роли `decision` (Qwen) выбирает один whitelisted CLI-шаг за цикл по снимку vault (+ опциональный vision peek). Внутри шага роль `tools` (Inkling) делает tool/web hands; Decisions валидирует где включено. Повтор до idle / `HYBRID_MAX_CYCLES`.
 
 ### wiki / thought
 
-Агентные циклы с vault-тулами. Wiki-путь может проходить JEV-гейт и проверку ссылок перед `obsidian_put`.
+Агентные циклы с vault-тулами. Wiki-путь может проходить Decisions-гейт и проверку ссылок перед `obsidian_put`.
 
 ### Parallel same-model chat (`chat_slots`)
 
 MainW llama-server может держать N concurrent `/v1/chat/completions` на одной загруженной модели (`-np`). В коде:
 
 - `SECOND_BRAIN_CHAT_SLOTS` / `pipelines.chat_slots` (default 3) — семафор параллельных синтезов (curate PHASE3, wiki drafts).
-- Смена модели (`ModelBroker.rotate_to`, JEV, inkling) — exclusive: ждёт drain всех chat-слотов.
+- Смена модели (`ModelBroker.rotate_to`, Decisions, inkling) — exclusive: ждёт drain всех chat-слотов.
 - `obsidian_put` и shared state — `vault_write_lock`.
 - При `chat_slots > 1` mid-write `delegate_to_inkling` на фазе синтеза отключён (inkling prep для wiki остаётся serial).
 - Контекст на слот на стороне MainW уменьшается с ростом `-np` (`-c / np`) — это настройка оператора, не кода.
@@ -161,8 +161,8 @@ MainW llama-server может держать N concurrent `/v1/chat/completions`
 
 Ревью атомарных заметок в папках семей (не Wiki): triage → миграция между семьями с рерайтом `[[wikilinks]]` и снапшотами в `Raw/_machine/revisions/` → self-heal слабых/битых заметок по скиллу `obsidian-markdown` → опциональный `{Family}/_Map.canvas` по скиллу `json-canvas` (LLM решает, нужен ли map). Команда CLI / hybrid: `family-review`.
 
-### JEV (OpenJev-2)
+### Decision classifier (Nemotron / systemone)
 
-Локальный классификатор на слоте `jev` / `openjev` в llama-swap через `/v1/chat/completions` (буквенный протокол A/B/C/D, `max_tokens: 4`, `temperature: 0`, `enable_thinking: false`). Фазово через `ModelBroker.run_jev_batch`, чтобы не выгружать Qwen/Inkling mid-ReAct.
+Локальный decision-классификатор (Nemotron Decision 8B и аналоги) на слоте `models.decisions` через llama-swap **`/v1/systemone`** (native choice/score/noul + probabilities). Фазово через `ModelBroker.run_decisions_batch`, чтобы не выгружать Qwen/Inkling mid-ReAct. Контекст слота обычно **8192** токенов — pre-triage режет чанки.
 
-Используется для: wiki quality gate + link verify, wiki candidate triage, curate-raw pre-triage, intake family route, family-review hints, реранк `vault_rag` и фильтрация SearXNG. Legacy `/v1/systemone` — только при `JEV_MODE=systemone`.
+Используется для: wiki quality gate + link verify, wiki candidate triage, curate-raw pre-triage, intake family route, family-review hints, реранк `vault_rag` и фильтрация SearXNG. Legacy letter protocol (`DECISIONS_MODE=chat_completions`) оставлен только как fallback.

@@ -738,19 +738,19 @@ def _parse_json_object(text: str) -> dict[str, Any]:
             return {}
 
 
-def jev_triage_family_notes(
+def decisions_triage_family_notes(
     vault: Path,
     family: str,
     notes: list[dict[str, Any]],
     *,
     force: bool = False,
 ) -> dict[str, Any]:
-    """OpenJev pass: keep | move_other_family | heal_rewrite (+ dest family)."""
-    from .. import jev_client
+    """Decisions pass: keep | move_other_family | heal_rewrite (+ dest family)."""
+    from .. import decisions_client
 
-    if not notes or not jev_client.jev_enabled():
+    if not notes or not decisions_client.decisions_enabled():
         return {"moves": [], "heals": [], "disabled": True}
-    if not force and not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
+    if not force and not decisions_client.decisions_can_run_without_thrash(allow_if_unloaded=False):
         return {"moves": [], "heals": [], "deferred": True}
 
     families = [f for f in config.vault_families() if f != family][:12]
@@ -783,9 +783,9 @@ def jev_triage_family_notes(
             "criteria": family_criteria,
         }
     try:
-        resp = jev_client.ask_many(state, questions)
+        resp = decisions_client.ask_many(state, questions)
     except Exception as exc:  # noqa: BLE001
-        logging.warning("jev_triage_family_notes failed: %s", exc)
+        logging.warning("decisions_triage_family_notes failed: %s", exc)
         return {"moves": [], "heals": [], "error": str(exc)}
     if resp.get("disabled"):
         return {"moves": [], "heals": [], "disabled": True}
@@ -801,7 +801,7 @@ def jev_triage_family_notes(
         if verdict == "heal_rewrite":
             heals.append(rel)
         elif verdict == "move_other_family" and dest and dest != family:
-            moves.append({"rel": rel, "dest_family": dest, "reason": "jev_family_triage"})
+            moves.append({"rel": rel, "dest_family": dest, "reason": "decision_family_triage"})
             # Moving often implies structure cleanup later; still heal stubs after move optionally.
             if n.get("flags"):
                 heals.append(rel)
@@ -817,14 +817,14 @@ def triage_family_plan(
 ) -> dict[str, Any]:
     snap = _family_snapshot(vault, family, limit=max_notes)
     known = config.vault_families()
-    jev_hints = jev_triage_family_notes(vault, family, snap.get("notes") or [], force=False)
+    decision_hints = decisions_triage_family_notes(vault, family, snap.get("notes") or [], force=False)
     fallback = {
         "family": family,
         "summary": "heuristic triage",
-        "moves": list(jev_hints.get("moves") or []),
+        "moves": list(decision_hints.get("moves") or []),
         "heals": list(
             dict.fromkeys(
-                [*(jev_hints.get("heals") or []), *[n["rel"] for n in snap["notes"] if n.get("flags")]]
+                [*(decision_hints.get("heals") or []), *[n["rel"] for n in snap["notes"] if n.get("flags")]]
             )
         ),
         "canvas_needed": bool(snap["note_count"] >= 5 and not snap["has_map"]),
@@ -877,16 +877,16 @@ def triage_family_plan(
     plan.setdefault("heals", fallback["heals"])
     plan.setdefault("canvas_needed", fallback["canvas_needed"])
     plan.setdefault("new_families", [])
-    # Merge JEV hints without overriding stronger LLM moves.
-    if jev_hints.get("moves"):
+    # Merge Decisions hints without overriding stronger LLM moves.
+    if decision_hints.get("moves"):
         seen = {(m.get("rel"), m.get("dest_family")) for m in (plan.get("moves") or []) if isinstance(m, dict)}
-        for m in jev_hints["moves"]:
+        for m in decision_hints["moves"]:
             key = (m.get("rel"), m.get("dest_family"))
             if key not in seen:
                 plan.setdefault("moves", []).append(m)
                 seen.add(key)
-    if jev_hints.get("heals"):
-        plan["heals"] = list(dict.fromkeys([*(plan.get("heals") or []), *jev_hints["heals"]]))
+    if decision_hints.get("heals"):
+        plan["heals"] = list(dict.fromkeys([*(plan.get("heals") or []), *decision_hints["heals"]]))
     return plan
 
 

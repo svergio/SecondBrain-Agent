@@ -48,7 +48,7 @@ def test_wiki_write_pick_names_wiki_falls_back_to_pending(tmp_path: Path, monkey
             "backend": "test",
             "latency_sec": 0.01,
             "schema_ok": True,
-            "jev": {"decision": "pass", "reasons": [], "disabled": True},
+            "decisions": {"decision": "pass", "reasons": [], "disabled": True},
             "links": {},
         }
 

@@ -24,7 +24,7 @@ from .context_compress import (
     headroom_enabled,
     headroom_model_limit,
 )
-from .llm import extract_reasoning_text, finish_reason_of, make_chat_openai
+from .llm import extract_reasoning_text, finish_reason_of, make_chat_openai, reasoning_chat_template_kwargs
 from .skills import skills_catalog_block
 from .thinking import SequentialThinkingSession
 from .tools import build_tools, http_json, obsidian_request
@@ -52,6 +52,11 @@ DOOM_LOOP_LANDING_MSG = (
     "The same tool was called with identical arguments 3 times. "
     "Tools are disabled. Respond with text only summarizing gathered results "
     "and what remains unfinished. Do NOT retry the same tool call."
+)
+
+FANOUT_DEFERRED_MSG = (
+    "DEFERRED: more than {cap} tool calls in one turn; this call was not run. "
+    "Read the results you already have first, then re-request only what is still needed."
 )
 
 CONTINUE_AFTER_OUTPUT_LIMIT = (
@@ -215,10 +220,32 @@ class ToolBudgetMiddleware(AgentMiddleware):
 
     tools = ()
 
-    def __init__(self, *, max_tool_steps: int, counter: dict[str, int]) -> None:
+    def __init__(self, *, max_tool_steps: int, counter: dict[str, int], max_parallel_tools: int = 0) -> None:
         self.max_tool_steps = max(0, int(max_tool_steps))
+        self.max_parallel_tools = max(0, int(max_parallel_tools))
         self.counter = counter
         self._call_sigs: list[str] = []
+
+    def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        cap = self.max_parallel_tools
+        if cap <= 0:
+            return handler(request)
+        call = request.tool_call or {}
+        call_id = call.get("id")
+        state = request.state
+        msgs = state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
+        for m in reversed(list(msgs or [])):
+            if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
+                ids = [c.get("id") for c in m.tool_calls]
+                if call_id in ids and ids.index(call_id) >= cap:
+                    self.counter["deferred"] = int(self.counter.get("deferred") or 0) + 1
+                    return ToolMessage(
+                        content=FANOUT_DEFERRED_MSG.format(cap=cap),
+                        tool_call_id=call_id,
+                        name=call.get("name"),
+                    )
+                break
+        return handler(request)
 
     def note_tool_call(self, name: str, args: Any = None) -> bool:
         """Record a tool call; return True if doom-loop tripped (3 identical)."""
@@ -305,6 +332,28 @@ class ToolBudgetMiddleware(AgentMiddleware):
 
         # Keep tool schemas so provider KV-cache for system+tools prefix stays warm.
         return handler(request.override(messages=msgs, tool_choice="none"))
+
+
+class ReasoningMiddleware(AgentMiddleware):
+    """Apply the level the model picked via set_reasoning to each subsequent LLM call."""
+
+    tools = ()
+
+    def __init__(self, *, model: str, state: dict[str, str]) -> None:
+        self.model = model
+        self.state = state
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        level = self.state.get("level")
+        if not level:
+            return handler(request)
+        settings = dict(request.model_settings or {})
+        settings["extra_body"] = {"chat_template_kwargs": reasoning_chat_template_kwargs(self.model, level)}
+        return handler(request.override(model_settings=settings))
 
 
 def _default_system() -> str:
@@ -559,16 +608,24 @@ def run_agent_loop(
     max_written_notes: int = 1,
     required_headings: list[str] | tuple[str, ...] | None = None,
     timeout: float | None | object = _TIMEOUT_UNSET,
+    max_parallel_tools: int = 0,
+    read_max_chars: int = 0,
+    summarize_trigger_tokens: int = 0,
 ) -> dict[str, Any]:
     thinking_session = SequentialThinkingSession()
-    tool_step: dict[str, int] = {"n": 0, "doom_loop": 0}
+    tool_step: dict[str, int] = {"n": 0, "doom_loop": 0, "deferred": 0}
     chosen = (model or config.default_model()).strip()
     use_history = history_enabled() if enable_history is None else bool(enable_history)
     sid = (session_id or "").strip() or (default_session_id(agent_name, run_id) if use_history else "")
     want_delegate = _should_enable_delegate(chosen, enable_delegate) and broker is not None
     use_thinking = _resolve_thinking(agent_name, thinking)
-    budget_mw = ToolBudgetMiddleware(max_tool_steps=max_steps, counter=tool_step)
+    budget_mw = ToolBudgetMiddleware(
+        max_tool_steps=max_steps,
+        counter=tool_step,
+        max_parallel_tools=max_parallel_tools,
+    )
     target_note_s = (target_note or "").strip()
+    reasoning_state: dict[str, str] | None = {} if "set_reasoning" in (include_tools or ()) else None
 
     def on_tool(name: str) -> None:
         tool_step["n"] += 1
@@ -609,6 +666,11 @@ def run_agent_loop(
             "\n\n# Harness\n",
             "- Run independent tool calls in parallel when they do not depend on each other.\n",
         ]
+        if "set_reasoning" in tools_set:
+            harness_lines.append(
+                "- You control your own reasoning depth: call set_reasoning(level=off|low|medium|high) "
+                "before hard decisions (higher) or routine ones (lower); thinking costs time and slots.\n"
+            )
         if "todowrite" in tools_set or "todoread" in tools_set:
             harness_lines.append(
                 "- Use todowrite/todoread for multi-step plans; mark items in_progress and completed.\n"
@@ -698,6 +760,8 @@ def run_agent_loop(
         "target_note": target_note_s,
         "allowed_write_paths": allowed_write_paths,
         "max_written_notes": max_written_notes,
+        "read_max_chars": read_max_chars,
+        "reasoning_state": reasoning_state,
     }
     try:
         bt_params = inspect.signature(build_tools).parameters
@@ -714,8 +778,11 @@ def run_agent_loop(
             HeadroomCompressMiddleware(
                 model_name=chosen or config.decision_model(),
                 protect_recent=4,
+                summarize_trigger_tokens=summarize_trigger_tokens,
             )
         )
+    if reasoning_state is not None:
+        middleware.append(ReasoningMiddleware(model=chosen, state=reasoning_state))
     middleware.append(budget_mw)
 
     agent = create_agent(
@@ -795,6 +862,7 @@ def run_agent_loop(
         "session_id": sid or None,
         "max_tokens": dyn_max,
         "doom_loop": bool(tool_step.get("doom_loop")),
+        "deferred_tools": int(tool_step.get("deferred") or 0),
     }
 
 

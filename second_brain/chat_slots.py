@@ -1,7 +1,7 @@
 """Same-model chat parallelism vs exclusive model rotate.
 
 MainW llama-server can serve N concurrent /v1/chat/completions on one loaded model.
-Model swaps (rotate / JEV / inkling) stay exclusive and wait for active chat slots to drain.
+Model swaps (rotate / Decisions / inkling) stay exclusive and wait for active chat slots to drain.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ def chat_slot() -> Iterator[None]:
 def rotate_exclusive() -> Iterator[None]:
     """Block new chats, wait for in-flight chats to finish, then run rotate body.
 
-    Re-entrant: nested rotate (e.g. JEV batch wrapping rotate_to) keeps the barrier up.
+    Re-entrant: nested rotate (e.g. Decisions batch wrapping rotate_to) keeps the barrier up.
     """
     global _rotating, _rotate_depth
     with _cond:
