@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
@@ -49,7 +49,13 @@ def vault(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _synthesize(vault: Path, monkeypatch: pytest.MonkeyPatch, loop_answer: str, oneshot: str) -> dict[str, Any]:
+def _synthesize(
+    vault: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    loop_answer: str,
+    oneshot: str,
+    loop: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     from second_brain.pipelines import curation as cur
 
     oneshot_calls: list[str] = []
@@ -58,7 +64,9 @@ def _synthesize(vault: Path, monkeypatch: pytest.MonkeyPatch, loop_answer: str, 
         oneshot_calls.append(kwargs.get("phase") or "")
         return oneshot
 
-    monkeypatch.setattr(cur, "run_agent_loop", lambda task, **kw: {"ok": True, "answer": loop_answer, "steps": 6})
+    monkeypatch.setattr(
+        cur, "run_agent_loop", loop or (lambda task, **kw: {"ok": True, "answer": loop_answer, "steps": 6})
+    )
     monkeypatch.setattr(cur, "_oneshot_text", fake_oneshot)
     monkeypatch.setattr(cur, "repair_missing_sections", lambda vault, draft, *a, **k: draft)
     monkeypatch.setattr(cur, "tool_obsidian_put", lambda path, content: f"wrote http=204 path={path}")
@@ -122,3 +130,14 @@ def test_wiki_context_drops_nested_marker_and_paths() -> None:
     assert not snip.startswith("-")
     assert ".md`" not in snip
     assert "Agentic AI" in snip
+
+
+
+def test_new_note_written_by_agent_tool_is_used(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def loop(task: str, **kw: Any) -> dict[str, Any]:
+        (vault / "Homelab" / "Test.md").write_text(FULL_NOTE, encoding="utf-8")
+        return {"ok": True, "answer": "Заметка записана.", "steps": 2}
+
+    res = _synthesize(vault, monkeypatch, "", "", loop=loop)
+    assert res["_oneshot_calls"] == []
+    assert res["ok"] is True
