@@ -271,7 +271,7 @@ _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
     "curate_decide": 16,
     "curate_research": 30,
     "curate_stage": 32,
-    "curate_write": 3,
+    "curate_write": 6,
     "wiki_extract": 8,
     "wiki_write": 4,
     "thought_write": 4,

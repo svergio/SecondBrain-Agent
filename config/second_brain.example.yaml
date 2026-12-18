@@ -162,7 +162,7 @@ pipelines:
       - todoread
   curate_write:
     timeout_sec: 1800
-    max_steps: 3
+    max_steps: 6
     max_tokens: 24576
     tools:
       - sequentialthinking

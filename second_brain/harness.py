@@ -54,6 +54,16 @@ DOOM_LOOP_LANDING_MSG = (
     "and what remains unfinished. Do NOT retry the same tool call."
 )
 
+DELIVERABLE_LANDING_MSG = (
+    "CRITICAL - TOOLS DISABLED\n"
+    "The tool budget for this task is spent. Do NOT make tool calls.\n"
+    "Reply now with the final deliverable itself, built from the tool results above: {deliverable}\n"
+    "Do not summarize progress, do not list remaining tasks, do not ask to continue. "
+    "If some detail is missing, write the deliverable anyway with what you have."
+)
+
+_LANDING_MARKER = "CRITICAL - "
+
 FANOUT_DEFERRED_MSG = (
     "DEFERRED: more than {cap} tool calls in one turn; this call was not run. "
     "Read the results you already have first, then re-request only what is still needed."
@@ -220,10 +230,18 @@ class ToolBudgetMiddleware(AgentMiddleware):
 
     tools = ()
 
-    def __init__(self, *, max_tool_steps: int, counter: dict[str, int], max_parallel_tools: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        max_tool_steps: int,
+        counter: dict[str, int],
+        max_parallel_tools: int = 0,
+        deliverable: str = "",
+    ) -> None:
         self.max_tool_steps = max(0, int(max_tool_steps))
         self.max_parallel_tools = max(0, int(max_parallel_tools))
         self.counter = counter
+        self.deliverable = (deliverable or "").strip()
         self._call_sigs: list[str] = []
 
     def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
@@ -321,12 +339,14 @@ class ToolBudgetMiddleware(AgentMiddleware):
         if n < self.max_tool_steps and not doom:
             return handler(request)
 
-        landing = DOOM_LOOP_LANDING_MSG if doom else TOOL_BUDGET_LANDING_MSG
+        if self.deliverable:
+            landing = DELIVERABLE_LANDING_MSG.format(deliverable=self.deliverable)
+        else:
+            landing = DOOM_LOOP_LANDING_MSG if doom else TOOL_BUDGET_LANDING_MSG
         if not (
             msgs
             and isinstance(msgs[-1], HumanMessage)
-            and (TOOL_BUDGET_LANDING_MSG in str(getattr(msgs[-1], "content", "") or "")
-                 or DOOM_LOOP_LANDING_MSG in str(getattr(msgs[-1], "content", "") or ""))
+            and str(getattr(msgs[-1], "content", "") or "").startswith(_LANDING_MARKER)
         ):
             msgs = msgs + [HumanMessage(content=landing)]
 
@@ -583,6 +603,20 @@ def _continue_truncated_answer(
     return "".join(chunks), working
 
 
+def _landing_deliverable(
+    target_note: str,
+    required_headings: list[str] | tuple[str, ...] | None,
+    final_format: str,
+) -> str:
+    if final_format.strip():
+        return final_format.strip()
+    heads = [h.strip() for h in (required_headings or ()) if (h or "").strip()]
+    if not heads and not target_note:
+        return ""
+    what = f"the complete document for {target_note}" if target_note else "the complete document"
+    return what + (f" with every required section: {', '.join(heads)}" if heads else "")
+
+
 def run_agent_loop(
     task: str,
     model: str = "",
@@ -611,6 +645,7 @@ def run_agent_loop(
     max_parallel_tools: int = 0,
     read_max_chars: int = 0,
     summarize_trigger_tokens: int = 0,
+    final_format: str = "",
 ) -> dict[str, Any]:
     thinking_session = SequentialThinkingSession()
     tool_step: dict[str, int] = {"n": 0, "doom_loop": 0, "deferred": 0}
@@ -619,12 +654,13 @@ def run_agent_loop(
     sid = (session_id or "").strip() or (default_session_id(agent_name, run_id) if use_history else "")
     want_delegate = _should_enable_delegate(chosen, enable_delegate) and broker is not None
     use_thinking = _resolve_thinking(agent_name, thinking)
+    target_note_s = (target_note or "").strip()
     budget_mw = ToolBudgetMiddleware(
         max_tool_steps=max_steps,
         counter=tool_step,
         max_parallel_tools=max_parallel_tools,
+        deliverable=_landing_deliverable(target_note_s, required_headings, final_format),
     )
-    target_note_s = (target_note or "").strip()
     reasoning_state: dict[str, str] | None = {} if "set_reasoning" in (include_tools or ()) else None
 
     def on_tool(name: str) -> None:
