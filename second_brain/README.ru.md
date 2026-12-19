@@ -29,7 +29,10 @@ flowchart LR
 
 ## Ключевые решения
 
-- **Soft landing** — при исчерпании бюджета шагов: `tool_choice=none`, схемы tools **не снимаются** (KV-префикс system+tools переиспользуется). → [harness.md](docs/harness.md#soft-landing)
+- **Soft landing** — при исчерпании бюджета шагов: `tool_choice=none`, схемы tools **не снимаются** (KV-префикс system+tools переиспользуется). Агента с заданным результатом (заметка с обязательными секциями, формат ответа) просят выдать сам результат, а не отчёт о работе. → [harness.md](docs/harness.md#soft-landing)
+- **Гейт записи** — у заметки должны быть все обязательные секции с настоящим текстом и не должно быть статус-отчёта агента; только тогда удаляются её источники в Raw, каждый со снимком в `revisions`. Raw с ключами и паролями не удаляется и попадает в `needs-review.jsonl`. → [curation.md](docs/curation.md)
+- **Динамический бюджет слотов** — `chat_slots` по умолчанию 3, как llama-server `-np 3`. Параллельные вызовы на `decision` (Qwen) и на `tools` (Inkling) ещё делят `chat_slot_max_chars` (80k) и пул `--kv-unified` (85% от `headroom_model_limit`). Короткие шарды идут до этого потолка. Промпт на 60-100k символов идёт соло. Запрос, который ждёт бюджет, всё ещё может светиться на прокси как in-flight. → [model-broker.md](docs/model-broker.md#чат-слоты-и-динамический-бюджет)
+- **Сбои провайдера** — один повтор на 5xx и ошибку соединения в агентном цикле и oneshot-вызовах. Таймауты считаются по измеренным скоростям около 30 tok/s на prefill и 25 tok/s на decode. Slot watchdog снимает только зависший слот и не режет клиентский таймаут. Pipeline `timeout_sec` остаётся необязательным потолком. → [curation.md](docs/curation.md#сбои-провайдера)
 - **Doom-loop detection** — канонизированные `(tool, args)`; 3× подряд или A-B-A-B → ранняя остановка; пути страниц нормализуются, поэтому `Wiki/X.md`, `/Wiki/X` и `[[Wiki/X|X]]` считаются одним вызовом. → [harness.md](docs/harness.md#doom-loop)
 - **Hybrid RAG** — FTS5 + dense embeddings; default brute-force cosine, опционально spherical IVF (e-means) с fallback. → [architecture.md](docs/architecture.md) · `vault_rag*.py`
 - **Калькулятор токенов** — `max_tokens` на выходе считается по конфигу (`token_budget:` в YAML: options, weights, tiers, cap) и доступен модели тулом `token_budget_calc`.
@@ -65,7 +68,8 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 
 | Команда | Что делает | Бюджет (ориентир) | Роль |
 |---|---|---|---|
-| `curate-raw` | Raw triage → delete / merge / single note | decide 16×8k · stage 32×12k · write из калькулятора | decision → tools → decision |
+| `curate-raw` | Raw triage → delete / merge / single note | research 12 шагов на шард из 10 (300 с) · decide 4k · write 6 шагов, `max_tokens` из калькулятора | decisions → tools → decision |
+| `curate-repair` | вернуть источники заметок-скелетов в Raw, пометить заметки черновиками, откатить перезаписи Wiki | по умолчанию dry-run, `--apply` | — |
 | `wiki-*` | extract / write / link / audit | extract ~8 · write из калькулятора (от 12k) | decision (+ tools research) |
 | `thought-*` | deep evergreen notes | калькулятор + continuation | decision |
 | `orchestrate-hybrid` | фазовый планнер поверх пайплайнов | planner 24×4k | decision plan, tools execute |
@@ -93,17 +97,19 @@ Score считается из источников, символов, кода, 
 
 | Документ | Тема |
 |---|---|
-| [docs/harness.md](docs/harness.md) | Middleware, sessions, continuation |
+| [docs/harness.md](docs/harness.md) | Middleware, soft landing, стриминг, повторы, сессии |
+| [docs/curation.md](docs/curation.md) | Гейт записи `curate-raw`, удаление Raw, секреты, бюджет research, `curate-repair`, аудит прогона |
 | [docs/architecture.md](docs/architecture.md) | Слои, broker, пайплайны, RAG |
 | [docs/getting-started.md](docs/getting-started.md) | Первый запуск |
 | [docs/installation.md](docs/installation.md) | Установка |
 | [docs/configuration.md](docs/configuration.md) | `.env` / YAML |
 | [docs/vault-rag.md](docs/vault-rag.md) | Гибридный поиск: FTS5 + эмбеддинги, RRF, IVF, rerank |
-| [docs/model-broker.md](docs/model-broker.md) | Фазы, ротация моделей, chat slots, калькулятор токенов |
+| [docs/model-broker.md](docs/model-broker.md) | Фазы, ротация моделей, остановка, chat slots, калькулятор токенов |
 | [docs/skills.md](docs/skills.md) | Встроенные skills, allowlist, `list_skills` / `load_skill` |
 | [docs/wiki-navigation.md](docs/wiki-navigation.md) | `_HOME.md`, `wiki_toc`, `vault_links`, инкрементальное обновление |
 | [docs/paths.md](docs/paths.md) | Структура vault |
 | [docs/obsidian.md](docs/obsidian.md) | Разделы, bases, защита |
+| [CHANGELOG.md](CHANGELOG.md) | Изменения по версиям |
 | [SECURITY.md](SECURITY.md) | Security |
 | [LICENSE](LICENSE) | MIT |
 
@@ -111,7 +117,7 @@ Score считается из источников, символов, кода, 
 
 | Тема | Статус |
 |---|---|
-| CI pytest на ветке `test` | in progress |
+| CI pytest на ветке `test` | done |
 | Перевод `docs/` на английский | planned |
 
 ```
