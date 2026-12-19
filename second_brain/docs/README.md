@@ -6,6 +6,7 @@
 |---|---|
 | [getting-started.md](getting-started.md) | Первый запуск и частые команды CLI |
 | [installation.md](installation.md) | Python-зависимости, Obsidian REST, SearXNG |
+| [user-setup.md](user-setup.md) | Как перенести проект на свой vault, сервер и id моделей |
 | [configuration.md](configuration.md) | `.env` vs `config/second_brain.yaml`, профили провайдеров |
 | [architecture.md](architecture.md) | Пайплайны, ReAct-харнес, ToolMessage, ModelBroker, Headroom |
 | [harness.md](harness.md) | Цикл агента, middleware, soft landing, стриминг, повтор вызовов |

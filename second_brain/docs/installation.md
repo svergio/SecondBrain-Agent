@@ -37,7 +37,7 @@ cp .env.example .env
 cp config/second_brain.example.yaml config/second_brain.yaml
 ```
 
-В `.env` — URL провайдера, ключи, путь к vault. В YAML — id моделей и тулы. См. [configuration.md](configuration.md).
+В `.env` — URL провайдера, ключи, путь к vault. В YAML — id моделей и тулы. Пошагово: [user-setup.md](user-setup.md). Список ключей: [configuration.md](configuration.md).
 
 ## Obsidian Local REST API
 

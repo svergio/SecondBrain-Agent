@@ -51,7 +51,11 @@ pip install -r requirements.txt
 
 cp .env.example .env
 cp config/second_brain.example.yaml config/second_brain.yaml
+```
 
+Fill `.env` and the `models:` ids as described in [docs/user-setup.md](docs/user-setup.md). Then:
+
+```bash
 python scripts/second_brainctl.py status
 python scripts/second_brainctl.py curate-raw --max-files 10 --max-items 3
 python scripts/second_brainctl.py orchestrate-hybrid --once
@@ -102,7 +106,9 @@ Score = sources, characters, code, URLs and RAG hits weighted from `weights:`. T
 | [docs/architecture.md](docs/architecture.md) | Layers, broker, pipelines, RAG |
 | [docs/getting-started.md](docs/getting-started.md) | First run |
 | [docs/installation.md](docs/installation.md) | Installation |
+| [docs/user-setup.md](docs/user-setup.md) | Point the project at your vault, server, and model ids |
 | [docs/configuration.md](docs/configuration.md) | `.env` / YAML |
+| [AGENTS.md](AGENTS.md) | Notes for coding agents that change this repo |
 | [docs/vault-rag.md](docs/vault-rag.md) | Hybrid search: FTS5 + embeddings, RRF, IVF, rerank |
 | [docs/model-broker.md](docs/model-broker.md) | Phases, model rotation, stop handling, chat slots, token calculator |
 | [docs/skills.md](docs/skills.md) | Bundled skills, allowlist, `list_skills` / `load_skill` |

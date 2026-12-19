@@ -37,7 +37,7 @@ python scripts/second_brainctl.py curate-raw --max-files 10 --max-items 3
 python scripts/second_brainctl.py orchestrate-hybrid --once
 ```
 
-Подробнее про провайдеров и разделение `.env` / YAML — [configuration.md](configuration.md).
+Как сменить vault, сервер и id моделей: [user-setup.md](user-setup.md). Список ключей: [configuration.md](configuration.md).
 
 ## Частые команды
 
