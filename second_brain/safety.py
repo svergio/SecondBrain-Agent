@@ -59,7 +59,7 @@ def flag_needs_review(vault: Path, rel: str, *, reason: str, hits: list[str]) ->
     }
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-    logging.warning("kept %s for review: %s (%s)", rel, reason, ", ".join(labels))
+    logging.warning("kept %s for review: %s (%s hit kinds)", rel, reason, len(labels))
 
 
 def raw_delete_blocked(vault: Path, rel: str) -> bool:
