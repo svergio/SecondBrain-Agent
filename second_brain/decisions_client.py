@@ -1,6 +1,7 @@
-"""Local OpenJev-2 client via llama-swap /v1/chat/completions (letter protocol).
+"""Decision-model classifier via llama-swap /v1/systemone (Nemotron Decision et al.).
 
-Legacy TypeSafe /v1/systemone remains available as JEV_MODE=systemone.
+Default: DECISIONS_MODE=systemone against local llama-swap.
+Legacy letter protocol: DECISIONS_MODE=chat_completions (retired letter-protocol path).
 """
 
 from __future__ import annotations
@@ -16,12 +17,21 @@ from typing import Any, Callable, Iterator
 
 log = logging.getLogger(__name__)
 
+
+def _env_first(*names: str, default: str = "") -> str:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is not None and str(raw).strip() != "":
+            return str(raw).strip()
+    return default
+
+
 _allow_swap_depth = 0
 
 
 @contextmanager
 def allowing_vram_swap() -> Iterator[None]:
-    """Enable ask_many mid-batch after ModelBroker rotated to openjev."""
+    """Enable ask_many mid-batch after ModelBroker rotated to the decision slot."""
     global _allow_swap_depth
     _allow_swap_depth += 1
     try:
@@ -40,8 +50,8 @@ NOUL_LETTER_VALUES = {
 }
 
 
-def jev_enabled() -> bool:
-    env_raw = os.environ.get("JEV_ENABLED", "").strip().lower()
+def decisions_enabled() -> bool:
+    env_raw = _env_first("DECISIONS_ENABLED", "JEV_ENABLED", default="").strip().lower()
     if env_raw in {"1", "true", "yes", "on"}:
         return True
     if env_raw in {"0", "false", "no", "off"}:
@@ -49,7 +59,7 @@ def jev_enabled() -> bool:
     try:
         from . import config
 
-        val = config.yaml_get("jev", "enabled", default=True)
+        val = config._yaml_decisions_get( "enabled", default=True)
         if isinstance(val, bool):
             return val
         return str(val).strip().lower() in {"1", "true", "yes", "on"}
@@ -57,27 +67,31 @@ def jev_enabled() -> bool:
         return True
 
 
-def jev_mode() -> str:
-    raw = (os.environ.get("JEV_MODE") or "").strip().lower()
+def decisions_mode() -> str:
+    raw = (_env_first("DECISIONS_MODE", "JEV_MODE", default="")).strip().lower()
     if raw in {"systemone", "chat", "chat_completions"}:
         return "systemone" if raw == "systemone" else "chat_completions"
     try:
         from . import config
 
-        val = str(config.yaml_get("jev", "mode", default="chat_completions") or "chat_completions").strip().lower()
-        if val == "systemone":
-            return "systemone"
+        val = str(config._yaml_decisions_get( "mode", default="systemone") or "systemone").strip().lower()
+        if val in {"chat", "chat_completions"}:
+            return "chat_completions"
+        return "systemone"
     except Exception:  # noqa: BLE001
         pass
-    return "chat_completions"
+    return "systemone"
 
 
 def _api_key() -> str:
-    key = (
-        os.environ.get("TYPESAFE_API_KEY")
-        or os.environ.get("AI_GATEWAY_API_KEY")
-        or os.environ.get("JEV_API_KEY")
-        or ""
+    key = _env_first(
+        "DECISIONS_API_KEY",
+        "JEV_API_KEY",
+        "LLM_API_KEY",
+        "OMLX_API_KEY",
+        "TYPESAFE_API_KEY",
+        "AI_GATEWAY_API_KEY",
+        default="",
     ).strip()
     if key:
         return key
@@ -89,13 +103,19 @@ def _api_key() -> str:
         return ""
 
 
-def _base_url_systemone() -> str:
-    return (os.environ.get("JEV_BASE_URL") or "https://api.typesafe.ai/v1/systemone").strip().rstrip("/")
-
-
-def _chat_base_url() -> str:
-    override = (os.environ.get("JEV_CHAT_BASE_URL") or os.environ.get("JEV_BASE_URL") or "").strip().rstrip("/")
-    if override and not override.endswith("/systemone"):
+def _v1_base() -> str:
+    override = (_env_first("DECISIONS_CHAT_BASE_URL", "JEV_CHAT_BASE_URL", default="")).strip().rstrip("/")
+    if not override:
+        raw = (_env_first("DECISIONS_BASE_URL", "JEV_BASE_URL", default="")).strip().rstrip("/")
+        if raw.endswith("/systemone"):
+            override = raw[: -len("/systemone")].rstrip("/")
+        elif raw.endswith("/chat/completions"):
+            override = raw[: -len("/chat/completions")].rstrip("/")
+        elif raw.endswith("/v1"):
+            override = raw
+        elif raw and "typesafe.ai" not in raw.lower():
+            override = raw
+    if override:
         if override.endswith("/v1"):
             return override
         if override.endswith("/chat/completions"):
@@ -105,22 +125,39 @@ def _chat_base_url() -> str:
         from . import config
 
         base = (config.api_base() or "").strip().rstrip("/")
-        return base
+        return base or "http://127.0.0.1:9292/v1"
     except Exception:  # noqa: BLE001
         return "http://127.0.0.1:9292/v1"
+
+
+def _base_url_systemone() -> str:
+    raw = (_env_first("DECISIONS_BASE_URL", "JEV_BASE_URL", default="")).strip().rstrip("/")
+    if raw.endswith("/systemone"):
+        return raw
+    if raw and "typesafe.ai" in raw.lower():
+        return raw
+    if raw.endswith("/v1"):
+        return f"{raw}/systemone"
+    if raw and not raw.endswith("/chat/completions"):
+        return f"{raw.rstrip('/')}/systemone" if not raw.endswith("/systemone") else raw
+    return f"{_v1_base().rstrip('/')}/systemone"
+
+
+def _chat_base_url() -> str:
+    return _v1_base()
 
 
 def _model() -> str:
     try:
         from . import config
 
-        return config.jev_model()
+        return config.decisions_model()
     except Exception:  # noqa: BLE001
-        return (os.environ.get("JEV_MODEL") or "jev").strip() or "jev"
+        return _env_first("DECISIONS_MODEL", "JEV_MODEL", default="nemotron-decision") or "nemotron-decision"
 
 
 def _max_tokens() -> int:
-    raw = os.environ.get("JEV_MAX_TOKENS", "").strip()
+    raw = _env_first("DECISIONS_MAX_TOKENS", "JEV_MAX_TOKENS", default="")
     if raw:
         try:
             return max(1, min(16, int(raw)))
@@ -129,14 +166,14 @@ def _max_tokens() -> int:
     try:
         from . import config
 
-        val = config.yaml_get("jev", "max_tokens", default=4)
+        val = config._yaml_decisions_get( "max_tokens", default=4)
         return max(1, min(16, int(val or 4)))
     except Exception:  # noqa: BLE001
         return 4
 
 
 def _timeout_sec() -> int:
-    raw = os.environ.get("JEV_TIMEOUT_SEC", "").strip()
+    raw = _env_first("DECISIONS_TIMEOUT_SEC", "JEV_TIMEOUT_SEC", default="")
     if raw:
         try:
             return max(5, int(raw))
@@ -145,14 +182,14 @@ def _timeout_sec() -> int:
     try:
         from . import config
 
-        val = config.yaml_get("jev", "timeout_sec", default=180)
+        val = config._yaml_decisions_get( "timeout_sec", default=180)
         return max(5, int(val or 180))
     except Exception:  # noqa: BLE001
         return 180
 
 
 def _post_retries() -> int:
-    raw = os.environ.get("JEV_POST_RETRIES", "").strip()
+    raw = _env_first("DECISIONS_POST_RETRIES", "JEV_POST_RETRIES", default="")
     if raw:
         try:
             return max(1, min(6, int(raw)))
@@ -161,7 +198,7 @@ def _post_retries() -> int:
     try:
         from . import config
 
-        val = config.yaml_get("jev", "post_retries", default=3)
+        val = config._yaml_decisions_get( "post_retries", default=3)
         return max(1, min(6, int(val or 3)))
     except Exception:  # noqa: BLE001
         return 3
@@ -300,6 +337,14 @@ def _request_headers(base: str, extra: dict[str, str] | None = None) -> dict[str
     return hdrs
 
 
+def usage_tokens(usage: dict[str, Any]) -> tuple[int, int, int]:
+    # Some llama-server builds report completion_tokens=0 while total_tokens is right.
+    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    total = int(usage.get("total_tokens") or 0) or prompt + completion
+    return prompt, completion or max(0, total - prompt), total
+
+
 def _post_json(url: str, payload: dict[str, Any], *, timeout: int, headers: dict[str, str] | None = None) -> dict[str, Any]:
     import time
 
@@ -316,7 +361,7 @@ def _post_json(url: str, payload: dict[str, Any], *, timeout: int, headers: dict
                 out = json.loads(resp.read().decode("utf-8"))
                 wall_ms = (time.monotonic() - t0) * 1000
                 log.info(
-                    "[jev] POST ok attempt=%s/%s wall_ms=%.0f timeout=%s model=%s",
+                    "[decisions] POST ok attempt=%s/%s wall_ms=%.0f timeout=%s model=%s",
                     attempt + 1,
                     attempts,
                     wall_ms,
@@ -326,35 +371,34 @@ def _post_json(url: str, payload: dict[str, Any], *, timeout: int, headers: dict
                 try:
                     usage = out.get("usage") if isinstance(out, dict) else None
                     if isinstance(usage, dict):
+                        prompt_tokens, completion_tokens, total_tokens = usage_tokens(usage)
                         from .llm_usage import record_usage_row
                         from .mainw_forensics import snapshot_call_context
 
                         snap = snapshot_call_context()
                         record_usage_row(
-                            model=str((payload.get("model") if isinstance(payload, dict) else "") or "openjev-2"),
-                            phase=str(snap.get("phase") or "jev"),
-                            command=str(snap.get("command") or "jev"),
-                            prompt_tokens=int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
-                            completion_tokens=int(
-                                usage.get("completion_tokens") or usage.get("output_tokens") or 0
-                            ),
-                            total_tokens=int(usage.get("total_tokens") or 0),
+                            model=str((payload.get("model") if isinstance(payload, dict) else "") or "nemotron-decision"),
+                            phase=str(snap.get("phase") or "decisions"),
+                            command=str(snap.get("command") or "decisions"),
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            total_tokens=total_tokens,
                             wall_ms=int(wall_ms),
-                            extra={"source": "jev"},
+                            extra={"source": "decisions"},
                         )
                 except Exception:  # noqa: BLE001
                     pass
                 return out
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:800]
-            raise RuntimeError(f"Jev HTTP {exc.code}: {detail or exc.reason}") from exc
+            raise RuntimeError(f"Decisions HTTP {exc.code}: {detail or exc.reason}") from exc
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             msg = str(exc).lower()
             sslish = "ssl" in msg or "eof" in msg or "timed out" in msg or "connection" in msg
             if attempt + 1 < attempts and sslish:
                 log.warning(
-                    "Jev POST retry after transport error attempt=%s/%s wall_ms=%.0f: %s",
+                    "Decisions POST retry after transport error attempt=%s/%s wall_ms=%.0f: %s",
                     attempt + 1,
                     attempts,
                     (time.monotonic() - t0) * 1000,
@@ -363,7 +407,7 @@ def _post_json(url: str, payload: dict[str, Any], *, timeout: int, headers: dict
                 time.sleep(min(8.0, 1.5 * (attempt + 1)))
                 continue
             raise
-    raise RuntimeError(f"Jev POST failed: {last_exc}")
+    raise RuntimeError(f"Decisions POST failed: {last_exc}")
 
 
 def _extract_chat_text(resp: dict[str, Any]) -> str:
@@ -415,7 +459,7 @@ def _ask_one_chat(
             {
                 "role": "system",
                 "content": (
-                    "You are OpenJev, a precise classifier. "
+                    "You are Decisions, a precise classifier. "
                     "Read STATE carefully. Answer each question with a single letter only."
                 ),
             },
@@ -442,18 +486,18 @@ def _ask_via_chat_completions(
     allow_swap: bool = False,
 ) -> dict[str, Any]:
     model = _model()
-    # Inline ask never cold-loads openjev (empty VRAM during plan would steal the slot).
-    # Exclusive batches use allowing_vram_swap() after ModelBroker.rotate_to(openjev).
-    if not allow_swap and not jev_can_run_without_thrash(allow_if_unloaded=False):
+    # Inline ask never cold-loads the decision slot (would steal VRAM mid plan/tools).
+    # Exclusive batches use allowing_vram_swap() after ModelBroker.rotate_to(decision).
+    if not allow_swap and not decisions_can_run_without_thrash(allow_if_unloaded=False):
         log.warning(
-            "Jev chat skipped (not ready): openjev not in VRAM — use broker.run_jev_batch "
+            "Decision chat skipped (not ready): slot not in VRAM — use broker.run_decisions_batch "
             "(refuses cold-start during plan/inkling)"
         )
         return {
             "answers": {},
             "model": model,
             "mode": "chat_completions",
-            "skipped": "jev_not_ready",
+            "skipped": "decisions_not_ready",
         }
     answers: dict[str, Any] = {}
     # Keep STATE text identical across questions so llama.cpp can reuse KV prefix.
@@ -470,7 +514,7 @@ def _ask_via_chat_completions(
                 timeout=timeout,
             )
         except Exception as exc:  # noqa: BLE001
-            log.warning("Jev chat question %s failed: %s", qid, exc)
+            log.warning("Decisions chat question %s failed: %s", qid, exc)
             answers[str(qid)] = {"error": str(exc)}
     return {"answers": answers, "model": model, "mode": "chat_completions"}
 
@@ -482,30 +526,44 @@ def system_one(
     timeout: int | None = None,
     allow_swap: bool = False,
 ) -> dict[str, Any]:
-    """Ask JEV. Default: local chat_completions letter protocol. Optional: systemone."""
-    if not jev_enabled():
+    """Ask decision model. Default: local /v1/systemone. Legacy: chat_completions letters."""
+    if not decisions_enabled():
         return {"disabled": True, "answers": {}, "model": _model()}
     to = int(timeout) if timeout is not None else _timeout_sec()
-    mode = jev_mode()
+    mode = decisions_mode()
     if mode == "chat_completions":
         return _ask_via_chat_completions(state, questions, timeout=to, allow_swap=allow_swap)
 
-    key = _api_key()
-    if not key:
-        log.warning("JEV systemone mode but no API key — treating as disabled")
-        return {"disabled": True, "answers": {}, "model": _model(), "warning": "missing_api_key"}
+    model = _model()
+    if not allow_swap and not decisions_can_run_without_thrash(allow_if_unloaded=False):
+        log.warning(
+            "Decision systemone skipped (not ready): %s not in VRAM — use broker.run_decisions_batch",
+            model,
+        )
+        return {
+            "answers": {},
+            "model": model,
+            "mode": "systemone",
+            "skipped": "decisions_not_ready",
+        }
 
-    payload = {"model": _model(), "state": state, "questions": questions}
-    return _post_json(
-        _base_url_systemone(),
-        payload,
-        timeout=to,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-    )
+    key = _api_key()
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    else:
+        log.warning("Decision systemone: no API key set — posting without Authorization")
+
+    payload = {"model": model, "state": state, "questions": questions}
+    out = _post_json(_base_url_systemone(), payload, timeout=to, headers=headers)
+    if isinstance(out, dict) and "mode" not in out:
+        out = dict(out)
+        out["mode"] = "systemone"
+        out.setdefault("model", model)
+    return out
 
 
 def choice(state: str, question_id: str, instructions: str, criteria: dict[str, str]) -> dict[str, Any]:
@@ -562,10 +620,10 @@ def ask_many(
     *,
     allow_swap: bool = False,
 ) -> dict[str, Any]:
-    """Batch multiple questions (shared STATE prefix for KV reuse).
+    """Batch multiple questions (systemone: one POST; letter path: shared STATE).
 
-    Default refuses mid-phase VRAM thrash (inkling/qwen loaded). Pass allow_swap=True
-    or use allowing_vram_swap() after ModelBroker.rotate_to(openjev) / run_jev_batch.
+    Default refuses mid-phase VRAM thrash (tools/decision loaded). Pass allow_swap=True
+    or use allowing_vram_swap() after ModelBroker.rotate_to(decision) / run_decisions_batch.
     """
     return system_one(
         state,
@@ -574,15 +632,15 @@ def ask_many(
     )
 
 
-def jev_can_run_without_thrash(*, allow_if_unloaded: bool = False) -> bool:
-    """True if calling JEV now will not unload another heavy model from VRAM."""
-    if not jev_enabled():
+def decisions_can_run_without_thrash(*, allow_if_unloaded: bool = False) -> bool:
+    """True if calling the decision slot now will not unload another heavy model."""
+    if not decisions_enabled():
         return False
     try:
         from . import config
         from .omlx_models import model_is_ready
 
-        mid = config.jev_model()
+        mid = config.decisions_model()
         status = model_is_ready(mid)
         if status.get("ok") and status.get("ready"):
             return True
@@ -595,7 +653,7 @@ def jev_can_run_without_thrash(*, allow_if_unloaded: bool = False) -> bool:
 
 
 def run_with_optional_broker(fn: Callable[[], Any], *, broker: Any | None = None, force_phase: bool = False) -> Any:
-    """Run fn immediately if JEV already loaded; else rotate via broker when provided."""
-    if broker is not None and (force_phase or not jev_can_run_without_thrash(allow_if_unloaded=True)):
-        return broker.run_jev_batch(fn)
+    """Run fn immediately if Decisions already loaded; else rotate via broker when provided."""
+    if broker is not None and (force_phase or not decisions_can_run_without_thrash(allow_if_unloaded=True)):
+        return broker.run_decisions_batch(fn)
     return fn()

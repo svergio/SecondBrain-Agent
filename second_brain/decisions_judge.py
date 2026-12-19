@@ -1,11 +1,11 @@
-"""Our Jev-based quality gate for second_brain drafts (not a third-party product)."""
+"""Our Decisions-based quality gate for second_brain drafts (not a third-party product)."""
 
 from __future__ import annotations
 
 import logging
 from typing import Any
 
-from . import jev_client
+from . import decisions_client
 from .wiki_schema import required_headings
 
 log = logging.getLogger(__name__)
@@ -41,7 +41,7 @@ def judge_wiki_draft(
         f"WEB_SNIPPETS:\n{(web_snippets or 'none')[:2500]}"
     )
 
-    if not jev_client.jev_enabled():
+    if not decisions_client.decisions_enabled():
         return {
             "decision": "pass",
             "reasons": ["jev_disabled"],
@@ -93,9 +93,9 @@ def judge_wiki_draft(
     }
 
     try:
-        resp = jev_client.ask_many(state, questions)
+        resp = decisions_client.ask_many(state, questions)
     except Exception as exc:  # noqa: BLE001
-        log.warning("Jev judge call failed, falling back to pass+local schema: %s", exc)
+        log.warning("Decisions judge call failed, falling back to pass+local schema: %s", exc)
         return {
             "decision": "pass",
             "reasons": [f"jev_error:{exc}"],
@@ -153,7 +153,7 @@ def judge_wiki_draft(
 
 
 def judge_intake_route(*, family: str, summary: str, title: str) -> dict[str, Any]:
-    if not jev_client.jev_enabled():
+    if not decisions_client.decisions_enabled():
         return {"decision": "pass", "disabled": True, "suggested_family": family}
 
     from . import config
@@ -180,7 +180,7 @@ def judge_intake_route(*, family: str, summary: str, title: str) -> dict[str, An
         },
     }
     try:
-        resp = jev_client.ask_many(state, questions)
+        resp = decisions_client.ask_many(state, questions)
     except Exception as exc:  # noqa: BLE001
         return {"decision": "pass", "disabled": False, "error": str(exc), "suggested_family": family}
     if resp.get("disabled"):

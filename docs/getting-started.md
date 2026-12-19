@@ -37,7 +37,7 @@ python scripts/second_brainctl.py curate-raw --max-files 10 --max-items 3
 python scripts/second_brainctl.py orchestrate-hybrid --once
 ```
 
-Подробнее про провайдеров и разделение `.env` / YAML — [configuration.md](configuration.md).
+Как сменить vault, сервер и id моделей: [user-setup.md](user-setup.md). Список ключей: [configuration.md](configuration.md).
 
 ## Частые команды
 
@@ -46,7 +46,8 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 | `status` / `monitor` | Локи, очереди, зонд LLM-endpoint |
 | `incoming-convert` | PDF/DOCX → markdown в Raw |
 | `audio-ingest` / `audio-loop` | Аудио из `Raw/incoming/` → STT → `Raw/inbox/` |
-| `curate-raw` | Decide + синтез заметок тематических разделов |
+| `curate-raw` | Pre-triage, research, decide и синтез заметок тематических разделов ([curation.md](curation.md)) |
+| `curate-repair [--apply] [--revert-revisions PREFIX]` | Вернуть источники заметок-скелетов в Raw, пометить заметки черновиками, откатить перезаписи Wiki |
 | `vlm-ingest --path …` | Скриншот / картинка → Raw inbox |
 | `thought-batch` / `thought-write` | Глубокие заметки из Raw |
 | `wiki-search` / `wiki-write` / `wiki-link` / `wiki-audit` | Wiki-пайплайн |
@@ -59,6 +60,8 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 
 Переопределение корня vault: `--vault-root /path`. Где поддерживается — `--dry-run`.
 
+Проверка прогона curate-raw: `python scripts/audit_curation_run.py --vault "$SECOND_BRAIN_VAULT" --since <UTC-время старта> [--log <лог прогона>]` — см. [curation.md](curation.md#метрики).
+
 ## Как устроен агентный ответ
 
-Команды с ReAct-циклом (`curate-raw` decide, wiki/thought, query) вызывают тулы, кладут `ToolMessage` обратно в контекст и после `max_steps` мягко приземляют модель в финальный ответ без новых `tool_calls`. Бюджеты шагов и списки тулов настраиваются в `config/second_brain.yaml`. Подробнее — [architecture.md](architecture.md).
+Команды с ReAct-циклом (`curate-raw` decide, wiki/thought, query) вызывают тулы, кладут `ToolMessage` обратно в контекст и после `max_steps` мягко приземляют модель в финальный ответ без новых `tool_calls`. Агенту с заданным результатом (заметка, формат ответа) landing требует сам результат. Бюджеты шагов и списки тулов настраиваются в `config/second_brain.yaml`. Подробнее — [architecture.md](architecture.md).

@@ -204,6 +204,7 @@ _SUMMARIZE_SYSTEM = (
     "Output a dense bullet summary in the same language as the transcript. "
     "Keep: goals, decisions, tool findings, file/note paths, errors, open TODOs. "
     "Drop: raw dumps, repeated searches, boilerplate. "
+    "If the transcript starts with an earlier [Context summary], fold it into the new summary. "
     "No preamble. Max ~40 bullets."
 )
 
@@ -245,6 +246,16 @@ def _format_openai_msg_for_summary(m: dict[str, Any], *, max_chars: int = 1200) 
     return " | ".join(bits)
 
 
+def _truncate_msg_content(m: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    c = m.get("content")
+    if not isinstance(c, str) or len(c) <= max_chars:
+        return m
+    half = max(200, max_chars // 2)
+    out = dict(m)
+    out["content"] = c[:half] + f"\n...[{len(c) - 2 * half} chars trimmed by context compaction]...\n" + c[-half:]
+    return out
+
+
 def summarize_openai_prefix(
     messages: list[dict[str, Any]],
     *,
@@ -252,6 +263,7 @@ def summarize_openai_prefix(
     model_limit: int | None = None,
     summarize_model: str = "",
     force: bool = False,
+    trigger_tokens: int = 0,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Replace old turns with one summary message when context pressure is high.
 
@@ -266,7 +278,9 @@ def summarize_openai_prefix(
         return messages, False
 
     limit = int(model_limit if model_limit is not None else headroom_model_limit())
-    ratio = config.context_summarize_ratio_default()
+    trigger = config.context_summarize_trigger_tokens(limit)
+    if trigger_tokens > 0:
+        trigger = min(trigger, int(trigger_tokens))
     protect = max(
         2,
         int(
@@ -276,33 +290,51 @@ def summarize_openai_prefix(
         ),
     )
     tokens = _estimate_tokens(messages)
-    if not force and tokens < int(limit * ratio):
+    if not force and tokens < trigger:
         return messages, False
     if len(messages) <= protect + 1:
         return messages, False
 
-    cutoff = max(0, len(messages) - protect)
+    max_tok = config.context_summarize_max_tokens_default()
+    target = config.context_summarize_target_tokens()
+    first = messages[0] if isinstance(messages[0], dict) else {}
+    head: dict[str, Any] | None = None
+    if first.get("role") == "user" and CONTEXT_SUMMARY_MARKER not in str(first.get("content") or ""):
+        head = _truncate_msg_content(first, 12_000)
+    body_start = 1 if head is not None else 0
+    fixed_tok = max_tok + (_estimate_tokens([head]) if head is not None else 0)
+    recent_budget = max(2_000, target - fixed_tok)
+
+    cutoff = max(body_start, len(messages) - protect)
+    acc = 0
+    budget_cut = len(messages)
+    for i in range(len(messages) - 1, body_start - 1, -1):
+        acc += _estimate_tokens([messages[i]])
+        if acc > recent_budget and len(messages) - i > 2:
+            break
+        budget_cut = i
+    cutoff = max(cutoff, budget_cut)
     cutoff = _align_openai_turn_boundary(messages, cutoff)
     if cutoff >= len(messages):
+        cutoff = _align_openai_turn_boundary(messages, max(body_start, len(messages) - 2))
+    if cutoff >= len(messages) or cutoff <= body_start:
         return messages, False
-    old = messages[:cutoff]
+    old = messages[body_start:cutoff]
     recent = messages[cutoff:]
     if len(old) < 2:
         return messages, False
+    per_msg_chars = max(400, (recent_budget * 4) // max(1, len(recent)))
+    recent = [_truncate_msg_content(m, per_msg_chars) if isinstance(m, dict) else m for m in recent]
 
-    # Cap transcript fed to summarizer (~24k chars).
+    # Spread the summarizer input budget over ALL old turns so late turns are not dropped.
     lines: list[str] = []
-    budget = 24_000
-    used = 0
+    budget = 60_000
+    msg_cap = max(300, min(1500, budget // max(1, len(old))))
     for m in old:
         if not isinstance(m, dict):
             continue
-        line = _format_openai_msg_for_summary(m)
-        if used + len(line) > budget:
-            lines.append("...[earlier turns truncated for summarizer]...")
-            break
-        lines.append(line)
-        used += len(line) + 1
+        is_prev_summary = CONTEXT_SUMMARY_MARKER in str(m.get("content") or "")
+        lines.append(_format_openai_msg_for_summary(m, max_chars=6000 if is_prev_summary else msg_cap))
     transcript = "\n".join(lines).strip()
     if len(transcript) < 400:
         return messages, False
@@ -311,7 +343,6 @@ def summarize_openai_prefix(
     if not mid:
         return messages, False
 
-    max_tok = config.context_summarize_max_tokens_default()
     try:
         from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -322,7 +353,8 @@ def summarize_openai_prefix(
             thinking=False,
             temperature=0.1,
             max_tokens=max_tok,
-            timeout=min(180, config.provider_timeout_sec()),
+            # ~17k-token transcript at ~110 tok/s prefill plus 1.5k output at ~14 tok/s exceeds 180s.
+            timeout=min(600, config.provider_timeout_sec()),
             max_retries=0,
         )
         resp = llm.invoke(
@@ -350,12 +382,13 @@ def summarize_openai_prefix(
         f"Compressed {len(old)} earlier messages (~{tokens} tok est.) for context room.\n\n"
         f"{summary}"
     )
-    out = [{"role": "user", "content": body}, *recent]
+    out = [*([head] if head is not None else []), {"role": "user", "content": body}, *recent]
     log.info(
-        "[context-summarize] old=%s recent=%s est_tok=%s -> summary_chars=%s model=%s",
+        "[context-summarize] old=%s recent=%s est_tok=%s -> after_tok=%s summary_chars=%s model=%s",
         len(old),
         len(recent),
         tokens,
+        _estimate_tokens(out),
         len(summary),
         mid,
     )
@@ -382,6 +415,7 @@ def compress_openai_messages(
     model_limit: int | None = None,
     protect_recent: int = 4,
     mode: str | None = None,
+    summarize_trigger_tokens: int = 0,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """In-process headroom compress. Returns (messages, tokens_before, tokens_after)."""
     _ensure_offline()
@@ -416,16 +450,20 @@ def compress_openai_messages(
         # KV-safe: drop oldest atomic turn groups (never orphan ToolMessages).
         target = max(char_budget, 1)
         dropped = 0
-        while len(out) > protect:
-            chars = sum(len(str(m.get("content") or "")) for m in out if isinstance(m, dict))
+        # The root task message carries the answer format; dropping it also busts the KV prefix.
+        root = out[:1] if out and isinstance(out[0], dict) and out[0].get("role") == "user" else []
+        rest = out[len(root):]
+        while len(rest) > protect:
+            chars = sum(len(str(m.get("content") or "")) for m in root + rest if isinstance(m, dict))
             if chars <= target:
                 break
-            max_drop = len(out) - protect
-            drop_n = _first_openai_turn_group_size(out, max_n=max_drop)
+            max_drop = len(rest) - protect
+            drop_n = _first_openai_turn_group_size(rest, max_n=max_drop)
             if drop_n <= 0:
                 break
-            out = out[drop_n:]
+            rest = rest[drop_n:]
             dropped += drop_n
+        out = root + rest
         if dropped:
             log.info("[headroom] drop-from-head dropped=%s keep=%s", dropped, len(out))
             after = max(1, after - max(1, (before_chars - target) // 4)) if after > 0 else after
@@ -455,17 +493,20 @@ def compress_openai_messages(
     try:
         from . import config as _cfg
 
-        ratio = _cfg.context_summarize_ratio_default()
+        trigger = _cfg.context_summarize_trigger_tokens(limit)
         sum_protect = max(protect, _cfg.context_summarize_protect_default())
     except Exception:  # noqa: BLE001
-        ratio = 0.85
+        trigger = int(limit * 0.80)
         sum_protect = max(protect, 6)
-    if pressure_tok >= int(limit * ratio):
+    if summarize_trigger_tokens > 0:
+        trigger = min(trigger, int(summarize_trigger_tokens))
+    if pressure_tok >= trigger:
         summarized, did = summarize_openai_prefix(
             out,
             protect_recent=sum_protect,
             model_limit=limit,
-            summarize_model=mid if "inkling" not in mid.casefold() else "",
+            summarize_model=model,
+            trigger_tokens=summarize_trigger_tokens,
         )
         if did:
             out = summarized
@@ -480,6 +521,7 @@ def compress_lc_messages(
     model: str = "",
     model_limit: int | None = None,
     protect_recent: int = 4,
+    summarize_trigger_tokens: int = 0,
 ) -> tuple[list[Any], int, int]:
     openai_msgs = convert_to_openai_messages(messages)
     comp_oa, before, after = compress_openai_messages(
@@ -487,6 +529,7 @@ def compress_lc_messages(
         model=model,
         model_limit=model_limit,
         protect_recent=protect_recent,
+        summarize_trigger_tokens=summarize_trigger_tokens,
     )
     lc_msgs = convert_to_messages(comp_oa)
     cleaned: list[Any] = []
@@ -510,8 +553,10 @@ class HeadroomCompressMiddleware(AgentMiddleware):
         protect_recent: int = 4,
         enabled: bool | None = None,
         min_messages: int = 4,
+        summarize_trigger_tokens: int = 0,
     ) -> None:
         self.model_name = model_name
+        self.summarize_trigger_tokens = max(0, int(summarize_trigger_tokens))
         self.model_limit = model_limit if model_limit is not None else headroom_model_limit()
         self.protect_recent = protect_recent
         self.enabled = headroom_enabled() if enabled is None else enabled
@@ -524,12 +569,18 @@ class HeadroomCompressMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse:
+        from .chat_slots import available_context_tokens, update_current_slot
+
         msgs = list(request.messages or [])
         if len(msgs) >= self.min_messages:
             try:
                 msgs = gc_turn_messages(msgs, protect_recent=self.protect_recent)
             except Exception as exc:  # noqa: BLE001
                 log.warning("[gc-turn] skipped: %s", exc)
+        req_max = int((request.model_settings or {}).get("max_tokens") or 8192)
+        msg_chars = sum(len(str(getattr(m, "content", "") or "")) for m in msgs)
+        update_current_slot(input_chars=msg_chars, max_tokens=req_max)
+        eff_limit = min(self.model_limit, available_context_tokens(self.model_limit))
         if not self.enabled or len(msgs) < self.min_messages:
             if msgs is not request.messages:
                 return handler(request.override(messages=msgs))
@@ -538,17 +589,21 @@ class HeadroomCompressMiddleware(AgentMiddleware):
             compressed, before, after = compress_lc_messages(
                 msgs,
                 model=self.model_name,
-                model_limit=self.model_limit,
+                model_limit=eff_limit,
                 protect_recent=self.protect_recent,
+                summarize_trigger_tokens=self.summarize_trigger_tokens,
             )
             _log_compress(before, after, model=self.model_name)
+            comp_chars = sum(len(str(getattr(m, "content", "") or "")) for m in compressed)
+            update_current_slot(input_chars=comp_chars, max_tokens=req_max)
+            eff_limit = min(self.model_limit, available_context_tokens(self.model_limit))
             request = request.override(messages=compressed)
             # Prefer larger generation room after compression shrinks input.
             try:
                 room = compute_dynamic_output_limit(
                     8192,
                     input_tokens=after or before,
-                    context_limit=self.model_limit,
+                    context_limit=eff_limit,
                 )
                 log.debug("[headroom] dynamic room=%s after=%s", room, after)
             except Exception:  # noqa: BLE001

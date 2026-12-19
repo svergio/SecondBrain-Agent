@@ -10,8 +10,23 @@ from .obsidian_format import FRONTMATTER_RE, parse_wikilink, strip_frontmatter
 from .thought_parse import URL_RE
 from .wiki_junk import JUNK_WIKI_EXACT, JUNK_WIKI_LEAVES, is_junk_wiki_path
 
-# >=40 chars so verify_thought_markdown does not emit thin:## …
 _SECTION_PLACEHOLDER = "(черновик секции — заполнить содержанием из исходного Raw.)"
+
+# Progress reports an agent writes when it runs out of steps instead of the document.
+AGENT_STATUS_MARKERS: tuple[str, ...] = (
+    "лимит шагов",
+    "максимум шагов",
+    "шагов исчерпан",
+    "## Статус задачи",
+    "## Промежуточная сводка",
+    "итоговая заметка ещё не записана",
+    "Продолжите запрос",
+    "Готов выдать полный текст",
+    "Не выполнено (осталось)",
+    "MAXIMUM STEPS REACHED",
+    "maximum number of steps",
+    "List any remaining tasks",
+)
 
 
 def _thought_headings(lang: str | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -148,6 +163,15 @@ def prompt_leak_hits(text: str) -> list[str]:
     return hits
 
 
+def agent_status_hits(text: str) -> list[str]:
+    low = (text or "").casefold()
+    return [m for m in AGENT_STATUS_MARKERS if m.casefold() in low]
+
+
+def placeholder_count(text: str) -> int:
+    return (text or "").count(_SECTION_PLACEHOLDER)
+
+
 def ensure_thought_scaffold(text: str, *, title: str = "", lang: str | None = None) -> str:
     """Idempotent: ensure H1 + required H2/H3 with non-thin placeholders."""
     raw = (text or "").lstrip("\ufeff")
@@ -228,10 +252,15 @@ def verify_thought_markdown(
     if len(junk_links) > max_junk_wiki:
         sample = ", ".join(junk_links[:6])
         problems.append(f"junk_wiki:{len(junk_links)}>{max_junk_wiki}:{sample}")
+    if agent_status_hits(body):
+        problems.append("agent_status_report")
+    placeholders = placeholder_count(body)
+    if placeholders:
+        problems.append(f"placeholder_sections:{placeholders}")
     for heading in h2:
         if heading not in lines:
             problems.append(f"missing:{heading}")
-        elif len(_section(body, heading)) < 40:
+        elif len(_section(body, heading).replace(_SECTION_PLACEHOLDER, "").strip()) < 40:
             problems.append(f"thin:{heading}")
     sources = _section(body, labels["sources_h2"])
     for heading in h3:

@@ -82,6 +82,18 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "todoread",
         }
     ),
+    "curate_research": frozenset(
+        {
+            "wiki_toc",
+            "vault_links",
+            "vault_rag",
+            "vault_grep",
+            "obsidian_search",
+            "obsidian_list",
+            "obsidian_get",
+            "calendar_now",
+        }
+    ),
     "curate_stage": frozenset(
         {
             "sequentialthinking",
@@ -225,6 +237,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "plan_update_",
             "plan_read_",
             "python_calc",
+            "set_reasoning",
         }
     ),
     "family_heal": frozenset(
@@ -256,8 +269,9 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
 
 _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
     "curate_decide": 16,
+    "curate_research": 4,
     "curate_stage": 32,
-    "curate_write": 3,
+    "curate_write": 6,
     "wiki_extract": 8,
     "wiki_write": 4,
     "thought_write": 4,
@@ -269,7 +283,8 @@ _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
 }
 
 _PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
-    "curate_decide": 8192,
+    "curate_decide": 4096,
+    "curate_research": 768,
     "curate_stage": 12288,
     "curate_write": 24576,
     "wiki_extract": 4096,
@@ -280,6 +295,20 @@ _PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
     "family_heal": 4096,
     "family_review": 4096,
     "hybrid_planner": 4096,
+}
+
+# Slow-prefill research loops: soft fan-out cap per model turn, note-read excerpt size,
+# and an absolute summarize trigger (the ratio of a 200k window never fires in practice).
+_PIPELINE_INT_DEFAULTS: dict[str, dict[str, int]] = {
+    "curate_research": {
+        "max_parallel_tools": 4,
+        "read_max_chars": 2000,
+        "context_summarize_max_input_tokens": 30000,
+        "max_candidates_per_shard": 10,
+        "parallel_shards": 0,
+        "final_max_tokens": 1536,
+        "final_timeout_sec": 180,
+    },
 }
 
 _DEFAULT_PIPELINE_TOOLS = _PIPELINE_TOOL_DEFAULTS
@@ -625,14 +654,41 @@ def decision_model() -> str:
     )
 
 
-DEFAULT_JEV_MODEL = "openjev-2"
-DEFAULT_JEV_ALIASES = ("openjev-2", "openjev", "jev", "decision")
+DEFAULT_DECISIONS_MODEL = "nemotron-decision"
+DEFAULT_DECISIONS_ALIASES = (
+    "nemotron-decision",
+    "nemotron",
+    "decisions",
+    "decision",
+    "openjev-2",
+    "openjev",
+    "jev",
+)
 
 
-def jev_model() -> str:
-    """OpenJev classifier slot on llama-swap (YAML role: models.jev)."""
-    explicit = env_first("JEV_MODEL", "LOCAL_JEV_MODEL", default="")
-    configured = explicit or _yaml_model("jev", DEFAULT_JEV_MODEL) or DEFAULT_JEV_MODEL
+def _yaml_decisions_get(key: str, default: Any = None) -> Any:
+    """Classifier config under `decisions:` (legacy key `jev:` still accepted)."""
+    val = yaml_get("decisions", key, default=None)
+    if val is not None and val != "":
+        return val
+    return yaml_get("jev", key, default=default)
+
+
+def decisions_model() -> str:
+    """Decisions classifier slot on llama-swap (YAML role: models.decisions)."""
+    explicit = env_first(
+        "DECISIONS_MODEL",
+        "LOCAL_DECISIONS_MODEL",
+        "JEV_MODEL",
+        "LOCAL_JEV_MODEL",
+        default="",
+    )
+    configured = (
+        explicit
+        or _yaml_model("decisions", "")
+        or _yaml_model("jev", "")
+        or DEFAULT_DECISIONS_MODEL
+    )
     # Prefer an id that actually exists on the provider when possible.
     try:
         from .omlx_models import list_available_models
@@ -640,30 +696,35 @@ def jev_model() -> str:
         avail = list_available_models()
         ids = [str(x) for x in (avail.get("ids") or [])] if avail.get("ok") else []
         if ids:
-            # Exact match first (configured + aliases).
-            for cand in (configured, *DEFAULT_JEV_ALIASES):
+            for cand in (configured, *DEFAULT_DECISIONS_ALIASES):
                 if cand in ids:
                     return cand
-            # Then prefix/contains, preferring longer ids like openjev-2 over bare "jev".
             hits: list[str] = []
-            for cand in (configured, *DEFAULT_JEV_ALIASES):
+            for cand in (configured, *DEFAULT_DECISIONS_ALIASES):
                 for a in ids:
                     if cand == a or cand in a or a in cand:
                         hits.append(a)
             if hits:
-                # Prefer openjev* names, then longest id.
-                hits = sorted(set(hits), key=lambda x: (0 if "openjev" in x else 1, -len(x), x))
+                # Prefer nemotron* / decisions, then longest id (legacy openjev aliases last).
+                hits = sorted(
+                    set(hits),
+                    key=lambda x: (
+                        0 if "nemotron" in x else 1 if "decision" in x else 2,
+                        -len(x),
+                        x,
+                    ),
+                )
                 return hits[0]
     except Exception:  # noqa: BLE001
         pass
     return configured
 
 
-def jev_rerank_enabled() -> bool:
-    env_raw = env("JEV_RERANK")
+def decisions_rerank_enabled() -> bool:
+    env_raw = env("DECISIONS_RERANK") or env("JEV_RERANK")
     if env_raw:
         return env_raw.lower() in {"1", "true", "yes", "on"}
-    val = yaml_get("jev", "rerank_enabled", default=True)
+    val = _yaml_decisions_get("rerank_enabled", default=True)
     if isinstance(val, bool):
         return val
     return str(val).strip().lower() in {"1", "true", "yes", "on"}
@@ -843,7 +904,7 @@ def heavy_models() -> frozenset[str]:
     raw = yaml_get("models", "heavy", default=None)
     if isinstance(raw, list) and raw:
         return frozenset(str(x).strip() for x in raw if str(x).strip())
-    base = {m for m in (decision_model(), agent_model(), vision_model(), jev_model()) if m and not m.endswith("-model")}
+    base = {m for m in (decision_model(), agent_model(), vision_model(), decisions_model()) if m and not m.endswith("-model")}
     return frozenset(base)
 
 
@@ -1079,11 +1140,38 @@ def context_summarize_enabled_default() -> bool:
 def context_summarize_ratio_default() -> float:
     raw = env("SECOND_BRAIN_CONTEXT_SUMMARIZE_RATIO")
     if not raw:
-        raw = str(yaml_get("harness", "context_summarize_ratio", default=0.85) or 0.85)
+        raw = str(yaml_get("harness", "context_summarize_ratio", default=0.80) or 0.80)
     try:
         return min(0.98, max(0.50, float(raw)))
     except ValueError:
-        return 0.85
+        return 0.80
+
+
+def context_summarize_target_tokens() -> int:
+    raw = env("SECOND_BRAIN_CONTEXT_SUMMARIZE_TARGET")
+    if not raw:
+        raw = str(yaml_get("harness", "context_summarize_target_tokens", default=20000) or 20000)
+    try:
+        return max(4_000, int(raw))
+    except ValueError:
+        return 20_000
+
+
+def context_summarize_trigger_tokens(limit: int) -> int:
+    """Prompt-token level that triggers summarization: ratio of limit, capped by a practical working window.
+
+    The nominal limit (200k) is far above what a shared llama slot prefills quickly, so an absolute cap keeps
+    long tool loops from paying minutes of prefill per step.
+    """
+    by_ratio = int(limit * context_summarize_ratio_default())
+    raw = env("SECOND_BRAIN_CONTEXT_SUMMARIZE_MAX_INPUT")
+    if not raw:
+        raw = str(yaml_get("harness", "context_summarize_max_input_tokens", default=0) or 0)
+    try:
+        cap = int(raw)
+    except ValueError:
+        cap = 0
+    return min(by_ratio, cap) if cap > 0 else by_ratio
 
 
 def context_summarize_protect_default() -> int:
@@ -1262,6 +1350,39 @@ def chat_slots() -> int:
         return 3
 
 
+def chat_slot_max_chars() -> int:
+    env_raw = (env("SECOND_BRAIN_CHAT_SLOT_MAX_CHARS", "") or "").strip()
+    if env_raw:
+        try:
+            return max(0, int(env_raw))
+        except ValueError:
+            pass
+    raw = yaml_get("pipelines", "chat_slot_max_chars", default=80_000)
+    try:
+        return max(0, int(raw if raw is not None else 80_000))
+    except (TypeError, ValueError):
+        return 80_000
+
+
+def chat_slot_kv_tokens() -> int:
+    env_raw = (env("SECOND_BRAIN_CHAT_SLOT_KV_TOKENS", "") or "").strip()
+    if env_raw:
+        try:
+            val = int(env_raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    raw = yaml_get("pipelines", "chat_slot_kv_tokens", default=0)
+    try:
+        val = int(raw or 0)
+    except (TypeError, ValueError):
+        val = 0
+    if val > 0:
+        return val
+    return int(headroom_model_limit_default() * 0.85)
+
+
 def pipeline_max_steps(name: str, default: int | None = None) -> int:
     sec = pipeline_section(name)
     raw = sec.get("max_steps")
@@ -1270,6 +1391,16 @@ def pipeline_max_steps(name: str, default: int | None = None) -> int:
         return max(1, int(raw if raw is not None else fallback))
     except (TypeError, ValueError):
         return max(1, int(fallback))
+
+
+def pipeline_int(name: str, key: str, default: int = 0) -> int:
+    sec = pipeline_section(name)
+    raw = sec.get(key)
+    fallback = _PIPELINE_INT_DEFAULTS.get(name, {}).get(key, default)
+    try:
+        return max(0, int(raw if raw is not None else fallback))
+    except (TypeError, ValueError):
+        return max(0, int(fallback))
 
 
 def pipeline_max_tokens(name: str, default: int | None = None) -> int:
@@ -1339,6 +1470,57 @@ def adaptive_chat_timeout_sec(
     step_budget = float(step_n * 180)
     size_budget = float(max(120, min(7200, (max(0, int(input_chars)) // 40))))
     return min(max(base, step_budget, size_budget), max(base, 7200.0))
+
+
+def slot_watchdog_sec() -> int:
+    raw = env("SECOND_BRAIN_SLOT_WATCHDOG_SEC") or str(yaml_get("harness", "slot_watchdog_stuck_sec", default=600) or 0)
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 600
+
+
+def sized_call_timeout_sec(*, input_chars: int, max_tokens: int, ceiling: float = 0) -> float:
+    # Measured MainW Qwen IQ2 prefill ~30–37 tok/s; decode budget stays ~25 tok/s.
+    # Slot watchdog unloads frozen progress tuples only — do not cap client timeout at stuck_sec+60,
+    # or honest long prefills (e.g. ~26k prompt tok ≈ 12–14 min) die while still progressing.
+    from .chat_slots import estimate_prompt_tokens
+
+    prompt_tok = estimate_prompt_tokens(max(0, int(input_chars)))
+    sized = 120.0 + prompt_tok / 30.0 + max(0, int(max_tokens)) / 25.0
+    if ceiling > 0:
+        sized = min(sized, float(ceiling))
+    return round(sized, 1)
+
+
+def research_call_timeout_sec(*, input_chars: int, max_tokens: int, ceiling: float = 0) -> float:
+    # 3-wide Inkling on MainW: contended prefill ~43-52 tok/s, decode ~7 tok/s per slot.
+    # Size with the same 30 tok/s prefill floor as writes, and 7 tok/s decode.
+    from .chat_slots import estimate_prompt_tokens
+
+    prompt_tok = estimate_prompt_tokens(max(0, int(input_chars)))
+    sized = 120.0 + prompt_tok / 30.0 + max(0, int(max_tokens)) / 7.0
+    if ceiling > 0:
+        sized = min(sized, float(ceiling))
+    return round(sized, 1)
+
+
+def research_shard_timeout_sec() -> float:
+    yaml_to = pipeline_timeout_sec("curate_research", default=300)
+    worst = research_call_timeout_sec(
+        input_chars=max(chat_slot_max_chars(), 1),
+        max_tokens=pipeline_max_tokens("curate_research", default=2048),
+    )
+    floor = worst * 2.0 + 180.0
+    if yaml_to >= 86400.0:
+        return yaml_to
+    return max(float(yaml_to), floor)
+
+
+def research_final_timeout_sec(*, input_chars: int, max_tokens: int) -> float:
+    yaml_to = float(pipeline_int("curate_research", "final_timeout_sec", 180))
+    sized = research_call_timeout_sec(input_chars=input_chars, max_tokens=max_tokens)
+    return max(yaml_to, sized)
 
 
 def chat_http_retries(timeout_sec: float) -> int:

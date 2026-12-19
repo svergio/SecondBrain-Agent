@@ -36,7 +36,7 @@ from .mainw_forensics import (
 )
 from .omlx_models import fetch_running_models, list_available_models, model_is_ready, swap_unload_model
 from .revisions import gc_snapshots
-from .stop_flag import stop_requested
+from .stop_flag import raise_if_stopped, stop_requested
 
 DEFAULT_SWAP_COOLDOWN_SEC = 8.0
 HEAVY_SWAP_COOLDOWN_SEC = 20.0
@@ -44,8 +44,50 @@ HEAVY_SWAP_COOLDOWN_MAX_SEC = 120.0
 ROTATE_WINDOW_SEC = 3600.0
 DEFAULT_BACKOFFS = (2.0, 4.0, 8.0, 15.0)
 DEFAULT_WARMUP_TOTAL_TIMEOUT_SEC = 90.0
+
+
 def _heavy_models() -> frozenset[str]:
     return config.heavy_models()
+
+
+def _is_decision_classifier(model: str) -> bool:
+    """True for /v1/systemone-only slots (Nemotron Decision; legacy openjev aliases)."""
+    mid = (model or "").strip().casefold()
+    if not mid:
+        return False
+    try:
+        jev = (config.decisions_model() or "").strip().casefold()
+        if jev and (mid == jev or jev in mid or mid in jev):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    if mid in {"jev", "decision", "openjev", "openjev-2", "nemotron", "nemotron-decision"}:
+        return True
+    return any(n in mid for n in ("nemotron", "openjev", "decision-8b"))
+
+
+def _warmup_decision_classifier(model: str) -> None:
+    """Ping /v1/systemone — chat/completions returns 501 on decision-only GGUFs."""
+    from . import decisions_client
+
+    with decisions_client.allowing_vram_swap():
+        out = decisions_client.ask_many(
+            "warmup",
+            {
+                "ping": {
+                    "type": "choice",
+                    "instructions": "Classifier ready?",
+                    "criteria": {"yes": "ready", "no": "not ready"},
+                }
+            },
+            allow_swap=True,
+        )
+    if out.get("disabled"):
+        raise RuntimeError("decision warmup disabled")
+    if out.get("skipped"):
+        raise RuntimeError(f"decision warmup skipped: {out.get('skipped')}")
+    if out.get("error"):
+        raise RuntimeError(str(out.get("error")))
 
 
 def _looks_like_ngrok_offline(exc: Exception) -> bool:
@@ -267,8 +309,20 @@ class ModelBroker:
         self._save()
         return n
 
+    def drop_stages(self, model: str, stages: set[str] | frozenset[str]) -> int:
+        mid = (model or "").strip()
+        queues: dict[str, list[dict[str, Any]]] = self._state.setdefault("queues", {})
+        jobs = list(queues.get(mid) or [])
+        kept = [j for j in jobs if str(j.get("stage") or "") not in stages]
+        dropped = len(jobs) - len(kept)
+        if dropped:
+            queues[mid] = kept
+            self._save()
+            logging.warning("[model-broker] drop stale jobs model=%s stages=%s n=%s", mid, sorted(stages), dropped)
+        return dropped
+
     def stash_model_queue(self, model: str) -> list[dict[str, Any]]:
-        """Detach queued jobs so PHASE0 (e.g. Jev) can rotate; caller must restore."""
+        """Detach queued jobs so PHASE0 (e.g. Decisions) can rotate; caller must restore."""
         mid = (model or "").strip()
         if not mid:
             return []
@@ -327,6 +381,7 @@ class ModelBroker:
         target = (target_model or "").strip()
         if not target:
             raise ValueError("target_model required")
+        raise_if_stopped(f"rotate to {target}")
         current = str(self._state.get("active_model") or "").strip()
 
         if current and current != target and not allow_mid_batch:
@@ -486,14 +541,17 @@ class ModelBroker:
                 self.gc_queues()
 
             set_call_context(phase="broker-warmup", command="rotate_to")
-            llm = make_chat_openai(
-                target,
-                thinking=False,
-                temperature=0,
-                max_tokens=4,
-                timeout=90,
-                max_retries=0,
-            )
+            decision_slot = _is_decision_classifier(target)
+            llm = None
+            if not decision_slot:
+                llm = make_chat_openai(
+                    target,
+                    thinking=False,
+                    temperature=0,
+                    max_tokens=4,
+                    timeout=90,
+                    max_retries=0,
+                )
             deadline = _now() + DEFAULT_WARMUP_TOTAL_TIMEOUT_SEC
             delay_sequence = (0.0, *self.backoffs[:3])
             for delay in delay_sequence:
@@ -518,19 +576,26 @@ class ModelBroker:
                         "loaded": again.get("loaded") or [],
                     }
                 try:
-                    resp = llm.invoke([HumanMessage(content="ping")])
-                    _ = extract_message_text(
-                        resp, model=target, phase="broker-warmup", command="rotate_to"
-                    )
+                    if decision_slot:
+                        _warmup_decision_classifier(target)
+                        via = "systemone"
+                    else:
+                        assert llm is not None
+                        resp = llm.invoke([HumanMessage(content="ping")])
+                        _ = extract_message_text(
+                            resp, model=target, phase="broker-warmup", command="rotate_to"
+                        )
+                        via = "chat"
                     self._state["active_model"] = target
                     self._save()
                     logging.info(
-                        "[model-broker] active_model=%s (from=%s attempts=%d via=chat)",
+                        "[model-broker] active_model=%s (from=%s attempts=%d via=%s)",
                         target,
                         current or (others[0] if others else "-"),
                         attempts,
+                        via,
                     )
-                    end_request(swap_req, ok=True, extra={"via": "chat"})
+                    end_request(swap_req, ok=True, extra={"via": via})
                     swap_req = None
                     return {
                         "ok": True,
@@ -538,7 +603,7 @@ class ModelBroker:
                         "model": target,
                         "from": current or (others[0] if others else None),
                         "attempts": attempts,
-                        "via": "chat",
+                        "via": via,
                     }
                 except Exception as exc:  # noqa: BLE001
                     last_err = str(exc)
@@ -548,6 +613,15 @@ class ModelBroker:
                         attempts,
                         exc,
                     )
+                    # Chat ping on a decision-only GGUF → switch to systemone.
+                    if (not decision_slot) and (
+                        "systemone" in last_err.lower()
+                        or "decision model" in last_err.lower()
+                        or "501" in last_err
+                    ):
+                        decision_slot = True
+                        llm = None
+                        continue
                     if _looks_like_ngrok_offline(exc):
                         end_request(swap_req, ok=False, error=last_err)
                         swap_req = None
@@ -602,20 +676,20 @@ class ModelBroker:
                 self.rotate_to(model, lock_name=lock_name, skip_lock=skip_lock)
         return fn()
 
-    def run_jev_batch(
+    def run_decisions_batch(
         self,
         fn: Callable[[], Any],
         *,
-        lock_name: str = "jev-phase",
+        lock_name: str = "decisions-phase",
         skip_lock: bool = False,
         return_model: str = "",
         allow_mid_batch: bool = False,
         stash_parent_queue: bool = True,
     ) -> Any:
-        """Rotate to OpenJev slot, run a batch of classifications, optionally rotate back."""
-        from . import jev_client
+        """Rotate to Decisions slot, run a batch of classifications, optionally rotate back."""
+        from . import decisions_client
 
-        mid = config.jev_model()
+        mid = config.decisions_model()
         parent = (return_model or str(self._state.get("active_model") or "")).strip()
         if parent and (parent == mid or mid in parent or parent in mid):
             parent = ""
@@ -623,19 +697,19 @@ class ModelBroker:
         if stash_parent_queue and parent and self.queue_size(parent):
             stashed = self.stash_model_queue(parent)
         log_event(
-            "jev_phase",
+            "decisions_phase",
             phase="start",
             model=mid,
             parent=parent or None,
             stashed=len(stashed),
             allow_mid_batch=allow_mid_batch,
         )
-        set_call_context(phase="jev-batch", command="run_jev_batch", model=mid)
+        set_call_context(phase="decisions-batch", command="run_decisions_batch", model=mid)
         try:
-            # rotate_to already takes rotate_exclusive; keep JEV fn inside another exclusive
+            # rotate_to already takes rotate_exclusive; keep Decisions fn inside another exclusive
             # window so no parallel chat sneaks between rotate-in and classify.
             with rotate_exclusive():
-                if not jev_client.jev_can_run_without_thrash(allow_if_unloaded=False):
+                if not decisions_client.decisions_can_run_without_thrash(allow_if_unloaded=False):
                     try:
                         self.rotate_to(
                             mid,
@@ -647,7 +721,7 @@ class ModelBroker:
                         msg = str(exc)
                         if "Refuse rotate" in msg and not allow_mid_batch:
                             logging.warning(
-                                "[jev-phase] rotate refused (%s) — retry allow_mid_batch=True",
+                                "[decisions-phase] rotate refused (%s) — retry allow_mid_batch=True",
                                 msg[:200],
                             )
                             self.rotate_to(
@@ -656,18 +730,18 @@ class ModelBroker:
                                 skip_lock=skip_lock,
                                 allow_mid_batch=True,
                             )
-                            logging.info("[jev-phase] jev mid-batch rotate ok model=%s", mid)
+                            logging.info("[decisions-phase] decisions mid-batch rotate ok model=%s", mid)
                         else:
                             raise
-                with jev_client.allowing_vram_swap():
+                with decisions_client.allowing_vram_swap():
                     out = fn()
-            log_event("jev_phase", phase="done", model=mid, ok=True)
+            log_event("decisions_phase", phase="done", model=mid, ok=True)
             return out
         except Exception as exc:  # noqa: BLE001
-            log_event("jev_phase", phase="error", model=mid, error=str(exc)[:400])
+            log_event("decisions_phase", phase="error", model=mid, error=str(exc)[:400])
             raise
         finally:
-            if parent:
+            if parent and not stop_requested():
                 try:
                     self.rotate_to(
                         parent,
@@ -675,15 +749,15 @@ class ModelBroker:
                         skip_lock=skip_lock,
                         allow_mid_batch=True,
                     )
-                    log_event("jev_phase", phase="rotated_back", parent_model=parent)
+                    log_event("decisions_phase", phase="rotated_back", parent_model=parent)
                 except Exception as exc:  # noqa: BLE001
-                    logging.error("[jev-phase] rotate back to %s failed: %s", parent, exc)
-                    log_event("jev_phase", phase="rotate_back_failed", error=str(exc)[:400])
+                    logging.error("[decisions-phase] rotate back to %s failed: %s", parent, exc)
+                    log_event("decisions_phase", phase="rotate_back_failed", error=str(exc)[:400])
             if stashed and parent:
                 try:
                     self.restore_model_queue(parent, stashed)
                 except Exception as exc:  # noqa: BLE001
-                    logging.error("[jev-phase] restore queue %s failed: %s", parent, exc)
+                    logging.error("[decisions-phase] restore queue %s failed: %s", parent, exc)
 
     def drain_model_queue(
         self,
@@ -1039,6 +1113,7 @@ def run_inkling_delegate(
     target_note: str = "",
     questions: str = "",
     scope_families: str = "",
+    skip_rotate: bool = False,
 ) -> str:
     """Rotate to inkling, run a DeepSearch tool loop, rotate back, return dossier.
 
@@ -1098,27 +1173,31 @@ def run_inkling_delegate(
     )
     rotate_out: dict[str, Any] = {}
     rotate_back: dict[str, Any] = {}
+    from .chat_slots import chat_slot
+
+    prompt_chars = len(subagent_system) + len(enveloped)
     try:
-        # Parent job already holds wiki-write/curate-raw GPU lock — do not re-acquire.
-        rotate_out = broker.rotate_to(
-            inkling,
-            lock_name="delegate-inkling",
-            allow_mid_batch=allow_mid_batch_delegate,
-            skip_lock=True,
-        )
-        log_event(
-            "delegate_inkling",
-            phase="rotated_to_inkling",
-            from_model=str(rotate_out.get("from") or ""),
-            to_model=str(rotate_out.get("to") or inkling),
-            via=str(rotate_out.get("via") or ""),
-            mode=mode_s,
-        )
+        if not skip_rotate:
+            # Parent job already holds wiki-write/curate-raw GPU lock — do not re-acquire.
+            rotate_out = broker.rotate_to(
+                inkling,
+                lock_name="delegate-inkling",
+                allow_mid_batch=allow_mid_batch_delegate,
+                skip_lock=True,
+            )
+            log_event(
+                "delegate_inkling",
+                phase="rotated_to_inkling",
+                from_model=str(rotate_out.get("from") or ""),
+                to_model=str(rotate_out.get("to") or inkling),
+                via=str(rotate_out.get("via") or ""),
+                mode=mode_s,
+            )
         set_call_context(phase="delegate-inkling", command=command, model=inkling)
         delegate_timeout = config.adaptive_chat_timeout_sec(
             pipeline="wiki_write" if mode_s == "vault" else "curate_write",
             steps=step_cap,
-            input_chars=len(subagent_system) + len(enveloped),
+            input_chars=prompt_chars,
         )
         loop_kwargs: dict[str, Any] = {
             "model": inkling,
@@ -1138,29 +1217,29 @@ def run_inkling_delegate(
             "max_continuations": 2,
             "timeout": delegate_timeout,
         }
-        try:
-            result = run_agent_loop(enveloped, **loop_kwargs)
-        except TypeError:
-            # Agent 1 may not have landed new kwargs yet — retry with known-safe set.
-            safe = {
-                k: v
-                for k, v in loop_kwargs.items()
-                if k
-                in {
-                    "model",
-                    "max_steps",
-                    "max_tokens",
-                    "system_prompt",
-                    "include_tools",
-                    "agent_name",
-                    "session_id",
-                    "enable_history",
-                    "enable_grounding",
-                    "enable_delegate",
-                    "broker",
+        with chat_slot(input_chars=prompt_chars, max_tokens=max_tokens):
+            try:
+                result = run_agent_loop(enveloped, **loop_kwargs)
+            except TypeError:
+                safe = {
+                    k: v
+                    for k, v in loop_kwargs.items()
+                    if k
+                    in {
+                        "model",
+                        "max_steps",
+                        "max_tokens",
+                        "system_prompt",
+                        "include_tools",
+                        "agent_name",
+                        "session_id",
+                        "enable_history",
+                        "enable_grounding",
+                        "enable_delegate",
+                        "broker",
+                    }
                 }
-            }
-            result = run_agent_loop(enveloped, **safe)
+                result = run_agent_loop(enveloped, **safe)
         answer = str(result.get("answer") or "").strip()
         answer = answer[: max(500, int(max_answer_chars))]
         trace = result.get("trace") or []
@@ -1214,21 +1293,22 @@ def run_inkling_delegate(
         log_event("delegate_inkling", phase="error", error=str(exc)[:500], mode=mode_s)
         return f"TOOL_ERROR {command}: {type(exc).__name__}: {exc}"
     finally:
-        try:
-            rotate_back = broker.rotate_to(
-                parent,
-                lock_name="delegate-inkling-return",
-                allow_mid_batch=allow_mid_batch_delegate,
-                skip_lock=True,
-            )
-            log_event(
-                "delegate_inkling",
-                phase="rotated_back",
-                parent_model=parent,
-                via=str(rotate_back.get("via") or ""),
-                mode=mode_s,
-            )
-            set_call_context(phase="delegate-return", command=command, model=parent)
-        except Exception as exc:  # noqa: BLE001
-            logging.error("[delegate] rotate back to %s failed: %s", parent, exc)
-            log_event("delegate_inkling", phase="rotate_back_failed", error=str(exc)[:500])
+        if not skip_rotate:
+            try:
+                rotate_back = broker.rotate_to(
+                    parent,
+                    lock_name="delegate-inkling-return",
+                    allow_mid_batch=allow_mid_batch_delegate,
+                    skip_lock=True,
+                )
+                log_event(
+                    "delegate_inkling",
+                    phase="rotated_back",
+                    parent_model=parent,
+                    via=str(rotate_back.get("via") or ""),
+                    mode=mode_s,
+                )
+                set_call_context(phase="delegate-return", command=command, model=parent)
+            except Exception as exc:  # noqa: BLE001
+                logging.error("[delegate] rotate back to %s failed: %s", parent, exc)
+                log_event("delegate_inkling", phase="rotate_back_failed", error=str(exc)[:500])

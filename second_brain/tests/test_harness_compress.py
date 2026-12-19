@@ -123,8 +123,8 @@ def test_run_agent_loop_create_agent_has_no_name() -> None:
     captured: dict[str, Any] = {}
 
     class _FakeAgent:
-        def invoke(self, *_a, **_k):
-            return {"messages": [AIMessage(content="hello from fake agent")]}
+        def stream(self, *_a, **_k):
+            yield {"messages": [AIMessage(content="hello from fake agent")]}
 
     def fake_create_agent(**kwargs):
         captured["kwargs"] = kwargs
@@ -786,8 +786,136 @@ def test_summarize_aligns_cutoff_away_from_tool_midgroup() -> None:
     assert did is True
     # recent must not start with orphan tool
     assert out[0]["role"] == "user"
-    assert "[Context summary]" in str(out[0].get("content") or "")
-    assert _openai_tool_pairs_ok(out[1:]) or all(m.get("role") != "tool" for m in out[1:])
+    assert any("[Context summary]" in str(m.get("content") or "") for m in out[:2])
+    assert _openai_tool_pairs_ok(out[2:]) or all(m.get("role") != "tool" for m in out[2:])
+
+
+def test_summarize_trigger_ratio_and_cap() -> None:
+    import second_brain.config as sb_config
+
+    with patch.object(sb_config, "env", side_effect=lambda n, d="": ""):
+        with patch.object(sb_config, "yaml_get", side_effect=lambda *a, default=None: {
+            "context_summarize_ratio": 0.80,
+            "context_summarize_max_input_tokens": 0,
+        }.get(a[-1], default)):
+            assert sb_config.context_summarize_trigger_tokens(200_000) == 160_000
+        with patch.object(sb_config, "yaml_get", side_effect=lambda *a, default=None: {
+            "context_summarize_ratio": 0.80,
+            "context_summarize_max_input_tokens": 64000,
+        }.get(a[-1], default)):
+            assert sb_config.context_summarize_trigger_tokens(200_000) == 64_000
+            assert sb_config.context_summarize_trigger_tokens(50_000) == 40_000
+
+
+def test_summarize_compacts_to_target() -> None:
+    from second_brain import context_compress as cc
+    import second_brain.config as sb_config
+
+    msgs: list[dict[str, Any]] = [{"role": "user", "content": "TASK " + ("t" * 3000)}]
+    for i in range(40):
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": str(i), "type": "function", "function": {"name": "obsidian_get"}}],
+            }
+        )
+        msgs.append({"role": "tool", "content": f"note-{i} " + ("y" * 16000), "tool_call_id": str(i)})
+    before = cc._estimate_tokens(msgs)
+    assert before > 150_000
+    summary_body = "- goal\n- findings\n- paths\n" + ("z" * 200)
+
+    class _SumLLM:
+        def invoke(self, _msgs):
+            return AIMessage(content=summary_body)
+
+    with patch.object(sb_config, "context_summarize_enabled_default", return_value=True):
+        with patch.object(sb_config, "decision_model", return_value="fake"):
+            with patch("second_brain.llm.make_chat_openai", return_value=_SumLLM()):
+                with patch("second_brain.llm.extract_message_text", return_value=summary_body):
+                    out, did = cc.summarize_openai_prefix(msgs, model_limit=200_000, summarize_model="fake")
+    assert did is True
+    after = cc._estimate_tokens(out)
+    assert after <= 22_000
+    assert out[0]["content"].startswith("TASK")
+    assert "[Context summary]" in str(out[1]["content"])
+    assert _openai_tool_pairs_ok(out[2:]) or all(m.get("role") != "tool" for m in out[2:])
+
+
+def test_tool_budget_defers_fanout_past_cap() -> None:
+    from types import SimpleNamespace
+
+    from second_brain.harness import FANOUT_DEFERRED_MSG, ToolBudgetMiddleware
+
+    counter: dict[str, int] = {"n": 0, "doom_loop": 0}
+    mw = ToolBudgetMiddleware(max_tool_steps=30, counter=counter, max_parallel_tools=2)
+    calls = [{"id": f"c{i}", "name": "obsidian_get", "args": {"path": f"Raw/{i}.md"}} for i in range(4)]
+    state = {"messages": [HumanMessage(content="task"), AIMessage(content="", tool_calls=calls)]}
+    ran: list[str] = []
+
+    def handler(req: Any) -> ToolMessage:
+        ran.append(req.tool_call["id"])
+        return ToolMessage(content="ok", tool_call_id=req.tool_call["id"])
+
+    results = [mw.wrap_tool_call(SimpleNamespace(tool_call=c, state=state), handler) for c in calls]
+    assert ran == ["c0", "c1"]
+    assert results[2].content == FANOUT_DEFERRED_MSG.format(cap=2)
+    assert results[3].tool_call_id == "c3"
+    assert counter["deferred"] == 2
+
+
+def test_obsidian_get_pages_long_note() -> None:
+    from second_brain.tools import _page_body
+
+    body = "a" * 5000
+    head = _page_body("Raw/x.md", body, 0, 2000)
+    assert head.startswith("a" * 2000)
+    assert 'offset=2000' in head
+    tail = _page_body("Raw/x.md", body, 4000, 2000)
+    assert tail == "a" * 1000
+
+
+def test_drop_from_head_keeps_root_task() -> None:
+    from types import SimpleNamespace
+
+    from second_brain import context_compress as cc
+
+    msgs: list[dict[str, Any]] = [{"role": "user", "content": "TASK " + ("t" * 2000)}]
+    for i in range(6):
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": str(i), "type": "function", "function": {"name": "obsidian_get", "arguments": "{}"}}],
+            }
+        )
+        msgs.append({"role": "tool", "content": "y" * 4000, "tool_call_id": str(i)})
+    fake = SimpleNamespace(messages=msgs, tokens_before=8000, tokens_after=8000)
+    with patch("headroom.compress", return_value=fake):
+        out, _before, _after = cc.compress_openai_messages(msgs, model="m", model_limit=10_000, protect_recent=2)
+    assert out[0]["content"].startswith("TASK")
+    assert len(out) < len(msgs)
+    assert out[1].get("role") == "assistant"
+
+
+def test_summarize_prefix_respects_trigger_override() -> None:
+    from second_brain import context_compress as cc
+    import second_brain.config as sb_config
+
+    msgs: list[dict[str, Any]] = [{"role": "user", "content": "TASK"}]
+    for i in range(8):
+        msgs.append({"role": "assistant", "content": f"step {i} " + ("x" * 4000)})
+        msgs.append({"role": "user", "content": "go on"})
+    with patch.object(sb_config, "context_summarize_enabled_default", return_value=True):
+        with patch.object(sb_config, "context_summarize_trigger_tokens", return_value=160_000):
+            _out, did = cc.summarize_openai_prefix(msgs, model_limit=200_000, summarize_model="fake")
+            assert did is False
+            with patch("second_brain.llm.make_chat_openai", return_value=MagicMock()):
+                with patch("second_brain.llm.extract_message_text", return_value="- goal\n" + "s" * 100):
+                    _out, did = cc.summarize_openai_prefix(
+                        msgs, model_limit=200_000, summarize_model="fake", trigger_tokens=5_000
+                    )
+    assert did is True
 
 
 def _openai_is_orphan_at(messages: list[dict[str, Any]], idx: int) -> bool:
@@ -821,3 +949,32 @@ if __name__ == "__main__":
         test_run_inkling_delegate_deep_search_contract(root)
         test_run_inkling_delegate_allows_max_steps_above_8()
     print("ok")
+
+
+def test_tool_budget_landing_asks_for_deliverable_not_progress_report() -> None:
+    from second_brain.harness import ToolBudgetMiddleware
+
+    counter = {"n": 3}
+    mw = ToolBudgetMiddleware(
+        max_tool_steps=3,
+        counter=counter,
+        deliverable="the complete note with sections: ## Задача, ## Вывод",
+    )
+    captured: dict[str, Any] = {}
+
+    def handler(request: ModelRequest) -> ModelResponse:
+        captured["messages"] = list(request.messages or [])
+        captured["tool_choice"] = request.tool_choice
+        return ModelResponse(result=[AIMessage(content="# Note")])
+
+    req = ModelRequest(
+        model=FakeListChatModel(responses=["x"]),
+        messages=[HumanMessage(content="write the note")],
+        tools=[{"type": "function", "function": {"name": "vault_rag"}}],
+    )
+    mw.wrap_model_call(req, handler)
+    landing = str(captured["messages"][-1].content)
+    assert captured["tool_choice"] == "none"
+    assert "## Задача" in landing
+    assert "summarizing work done" not in landing
+    assert "List any remaining tasks" not in landing

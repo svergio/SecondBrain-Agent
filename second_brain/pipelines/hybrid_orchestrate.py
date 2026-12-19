@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +107,7 @@ PLANNER_AGENT_TOOLS = frozenset(
         "plan_update_",
         "plan_read_",
         "python_calc",
+        "set_reasoning",
     }
 )
 
@@ -179,6 +180,21 @@ class HybridPlan:
     web: bool = False
     wiki_scope: str = "batch"  # batch | full — full only with reason token full_wiki
     paths: list[str] = field(default_factory=list)  # vault-relative .md or wiki term names
+
+
+def _reset_planner_context() -> None:
+    from ..mainw_forensics import clear_call_context, set_call_context
+
+    clear_call_context()
+    set_call_context(phase="hybrid-planner", command="orchestrate-hybrid")
+
+
+def _carry_planner_items(plan: HybridPlan, planner_items: dict[str, int]) -> HybridPlan:
+    # A fallback plan (planner 502/timeout) keeps the batch size the planner last chose for that command.
+    last = planner_items.get(plan.command)
+    if plan.source == "fallback" and last:
+        return replace(plan, max_items=min(plan.max_items or last, last))
+    return plan
 
 
 def _hybrid_max_files() -> int:
@@ -1135,6 +1151,12 @@ def run_hybrid_orchestrate(
     config.invalidate_api_base_cache()
     config.invalidate_planner_cache()
     try:
+        from ..slot_watchdog import start_slot_watchdog
+
+        start_slot_watchdog()
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("[hybrid] slot-watchdog not started: %s", exc)
+    try:
         from .incoming_convert import maybe_convert_incoming
 
         _incoming = maybe_convert_incoming(vault)
@@ -1168,6 +1190,7 @@ def run_hybrid_orchestrate(
     last_command = ""
     command_streak = 0
     last_checklist_fp = checklist_fingerprint(vault=vault)
+    planner_items: dict[str, int] = {}
 
     while n < max_c:
         if stop_requested():
@@ -1209,6 +1232,7 @@ def run_hybrid_orchestrate(
             cycles.append({"cycle": n, "error": f"plan_rotate: {exc}", "stopped": True})
             break
         logging.info("[hybrid] phase=plan planner=%s @ %s running=%s", resolved_model, resolved_base, snap.get("running"))
+        _reset_planner_context()
         plan = _clamp_plan_batches(
             plan_next(
                 vault,
@@ -1224,6 +1248,9 @@ def run_hybrid_orchestrate(
             no_progress_curate_streak=no_progress_curate_streak,
             flat_raw_unchanged_streak=flat_raw_unchanged_streak,
         )
+        plan = _carry_planner_items(plan, planner_items)
+        if plan.action == "run" and plan.source != "fallback" and plan.max_items:
+            planner_items[plan.command] = plan.max_items
         meta = config.api_base_meta()
         logging.info(
             "[hybrid] cycle=%s plan source=%s action=%s command=%s reason=%s wiki_scope=%s "

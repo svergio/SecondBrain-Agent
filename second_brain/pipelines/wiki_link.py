@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from ..obsidian_format import parse_wikilink, strip_frontmatter
 from ..pidlock import PidLock
+from ..thought_schema import agent_status_hits, placeholder_count
 from ..tools import tool_obsidian_put
 from .wiki import KIND_DIRS, load_state, normalize_key, save_state, write_wiki_home
 from .wiki_search import brain_families, iter_brain_files, writer_is_running
@@ -571,22 +572,42 @@ def collect_vault_links(vault: Path, path: str) -> dict[str, Any]:
     }
 
 
+_LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_BACKTICK_PATH_RE = re.compile(r"`[^`]*\.md`")
+
+
+def _clean_context(line: str) -> str:
+    text = _BACKTICK_PATH_RE.sub("", line.strip())
+    while True:
+        stripped = _LIST_MARKER_RE.sub("", text.strip())
+        if stripped == text.strip():
+            break
+        text = stripped
+    return re.sub(r"\s+", " ", text).strip(" :;,-")
+
+
 def _context_snippet_for_wiki(note_body: str, wiki_name: str) -> str:
     plain = strip_frontmatter(note_body or "")
     low = wiki_name.casefold()
     for line in plain.splitlines():
         if low in line.casefold() and not line.strip().startswith("#"):
-            snip = re.sub(r"\s+", " ", line.strip())
+            snip = _clean_context(line)
             if len(snip) > 20:
                 return snip[:180]
     m = re.search(r"(?m)^>\s*\[!abstract\][^\n]*\n>\s*(.+)$", plain)
     if m:
-        return re.sub(r"\s+", " ", m.group(1).strip())[:180]
+        return _clean_context(m.group(1))[:180]
     for line in plain.splitlines():
-        s = line.strip()
-        if s.startswith("- ") and len(s) > 20:
-            return s[2:180]
+        if line.strip().startswith("- "):
+            snip = _clean_context(line)
+            if len(snip) > 20:
+                return snip[:180]
     return ""
+
+
+def _is_draft(note_body: str) -> bool:
+    fm = re.match(r"\A---\s*\n(.*?)\n---", note_body or "", re.DOTALL)
+    return bool(fm and re.search(r'(?m)^status:\s*"?draft"?\s*$', fm.group(1)))
 
 
 def _patch_wiki_sources_and_context(
@@ -658,6 +679,8 @@ def incremental_update_wiki_from_note(
     rel = _normalize_vault_rel(note_rel)
     if not rel or rel.startswith("Wiki/"):
         return {"ok": True, "updated": [], "skipped": "wiki_or_empty"}
+    if placeholder_count(note_body) or agent_status_hits(note_body) or _is_draft(note_body):
+        return {"ok": True, "updated": [], "skipped": "draft_or_placeholder"}
     index = wiki_index(vault)
     if not index:
         return {"ok": True, "updated": [], "skipped": "no_wiki"}

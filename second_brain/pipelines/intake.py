@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from .. import config
 from ..harness import run_agent_loop
-from ..jev_judge import judge_intake_route
+from ..decisions_judge import judge_intake_route
 from ..tools import tool_obsidian_get, tool_obsidian_put, tool_vault_rag
 
 
@@ -283,7 +283,7 @@ End with family and PATH lines.
 """
             item = state.setdefault("items", {}).setdefault(rel, {})
             try:
-                # Optional Jev pre-gate: family hint + should_write (never sends Важно paths).
+                # Optional Decisions pre-gate: family hint + should_write (never sends Важно paths).
                 pre = judge_intake_route(
                     family="Ideas",
                     summary=excerpt[:1500],
@@ -304,14 +304,14 @@ End with family and PATH lines.
                             "sha1": digest,
                             "family": pre.get("suggested_family"),
                             "artifact": review_rel,
-                            "write_backend": "jev-gate",
+                            "write_backend": "decisions-gate",
                             "updated_at": now_utc(),
                             "error": None,
-                            "jev": pre,
+                            "decisions": pre,
                         }
                     )
                     reviewed += 1
-                    logging.info("Intake Jev review %s family=%s", rel, pre.get("suggested_family"))
+                    logging.info("Intake Decisions review %s family=%s", rel, pre.get("suggested_family"))
                     save_state(vault, state)
                     if pause_ms:
                         time.sleep(pause_ms / 1000.0)
@@ -319,7 +319,7 @@ End with family and PATH lines.
 
                 suggested = pre.get("suggested_family") if not pre.get("disabled") else None
                 if suggested and suggested in live_families():
-                    task += f"\n\nJEV_HINT_FAMILY={suggested}\n"
+                    task += f"\n\nDECISION_HINT_FAMILY={suggested}\n"
 
                 result = _compat_call(
                     run_agent_loop,
@@ -352,7 +352,7 @@ End with family and PATH lines.
                             "write_backend": "langgraph-obsidian",
                             "updated_at": now_utc(),
                             "error": None,
-                            "jev": pre,
+                            "decisions": pre,
                         }
                     )
                     reviewed += 1
@@ -366,7 +366,7 @@ End with family and PATH lines.
                             "write_backend": "langgraph-obsidian",
                             "updated_at": now_utc(),
                             "error": None,
-                            "jev": pre,
+                            "decisions": pre,
                         }
                     )
                     promoted += 1

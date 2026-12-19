@@ -1,8 +1,75 @@
 from __future__ import annotations
 
+import datetime as dt
+import json
+import logging
+import re
 from pathlib import Path
 
 from . import config
+
+_SECRET_PATTERNS = (
+    ("recovery_phrase", re.compile(r"(?i)(recovery key|ключ восстановления|seed phrase|сид-фраз|mnemonic phrase|приватный ключ)")),
+    ("credential_assignment", re.compile(r"(?i)\b(password|passwd|пароль|api[_-]?key|secret[_-]?key|access[_-]?token)\b\s*[:=]\s*\S{6,}")),
+    ("private_key_block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("provider_token", re.compile(r"\b(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})\b")),
+)
+_BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{32,100}={0,2}(?![A-Za-z0-9+/=])")
+_HIT_NAMES = frozenset(
+    {
+        "recovery_phrase",
+        "credential_assignment",
+        "private_key_block",
+        "provider_token",
+        "base64_key",
+    }
+)
+
+
+def _looks_like_key(token: str) -> bool:
+    # Paths and slugs also match the base64 alphabet; real keys mix cases, digits and +/= padding.
+    return (
+        ("+" in token or token.endswith("="))
+        and any(c.isdigit() for c in token)
+        and any(c.isupper() for c in token)
+        and any(c.islower() for c in token)
+    )
+
+
+def secret_hits(text: str) -> list[str]:
+    hits = [name for name, pattern in _SECRET_PATTERNS if pattern.search(text or "")]
+    if any(_looks_like_key(m.group(0)) for m in _BASE64_RE.finditer(text or "")):
+        hits.append("base64_key")
+    return hits
+
+
+def _public_hit_names(hits: list[str]) -> list[str]:
+    return [name for name in hits if name in _HIT_NAMES]
+
+
+def flag_needs_review(vault: Path, rel: str, *, reason: str, hits: list[str]) -> None:
+    path = vault / "Raw" / "_machine" / "needs-review.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    labels = _public_hit_names(hits)
+    row = {
+        "ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "rel": rel,
+        "reason": reason,
+        "hits": labels,
+    }
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    logging.warning("kept %s for review: %s (%s hit kinds)", rel, reason, len(labels))
+
+
+def raw_delete_blocked(vault: Path, rel: str) -> bool:
+    path = vault / rel
+    if not rel.startswith("Raw/") or not path.is_file():
+        return False
+    hits = secret_hits(path.read_text(encoding="utf-8", errors="replace"))
+    if hits:
+        flag_needs_review(vault, rel, reason="secrets", hits=hits)
+    return bool(hits)
 
 def resolve_path(path_str: str) -> Path:
     path = Path(path_str).expanduser()

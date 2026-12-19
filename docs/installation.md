@@ -23,6 +23,7 @@ pip install -r requirements.txt
 | `httpx` | HTTP к REST и провайдеру |
 | `sentence-transformers`, `numpy` | Локальные эмбеддинги для `vault_rag` |
 | `faiss-cpu` (опционально) | `vault.rag.vec_index: faiss_ivf` — IVF + e-means центроиды |
+| GigaAM (опционально) | STT `models.stt: v4_rnnt` — локально (`pip install` из [GigaAM](https://github.com/salute-developers/GigaAM)) или OpenAI-compatible `/audio/transcriptions` |
 | `headroom-ai` | Сжатие контекста в агентном цикле |
 | `python-docx` | Конвертация DOCX |
 | `pymupdf`, `pymupdf4llm` | Конвертация PDF → markdown |
@@ -36,7 +37,7 @@ cp .env.example .env
 cp config/second_brain.example.yaml config/second_brain.yaml
 ```
 
-В `.env` — URL провайдера, ключи, путь к vault. В YAML — id моделей и тулы. См. [configuration.md](configuration.md).
+В `.env` — URL провайдера, ключи, путь к vault. В YAML — id моделей и тулы. Пошагово: [user-setup.md](user-setup.md). Список ключей: [configuration.md](configuration.md).
 
 ## Obsidian Local REST API
 

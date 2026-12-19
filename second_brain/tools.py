@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -196,16 +197,16 @@ def tool_web_search(query: str, max_results: int = 5) -> str:
     with urllib.request.urlopen(req, timeout=45) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     rows = []
-    # Fetch a few extra so JEV can drop junk without starving the agent.
+    # Fetch a few extra so Decisions can drop junk without starving the agent.
     for item in data.get("results", [])[: max_results + 4]:
         rows.append(f"- {item.get('title')}\n  {item.get('url')}\n  {(item.get('content') or '')[:240]}")
     raw = "\n".join(rows) if rows else "No results"
     if raw == "No results":
         return raw
     try:
-        from .link_verify import jev_filter_searx_snippets
+        from .link_verify import decisions_filter_searx_snippets
 
-        filtered = jev_filter_searx_snippets(query, raw, force=False)
+        filtered = decisions_filter_searx_snippets(query, raw, force=False)
         # Keep at most max_results blocks after filter.
         blocks: list[str] = []
         cur: list[str] = []
@@ -329,19 +330,31 @@ def tool_obsidian_list(path: str = "") -> str:
         return f"http=200\n{json.dumps({'files': files[:250]}, ensure_ascii=False)}"
 
 
-def tool_obsidian_get(path: str) -> str:
+def _page_body(rel: str, body: str, offset: int, max_chars: int) -> str:
+    start = max(0, min(int(offset or 0), len(body)))
+    end = start + max(500, int(max_chars or 12000))
+    chunk = body[start:end]
+    if end < len(body):
+        chunk += (
+            f"\n...[excerpt {start}-{end} of {len(body)} chars; "
+            f'obsidian_get(path="{rel}", offset={end}) for more]'
+        )
+    return chunk
+
+
+def tool_obsidian_get(path: str, offset: int = 0, max_chars: int = 12000) -> str:
     rel = path.strip().lstrip("/")
     if not rel:
         raise ValueError("path is required")
     try:
         status, body = obsidian_request("GET", f"/vault/{vault_url_path(rel)}", accept="text/markdown", timeout=5)
-        return f"http={status}\n{body[:12000]}"
+        return f"http={status}\n{_page_body(rel, body, offset, max_chars)}"
     except Exception:  # noqa: BLE001
         _vault, target = _vault_fs_path(rel)
         if not target.is_file():
             return f"http=404\nNot found: {rel}"
         body = target.read_text(encoding="utf-8", errors="replace")
-        return f"http=200\n{body[:12000]}"
+        return f"http=200\n{_page_body(rel, body, offset, max_chars)}"
 
 
 def tool_obsidian_search(query: str, max_results: int = 10) -> str:
@@ -374,12 +387,40 @@ def tool_obsidian_search(query: str, max_results: int = 10) -> str:
         return f"http=200\n{json.dumps(hits, ensure_ascii=False)}"
 
 
+_RAG_CYCLE: dict[str, str] | None = None
+
+
+@contextlib.contextmanager
+def vault_rag_cycle_cache():
+    global _RAG_CYCLE
+    _RAG_CYCLE = {}
+    try:
+        yield
+    finally:
+        _RAG_CYCLE = None
+
+
 def tool_vault_rag(query: str, k: int = 8) -> str:
     """Hybrid semantic+FTS search over the curated second-brain vault index."""
     from . import vault_rag
 
+    from .mainw_forensics import snapshot_call_context
+
+    phase = str(snapshot_call_context().get("phase") or "")
+    if phase.startswith("curate-research"):
+        k = min(int(k or 3), 3)
+    cache = _RAG_CYCLE
+    key = f"{k}:{' '.join(query.casefold().split())}"
+    if cache is not None and key in cache:
+        return "(repeat of an earlier vault_rag query this cycle; same hits)\n" + cache[key][:600]
     hits = vault_rag.search(config.vault_root(), query, k=k)
-    return vault_rag.format_hits(hits)
+    if phase.startswith("curate-research"):
+        out = vault_rag.format_hits_compact(hits)
+    else:
+        out = vault_rag.format_hits(hits)
+    if cache is not None:
+        cache[key] = out
+    return out
 
 
 def tool_wiki_toc(query: str = "", kind: str = "", max_items: int = 60) -> str:
@@ -819,6 +860,10 @@ def tool_vault_delete_safe(path: str) -> str:
     _vault, local = _vault_fs_path(rel)
     if local.is_dir():
         raise PermissionError("vault_delete_safe: directories not supported")
+    from .safety import raw_delete_blocked
+
+    if raw_delete_blocked(_vault, rel):
+        raise PermissionError(f"vault_delete_safe: {rel} contains secrets, kept as needs_review")
     _best_effort_snapshot(rel, op="delete", command="vault_delete_safe")
     try:
         status, _body = obsidian_request(
@@ -1090,8 +1135,11 @@ def build_tools(
     target_note: str = "",
     allowed_write_paths: set[str] | None = None,
     max_written_notes: int = 1,
+    read_max_chars: int = 0,
+    reasoning_state: dict[str, str] | None = None,
 ) -> list[Any]:
     written_vault_notes: set[str] = set()
+    note_read_chars = int(read_max_chars) if read_max_chars and int(read_max_chars) > 0 else 12000
     target_note_s = (target_note or "").replace("\\", "/").strip().lstrip("/")
     allowed_norm: set[str] = set()
     if allowed_write_paths:
@@ -1194,9 +1242,9 @@ def build_tools(
         return _wrap("obsidian_list", lambda **_: tool_obsidian_list(path))()
 
     @tool
-    def obsidian_get(path: str) -> str:
-        """Read a note from the Obsidian vault."""
-        return _wrap("obsidian_get", lambda **_: tool_obsidian_get(path))()
+    def obsidian_get(path: str, offset: int = 0) -> str:
+        """Read a note from the Obsidian vault. Long notes are paged: pass offset to continue."""
+        return _wrap("obsidian_get", lambda **_: tool_obsidian_get(path, offset, note_read_chars))()
 
     @tool
     def obsidian_search(query: str, max_results: int = 10) -> str:
@@ -1413,6 +1461,28 @@ def build_tools(
         token_budget_calc,
         python_calc,
     ]
+
+    if reasoning_state is not None:
+
+        @tool
+        def set_reasoning(level: str, reason: str = "") -> str:
+            """Set your own reasoning depth for the NEXT model calls: off, low, medium or high.
+
+            Use off/low for routing, lookups and simple JSON decisions; medium/high for ambiguous
+            plans, conflicting metrics or multi-step trade-offs. Stays in effect until changed.
+            """
+            def _set(**_: Any) -> str:
+                from .llm import REASONING_LEVELS
+
+                lvl = (level or "").strip().lower()
+                if lvl not in REASONING_LEVELS:
+                    return f"TOOL_ERROR set_reasoning level must be one of {', '.join(REASONING_LEVELS)}"
+                reasoning_state["level"] = lvl
+                return f"reasoning={lvl}"
+
+            return _wrap("set_reasoning", _set)()
+
+        tools.append(set_reasoning)
 
     if enable_delegate and broker is not None:
         parent_target_note = target_note_s

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import re
-from typing import Any
+import time
+from typing import Any, Callable, TypeVar
 
 from langchain_openai import ChatOpenAI
 
@@ -13,6 +15,42 @@ from .mainw_forensics import forensics_active, get_forensics_callbacks, set_call
 
 THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 THINK_CAPTURE_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+
+_TRANSIENT_STATUS = frozenset({500, 502, 503, 504})
+_TRANSIENT_NAMES = frozenset({"APIConnectionError", "ConnectError", "RemoteProtocolError"})
+_T = TypeVar("_T")
+
+
+def is_transient_upstream_error(exc: BaseException) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status in _TRANSIENT_STATUS or type(exc).__name__ in _TRANSIENT_NAMES
+
+
+def call_with_upstream_retry(fn: Callable[[], _T], *, phase: str, attempts: int = 2) -> _T:
+    # Read timeouts are not retried: llama-server keeps prefilling the abandoned prompt.
+    # 5xx / connection errors mean the slot was already killed (slot-watchdog, ZT blip), so one retry is safe.
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001
+            if attempt >= attempts or not is_transient_upstream_error(exc):
+                raise
+            logging.warning(
+                "[llm] transient upstream error phase=%s attempt=%s/%s: %s", phase, attempt, attempts, exc
+            )
+            config.invalidate_api_base_cache()
+            deadline = time.monotonic() + 180.0
+            while time.monotonic() < deadline:
+                if config.probe_api_base(config.api_base(), timeout=8.0):
+                    break
+                time.sleep(10.0)
+    raise AssertionError("unreachable")
+
+
+def invoke_with_upstream_retry(chat: Any, msgs: list[Any], *, phase: str, attempts: int = 2) -> Any:
+    return call_with_upstream_retry(lambda: chat.invoke(msgs), phase=phase, attempts=attempts)
 
 
 def _is_inkling_model(model: str) -> bool:
@@ -28,12 +66,22 @@ def _is_inkling_model(model: str) -> bool:
     return bool(agent and (agent == mid or agent in mid or mid in agent))
 
 
-def _thinking_chat_template_kwargs(model: str, *, thinking: bool) -> dict[str, Any]:
+REASONING_LEVELS = ("off", "low", "medium", "high")
+
+
+def reasoning_chat_template_kwargs(model: str, level: str) -> dict[str, Any]:
+    lvl = (level or "off").strip().lower()
+    if lvl not in REASONING_LEVELS:
+        lvl = "medium"
     # Inkling chat template: reasoning_effort only (no enable_thinking).
-    # Qwen/others: enable_thinking boolean.
+    # Qwen/others: enable_thinking boolean, no graded effort.
     if _is_inkling_model(model):
-        return {"reasoning_effort": "medium" if thinking else "none"}
-    return {"enable_thinking": bool(thinking)}
+        return {"reasoning_effort": "none" if lvl == "off" else lvl}
+    return {"enable_thinking": lvl != "off"}
+
+
+def _thinking_chat_template_kwargs(model: str, *, thinking: bool) -> dict[str, Any]:
+    return reasoning_chat_template_kwargs(model, "medium" if thinking else "off")
 
 
 def openai_client_kwargs(

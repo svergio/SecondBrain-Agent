@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from typing import Any, Callable
 
 from langchain.agents import create_agent
@@ -24,7 +25,14 @@ from .context_compress import (
     headroom_enabled,
     headroom_model_limit,
 )
-from .llm import extract_reasoning_text, finish_reason_of, make_chat_openai
+from .llm import (
+    call_with_upstream_retry,
+    extract_message_text,
+    extract_reasoning_text,
+    finish_reason_of,
+    make_chat_openai,
+    reasoning_chat_template_kwargs,
+)
 from .skills import skills_catalog_block
 from .thinking import SequentialThinkingSession
 from .tools import build_tools, http_json, obsidian_request
@@ -52,6 +60,21 @@ DOOM_LOOP_LANDING_MSG = (
     "The same tool was called with identical arguments 3 times. "
     "Tools are disabled. Respond with text only summarizing gathered results "
     "and what remains unfinished. Do NOT retry the same tool call."
+)
+
+DELIVERABLE_LANDING_MSG = (
+    "CRITICAL - TOOLS DISABLED\n"
+    "The tool budget for this task is spent. Do NOT make tool calls.\n"
+    "Reply now with the final deliverable itself, built from the tool results above: {deliverable}\n"
+    "Do not summarize progress, do not list remaining tasks, do not ask to continue. "
+    "If some detail is missing, write the deliverable anyway with what you have."
+)
+
+_LANDING_MARKER = "CRITICAL - "
+
+FANOUT_DEFERRED_MSG = (
+    "DEFERRED: more than {cap} tool calls in one turn; this call was not run. "
+    "Read the results you already have first, then re-request only what is still needed."
 )
 
 CONTINUE_AFTER_OUTPUT_LIMIT = (
@@ -215,10 +238,40 @@ class ToolBudgetMiddleware(AgentMiddleware):
 
     tools = ()
 
-    def __init__(self, *, max_tool_steps: int, counter: dict[str, int]) -> None:
+    def __init__(
+        self,
+        *,
+        max_tool_steps: int,
+        counter: dict[str, int],
+        max_parallel_tools: int = 0,
+        deliverable: str = "",
+    ) -> None:
         self.max_tool_steps = max(0, int(max_tool_steps))
+        self.max_parallel_tools = max(0, int(max_parallel_tools))
         self.counter = counter
+        self.deliverable = (deliverable or "").strip()
         self._call_sigs: list[str] = []
+
+    def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        cap = self.max_parallel_tools
+        if cap <= 0:
+            return handler(request)
+        call = request.tool_call or {}
+        call_id = call.get("id")
+        state = request.state
+        msgs = state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
+        for m in reversed(list(msgs or [])):
+            if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
+                ids = [c.get("id") for c in m.tool_calls]
+                if call_id in ids and ids.index(call_id) >= cap:
+                    self.counter["deferred"] = int(self.counter.get("deferred") or 0) + 1
+                    return ToolMessage(
+                        content=FANOUT_DEFERRED_MSG.format(cap=cap),
+                        tool_call_id=call_id,
+                        name=call.get("name"),
+                    )
+                break
+        return handler(request)
 
     def note_tool_call(self, name: str, args: Any = None) -> bool:
         """Record a tool call; return True if doom-loop tripped (3 identical)."""
@@ -294,17 +347,55 @@ class ToolBudgetMiddleware(AgentMiddleware):
         if n < self.max_tool_steps and not doom:
             return handler(request)
 
-        landing = DOOM_LOOP_LANDING_MSG if doom else TOOL_BUDGET_LANDING_MSG
+        if self.deliverable:
+            landing = DELIVERABLE_LANDING_MSG.format(deliverable=self.deliverable)
+        else:
+            landing = DOOM_LOOP_LANDING_MSG if doom else TOOL_BUDGET_LANDING_MSG
         if not (
             msgs
             and isinstance(msgs[-1], HumanMessage)
-            and (TOOL_BUDGET_LANDING_MSG in str(getattr(msgs[-1], "content", "") or "")
-                 or DOOM_LOOP_LANDING_MSG in str(getattr(msgs[-1], "content", "") or ""))
+            and str(getattr(msgs[-1], "content", "") or "").startswith(_LANDING_MARKER)
         ):
             msgs = msgs + [HumanMessage(content=landing)]
 
         # Keep tool schemas so provider KV-cache for system+tools prefix stays warm.
         return handler(request.override(messages=msgs, tool_choice="none"))
+
+
+class ReasoningMiddleware(AgentMiddleware):
+    """Apply the level the model picked via set_reasoning to each subsequent LLM call."""
+
+    tools = ()
+
+    def __init__(self, *, model: str, state: dict[str, str]) -> None:
+        self.model = model
+        self.state = state
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        level = self.state.get("level")
+        if not level:
+            return handler(request)
+        settings = dict(request.model_settings or {})
+        settings["extra_body"] = {"chat_template_kwargs": reasoning_chat_template_kwargs(self.model, level)}
+        return handler(request.override(model_settings=settings))
+
+
+class UpstreamRetryMiddleware(AgentMiddleware):
+    tools = ()
+
+    def __init__(self, *, phase: str) -> None:
+        self.phase = phase
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        return call_with_upstream_retry(lambda: handler(request), phase=self.phase)
 
 
 def _default_system() -> str:
@@ -350,6 +441,47 @@ def _ai_text_preview(msg: AIMessage) -> str:
     from .llm import extract_message_text
 
     return (extract_message_text(msg, record_usage=False) or "")[:400]
+
+
+class _AgentStepLog:
+    def __init__(self, agent_name: str, *, seen: int) -> None:
+        self.agent_name = agent_name
+        self.seen = seen
+        self.step = 0
+
+    def update(self, messages: list[Any]) -> None:
+        # Context compaction can shrink the list; then only the tail after the cut is new.
+        fresh = messages[self.seen :] if len(messages) >= self.seen else messages[-1:]
+        self.seen = len(messages)
+        for msg in fresh:
+            if isinstance(msg, AIMessage):
+                thought = (extract_reasoning_text(msg) or _ai_text_preview(msg) or "")[:160]
+                calls = getattr(msg, "tool_calls", None) or []
+                for call in calls:
+                    self.step += 1
+                    log.info(
+                        "[agent-step] agent=%s step=%s tool=%s args=%s thought=%s",
+                        self.agent_name,
+                        self.step,
+                        call.get("name"),
+                        json.dumps(call.get("args") or {}, ensure_ascii=False)[:240],
+                        thought,
+                    )
+                if not calls:
+                    log.info(
+                        "[agent-step] agent=%s answer chars=%s thought=%s",
+                        self.agent_name,
+                        len(extract_message_text(msg, record_usage=False) or ""),
+                        thought,
+                    )
+            elif isinstance(msg, ToolMessage):
+                content = msg.content if isinstance(msg.content, str) else str(msg.content)
+                log.info(
+                    "[agent-step] agent=%s result tool=%s chars=%s",
+                    self.agent_name,
+                    getattr(msg, "name", None) or "-",
+                    len(content),
+                )
 
 
 def _build_trace(messages: list[Any]) -> list[dict[str, Any]]:
@@ -534,6 +666,20 @@ def _continue_truncated_answer(
     return "".join(chunks), working
 
 
+def _landing_deliverable(
+    target_note: str,
+    required_headings: list[str] | tuple[str, ...] | None,
+    final_format: str,
+) -> str:
+    if final_format.strip():
+        return final_format.strip()
+    heads = [h.strip() for h in (required_headings or ()) if (h or "").strip()]
+    if not heads and not target_note:
+        return ""
+    what = f"the complete document for {target_note}" if target_note else "the complete document"
+    return what + (f" with every required section: {', '.join(heads)}" if heads else "")
+
+
 def run_agent_loop(
     task: str,
     model: str = "",
@@ -559,16 +705,27 @@ def run_agent_loop(
     max_written_notes: int = 1,
     required_headings: list[str] | tuple[str, ...] | None = None,
     timeout: float | None | object = _TIMEOUT_UNSET,
+    max_parallel_tools: int = 0,
+    read_max_chars: int = 0,
+    summarize_trigger_tokens: int = 0,
+    final_format: str = "",
+    deadline_sec: float = 0,
 ) -> dict[str, Any]:
     thinking_session = SequentialThinkingSession()
-    tool_step: dict[str, int] = {"n": 0, "doom_loop": 0}
+    tool_step: dict[str, int] = {"n": 0, "doom_loop": 0, "deferred": 0}
     chosen = (model or config.default_model()).strip()
     use_history = history_enabled() if enable_history is None else bool(enable_history)
     sid = (session_id or "").strip() or (default_session_id(agent_name, run_id) if use_history else "")
     want_delegate = _should_enable_delegate(chosen, enable_delegate) and broker is not None
     use_thinking = _resolve_thinking(agent_name, thinking)
-    budget_mw = ToolBudgetMiddleware(max_tool_steps=max_steps, counter=tool_step)
     target_note_s = (target_note or "").strip()
+    budget_mw = ToolBudgetMiddleware(
+        max_tool_steps=max_steps,
+        counter=tool_step,
+        max_parallel_tools=max_parallel_tools,
+        deliverable=_landing_deliverable(target_note_s, required_headings, final_format),
+    )
+    reasoning_state: dict[str, str] | None = {} if "set_reasoning" in (include_tools or ()) else None
 
     def on_tool(name: str) -> None:
         tool_step["n"] += 1
@@ -609,6 +766,11 @@ def run_agent_loop(
             "\n\n# Harness\n",
             "- Run independent tool calls in parallel when they do not depend on each other.\n",
         ]
+        if "set_reasoning" in tools_set:
+            harness_lines.append(
+                "- You control your own reasoning depth: call set_reasoning(level=off|low|medium|high) "
+                "before hard decisions (higher) or routine ones (lower); thinking costs time and slots.\n"
+            )
         if "todowrite" in tools_set or "todoread" in tools_set:
             harness_lines.append(
                 "- Use todowrite/todoread for multi-step plans; mark items in_progress and completed.\n"
@@ -624,13 +786,16 @@ def run_agent_loop(
             )
         resolved_system += "".join(harness_lines)
 
-    # Rough input estimate for dynamic room (refined after headroom if present)
-    est_input = max(500, (len(resolved_system) + len(task)) // 4)
+    from .chat_slots import available_context_tokens, estimate_prompt_tokens
+
+    est_input = max(500, estimate_prompt_tokens(len(resolved_system) + len(task)))
     dyn_max = compute_dynamic_output_limit(
         max_tokens,
         input_tokens=est_input,
-        context_limit=headroom_model_limit(),
+        context_limit=available_context_tokens(headroom_model_limit()),
     )
+    if "curate-research" in (agent_name or "").lower() or "curate_research" in (agent_name or "").lower():
+        dyn_max = min(dyn_max, max(1, int(max_tokens or dyn_max)))
 
     provider_timeout = float(config.provider_timeout_sec())
     # timeout=_TIMEOUT_UNSET → adaptive/pipeline; explicit None/0 → 24h; else seconds.
@@ -641,18 +806,28 @@ def run_agent_loop(
             pipe_name = "hybrid_planner"
         elif "wiki-write" in an or an.startswith("wiki"):
             pipe_name = "wiki_write"
+        elif "curate-research" in an or "curate_research" in an:
+            pipe_name = "curate_research"
         elif "curate-write" in an or "curate_write" in an or "curate-repair" in an:
             pipe_name = "curate_write"
         elif "thought" in an:
             pipe_name = "thought_write"
         elif "delegate-inkling" in an or "inkling" in an:
             pipe_name = "wiki_write"
-        use_timeout = config.adaptive_chat_timeout_sec(
-            pipeline=pipe_name,
-            steps=max_steps,
-            input_chars=len(resolved_system) + len(task),
-            env_override=config.env("HYBRID_PLANNER_TIMEOUT_SEC", "") if pipe_name == "hybrid_planner" else "",
-        )
+        if pipe_name == "curate_research":
+            use_timeout = config.research_call_timeout_sec(
+                input_chars=max(
+                    len(resolved_system) + len(task), config.chat_slot_max_chars()
+                ),
+                max_tokens=dyn_max,
+            )
+        else:
+            use_timeout = config.adaptive_chat_timeout_sec(
+                pipeline=pipe_name,
+                steps=max_steps,
+                input_chars=len(resolved_system) + len(task),
+                env_override=config.env("HYBRID_PLANNER_TIMEOUT_SEC", "") if pipe_name == "hybrid_planner" else "",
+            )
         if not pipe_name and use_timeout < provider_timeout:
             use_timeout = provider_timeout
     elif timeout is None:
@@ -661,6 +836,8 @@ def run_agent_loop(
         use_timeout = float(timeout)  # type: ignore[arg-type]
         if use_timeout <= 0:
             use_timeout = 86400.0
+    if deadline_sec > 0:
+        use_timeout = min(use_timeout, float(deadline_sec))
     # Long MoE thinks: never HTTP-retry the full window (was 600+600=20min then fail).
     llm_retries = config.chat_http_retries(use_timeout)
 
@@ -698,6 +875,8 @@ def run_agent_loop(
         "target_note": target_note_s,
         "allowed_write_paths": allowed_write_paths,
         "max_written_notes": max_written_notes,
+        "read_max_chars": read_max_chars,
+        "reasoning_state": reasoning_state,
     }
     try:
         bt_params = inspect.signature(build_tools).parameters
@@ -714,9 +893,13 @@ def run_agent_loop(
             HeadroomCompressMiddleware(
                 model_name=chosen or config.decision_model(),
                 protect_recent=4,
+                summarize_trigger_tokens=summarize_trigger_tokens,
             )
         )
+    if reasoning_state is not None:
+        middleware.append(ReasoningMiddleware(model=chosen, state=reasoning_state))
     middleware.append(budget_mw)
+    middleware.append(UpstreamRetryMiddleware(phase=agent_name))
 
     agent = create_agent(
         model=llm,
@@ -731,32 +914,31 @@ def run_agent_loop(
         prior = load_session_messages(sid)
     invoke_messages: list[Any] = list(prior) + [HumanMessage(content=grounded_task)]
 
+    # Streamed so a timeout or deadline still returns the tool results gathered so far.
+    result: dict[str, Any] = {"messages": invoke_messages}
+    started = time.monotonic()
+    step_log = _AgentStepLog(agent_name, seen=len(invoke_messages))
     try:
-        result = agent.invoke(
+        for result in agent.stream(
             {"messages": invoke_messages},
             config={"recursion_limit": max(64, max_steps * 12)},
-        )
+            stream_mode="values",
+        ):
+            step_log.update(list(result.get("messages") or []))
+            if deadline_sec > 0 and time.monotonic() - started > deadline_sec:
+                raise TimeoutError(f"deadline {deadline_sec:.0f}s exceeded")
     except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
             "error": f"langgraph error: {exc}",
             "mode": "langgraph",
             "thoughtHistoryLength": len(thinking_session.thought_history),
-            "trace": [],
+            "trace": _build_trace(list(result.get("messages") or [])),
             "session_id": sid or None,
         }
 
     messages = list(result.get("messages") or [])
     trace = _build_trace(messages)
-    for entry in trace:
-        if entry.get("reasoning") or entry.get("tool"):
-            log.info(
-                "[agent-step] agent=%s step=%s thought=%s tools=%s",
-                agent_name,
-                entry.get("step"),
-                (entry.get("reasoning") or entry.get("text") or "")[:160],
-                entry.get("tool") or "-",
-            )
 
     answer, messages = _continue_truncated_answer(
         llm=llm,
@@ -795,6 +977,7 @@ def run_agent_loop(
         "session_id": sid or None,
         "max_tokens": dyn_max,
         "doom_loop": bool(tool_step.get("doom_loop")),
+        "deferred_tools": int(tool_step.get("deferred") or 0),
     }
 
 
