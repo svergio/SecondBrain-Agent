@@ -59,6 +59,15 @@ def test_raw_with_secrets_is_kept_and_flagged(vault: Path) -> None:
     rows = _review_rows(vault)
     assert [r["rel"] for r in rows] == [rel]
     assert rows[0]["reason"] == "secrets"
+    dumped = json.dumps(rows, ensure_ascii=False)
+    assert "Zk/9fQe3TnW1" not in dumped
+    assert set(rows[0]["hits"]) <= {
+        "recovery_phrase",
+        "credential_assignment",
+        "private_key_block",
+        "provider_token",
+        "base64_key",
+    }
 
 
 def test_plain_raw_is_still_deleted(vault: Path) -> None:

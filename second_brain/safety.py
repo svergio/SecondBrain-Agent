@@ -15,6 +15,15 @@ _SECRET_PATTERNS = (
     ("provider_token", re.compile(r"\b(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})\b")),
 )
 _BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{32,100}={0,2}(?![A-Za-z0-9+/=])")
+_HIT_NAMES = frozenset(
+    {
+        "recovery_phrase",
+        "credential_assignment",
+        "private_key_block",
+        "provider_token",
+        "base64_key",
+    }
+)
 
 
 def _looks_like_key(token: str) -> bool:
@@ -34,13 +43,23 @@ def secret_hits(text: str) -> list[str]:
     return hits
 
 
+def _public_hit_names(hits: list[str]) -> list[str]:
+    return [name for name in hits if name in _HIT_NAMES]
+
+
 def flag_needs_review(vault: Path, rel: str, *, reason: str, hits: list[str]) -> None:
     path = vault / "Raw" / "_machine" / "needs-review.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    row = {"ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "rel": rel, "reason": reason, "hits": hits}
+    labels = _public_hit_names(hits)
+    row = {
+        "ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "rel": rel,
+        "reason": reason,
+        "hits": labels,
+    }
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-    logging.warning("kept %s for review: %s (%s)", rel, reason, ", ".join(hits))
+    logging.warning("kept %s for review: %s (%s)", rel, reason, ", ".join(labels))
 
 
 def raw_delete_blocked(vault: Path, rel: str) -> bool:
