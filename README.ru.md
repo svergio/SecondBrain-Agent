@@ -51,7 +51,11 @@ pip install -r requirements.txt
 
 cp .env.example .env
 cp config/second_brain.example.yaml config/second_brain.yaml
+```
 
+Заполните `.env` и id в `models:` по [docs/user-setup.md](docs/user-setup.md). Затем:
+
+```bash
 python scripts/second_brainctl.py status
 python scripts/second_brainctl.py curate-raw --max-files 10 --max-items 3
 python scripts/second_brainctl.py orchestrate-hybrid --once
@@ -102,7 +106,9 @@ Score считается из источников, символов, кода, 
 | [docs/architecture.md](docs/architecture.md) | Слои, broker, пайплайны, RAG |
 | [docs/getting-started.md](docs/getting-started.md) | Первый запуск |
 | [docs/installation.md](docs/installation.md) | Установка |
+| [docs/user-setup.md](docs/user-setup.md) | Как перенести проект на свой vault, сервер и id моделей |
 | [docs/configuration.md](docs/configuration.md) | `.env` / YAML |
+| [AGENTS.md](AGENTS.md) | Заметки для агентов, которые меняют этот репозиторий |
 | [docs/vault-rag.md](docs/vault-rag.md) | Гибридный поиск: FTS5 + эмбеддинги, RRF, IVF, rerank |
 | [docs/model-broker.md](docs/model-broker.md) | Фазы, ротация моделей, остановка, chat slots, калькулятор токенов |
 | [docs/skills.md](docs/skills.md) | Встроенные skills, allowlist, `list_skills` / `load_skill` |
