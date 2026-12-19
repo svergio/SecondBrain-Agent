@@ -794,6 +794,8 @@ def run_agent_loop(
         input_tokens=est_input,
         context_limit=available_context_tokens(headroom_model_limit()),
     )
+    if "curate-research" in (agent_name or "").lower() or "curate_research" in (agent_name or "").lower():
+        dyn_max = min(dyn_max, max(1, int(max_tokens or dyn_max)))
 
     provider_timeout = float(config.provider_timeout_sec())
     # timeout=_TIMEOUT_UNSET → adaptive/pipeline; explicit None/0 → 24h; else seconds.

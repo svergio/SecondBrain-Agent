@@ -122,8 +122,9 @@ pipelines:
     timeout_sec: 1500         # верхняя граница; вызов считается по размеру промпта
     tools: [vault_rag, obsidian_search, web_search, fetch_url]
   curate_research:
-    max_steps: 12             # вызовов тулов на шард
-    max_tokens: 640           # decode хода с тулами; код режет до 768
+    max_steps: 4              # вызовов тулов на шард; карточки закрывают вердикт
+    max_tokens: 640           # decode хода с тулами; харнес не поднимает выше запрошенного
+    max_parallel_tools: 4     # потолок параллельных тулов за ход
     max_candidates_per_shard: 10
     parallel_shards: 0        # 0 = до chat_slots, динамически по chat_slot_max_chars и KV
     timeout_sec: 3600         # потолок шарда; код поднимает пол по 3-wide prefill 30 tok/s и decode 7 tok/s

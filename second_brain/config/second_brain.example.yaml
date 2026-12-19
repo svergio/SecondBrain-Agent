@@ -140,8 +140,9 @@ pipelines:
     # An empty answer gets one tool-less final turn
     # (final_max_tokens, reasoning off), then NOISE/MERGE/KEEP lines are salvaged from the trace.
     # parallel_shards: 0 uses up to chat_slots workers, throttled dynamically by chat_slot_max_chars + KV.
-    max_steps: 12
+    max_steps: 4
     max_tokens: 640
+    max_parallel_tools: 4
     timeout_sec: 3600
     max_candidates_per_shard: 10
     parallel_shards: 0

@@ -79,6 +79,8 @@ def test_research_prompt_uses_disk_cards(tmp_path: Path, monkeypatch: pytest.Mon
     assert "Переведи резюме для LinkedIn" in captured["task"]
     assert "Here is the English version." in captured["task"]
     assert "obsidian_get" in captured["task"]
+    assert "at most two" in captured["task"].lower()
+    assert "once per candidate" in captured["task"].lower()
 
 
 def test_research_persists_shard_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -158,3 +160,51 @@ def test_research_vault_rag_hits_are_compact(monkeypatch: pytest.MonkeyPatch, tm
     assert "Homelab/iMac.md" in out
     assert long_snip not in out
     assert len(out) < 800
+
+
+def test_empty_research_falls_back_to_card_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "Raw").mkdir()
+    monkeypatch.setattr(cur, "existing_families_overview", lambda vault, max_titles=3: [])
+    monkeypatch.setattr(
+        cur,
+        "run_agent_loop",
+        lambda task, **kw: {"ok": True, "answer": "", "trace": []},
+    )
+    monkeypatch.setattr(cur, "_force_research_answer", lambda *a, **k: "")
+    digest = cur.research_curation_batch(
+        tmp_path,
+        [
+            {
+                "rel": "Raw/c00.md",
+                "title": "iMac Target Display",
+                "chars": 20,
+                "user_preview": "iMac",
+                "assistant_preview": "ok",
+                "decision_action_hint": "single_note",
+                "decision_family_hint": "Homelab",
+            }
+        ],
+        executor_model="inkling-2-mini",
+    )
+    assert "KEEP Raw/c00.md" in digest
+    assert "Homelab" in digest
+
+
+def test_research_vault_rag_caps_hit_count(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from second_brain import tools, vault_rag
+    from second_brain.mainw_forensics import clear_call_context, set_call_context
+
+    seen: dict[str, int] = {}
+
+    def fake_search(vault, query, k=8):
+        seen["k"] = k
+        return [{"path": "Homelab/iMac.md", "heading": "Display", "source": "fts", "score": 0.9, "snippet": "short"}]
+
+    monkeypatch.setattr(vault_rag, "search", fake_search)
+    monkeypatch.setattr(tools.config, "vault_root", lambda: tmp_path)
+    set_call_context(phase="curate-research", command="curate-raw")
+    try:
+        tools.tool_vault_rag("iMac Target Display", k=8)
+    finally:
+        clear_call_context()
+    assert seen["k"] <= 3

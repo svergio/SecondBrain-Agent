@@ -170,6 +170,35 @@ def test_agent_loop_deadline_stops_between_steps() -> None:
     assert _SlowAgent.steps <= 4
 
 
+def test_research_loop_does_not_raise_tool_turn_max_tokens() -> None:
+    from second_brain import harness as harness_mod
+
+    seen: dict[str, int] = {}
+
+    class _DoneAgent:
+        def stream(self, payload: dict[str, Any], **_k: Any):
+            yield {"messages": payload["messages"] + [AIMessage(content="KEEP Raw/c00.md | t | Homelab | -")]}
+
+    def fake_make(*_a: Any, **kw: Any):
+        seen["max_tokens"] = int(kw.get("max_tokens") or 0)
+        return MagicMock()
+
+    with patch.object(harness_mod, "create_agent", lambda **kw: _DoneAgent()):
+        with patch.object(harness_mod, "make_chat_openai", side_effect=fake_make):
+            with patch.object(harness_mod, "build_tools", return_value=[]):
+                with patch.dict(os.environ, {"SECOND_BRAIN_HEADROOM": "0"}, clear=False):
+                    harness_mod.run_agent_loop(
+                        "cards decide this shard",
+                        model="inkling-2-mini",
+                        max_steps=4,
+                        max_tokens=640,
+                        enable_history=False,
+                        enable_grounding=False,
+                        agent_name="curate-research",
+                    )
+    assert 0 < seen["max_tokens"] <= 768
+
+
 def test_research_timeouts_cover_3wide_inkling_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
     from second_brain import config
 

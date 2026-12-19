@@ -77,7 +77,7 @@ flowchart LR
 
 | Контекст | Ориентир `max_steps` | Заметки |
 |---|---|---|
-| `curate_research` | 12 на шард (≤10 кандидатов, до 3600 с) | роль `tools` собирает digest `NOISE / MERGE / KEEP` |
+| `curate_research` | 4 на шард (≤10 кандидатов, до 3600 с) | роль `tools` собирает digest `NOISE / MERGE / KEEP` |
 | `curate_decide` | 16 | JSON-план по digest и подсказкам Decisions |
 | `curate_write` | 6 | синтез заметки; гейт записи перед удалением Raw |
 | wiki / thought write | 8–10 | vault tools + проверка ссылок |

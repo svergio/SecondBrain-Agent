@@ -404,14 +404,16 @@ def tool_vault_rag(query: str, k: int = 8) -> str:
     """Hybrid semantic+FTS search over the curated second-brain vault index."""
     from . import vault_rag
 
+    from .mainw_forensics import snapshot_call_context
+
+    phase = str(snapshot_call_context().get("phase") or "")
+    if phase.startswith("curate-research"):
+        k = min(int(k or 3), 3)
     cache = _RAG_CYCLE
     key = f"{k}:{' '.join(query.casefold().split())}"
     if cache is not None and key in cache:
         return "(repeat of an earlier vault_rag query this cycle; same hits)\n" + cache[key][:600]
     hits = vault_rag.search(config.vault_root(), query, k=k)
-    from .mainw_forensics import snapshot_call_context
-
-    phase = str(snapshot_call_context().get("phase") or "")
     if phase.startswith("curate-research"):
         out = vault_rag.format_hits_compact(hits)
     else:

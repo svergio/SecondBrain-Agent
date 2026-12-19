@@ -269,7 +269,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
 
 _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
     "curate_decide": 16,
-    "curate_research": 12,
+    "curate_research": 4,
     "curate_stage": 32,
     "curate_write": 6,
     "wiki_extract": 8,
@@ -301,7 +301,7 @@ _PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
 # and an absolute summarize trigger (the ratio of a 200k window never fires in practice).
 _PIPELINE_INT_DEFAULTS: dict[str, dict[str, int]] = {
     "curate_research": {
-        "max_parallel_tools": 12,
+        "max_parallel_tools": 4,
         "read_max_chars": 2000,
         "context_summarize_max_input_tokens": 30000,
         "max_candidates_per_shard": 10,

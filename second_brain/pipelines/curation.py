@@ -683,8 +683,8 @@ def research_curation_batch(
         f"Candidates: {len(rows)}. The cards below usually decide NOISE vs KEEP on their own. "
         "Open a note (obsidian_get) only when its card cannot decide the verdict or the thread; "
         f"reads return the first ~{read_chars or 12000} chars, pass offset only if the head is not enough. "
-        f"Keep each turn to about 6-{fanout or 12} tool calls and prefer one compact vault_rag/vault_grep over many reads. "
-        "Check overlaps with existing wiki notes (wiki_toc / vault_rag / vault_grep) and spot threads that belong together.\n\n"
+        "Use at most two compact vault_rag or vault_grep calls for the whole shard, then answer. "
+        "Do not search once per candidate. Spot threads that belong together from the cards.\n\n"
         f"EXISTING_FAMILIES:\n{json.dumps(families, ensure_ascii=False, separators=(',', ':'))}\n\n"
         f"CANDIDATES:\n{json.dumps(rows, ensure_ascii=False, separators=(',', ':'))}\n\n"
         f"Final answer format, one line per finding, no tool calls, max 60 lines:\n{_RESEARCH_FORMAT}"
@@ -706,6 +706,7 @@ def research_curation_batch(
             enable_history=False,
             enable_grounding=False,
             enable_delegate=False,
+            thinking=False,
             timeout=config.research_call_timeout_sec(
                 input_chars=research_chars, max_tokens=research_tokens
             ),
@@ -732,6 +733,9 @@ def research_curation_batch(
     if not digest:
         digest = _salvage_research_lines(trace)
         source = "trace"
+    if not digest:
+        digest = _digest_from_cards(cards)
+        source = "cards"
     logging.info(
         "[curate-research] model=%s digest_chars=%s source=%s tool_calls=%s deferred=%s",
         emodel,
@@ -786,6 +790,22 @@ def _force_research_answer(model: str, task: str, trace: list[dict[str, Any]]) -
     except Exception as exc:  # noqa: BLE001
         logging.warning("[curate-research] forced final answer failed: %s", exc)
         return ""
+
+
+def _digest_from_cards(cards: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for row in cards:
+        rel = str(row.get("rel") or "").strip()
+        if not rel:
+            continue
+        title = str(row.get("title") or rel).replace("|", "/")
+        family = str(row.get("decision_family_hint") or "-").replace("|", "/")
+        hint = str(row.get("decision_action_hint") or "")
+        if hint == "delete_noise":
+            lines.append(f"NOISE {rel} | card: {title}")
+        else:
+            lines.append(f"KEEP {rel} | {title} | {family} | -")
+    return "\n".join(lines)
 
 
 def _salvage_research_lines(trace: list[dict[str, Any]]) -> str:
