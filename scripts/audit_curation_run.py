@@ -43,6 +43,14 @@ def _jsonl(path: Path) -> list[dict]:
     return rows
 
 
+def _log_line_time(line: str) -> dt.datetime | None:
+    match = re.match(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+    if not match:
+        return None
+    naive = dt.datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+    return naive.astimezone()
+
+
 def _row_time(row: dict) -> dt.datetime | None:
     raw = str(row.get("ts") or "")
     if not raw:
@@ -93,9 +101,16 @@ def audit(vault: Path, since: dt.datetime, log: Path | None) -> dict:
     digests: list[int] = []
     findings: list[int] = []
     if log and log.is_file():
-        text = log.read_text(encoding="utf-8", errors="replace")
-        digests = [int(x) for x in re.findall(r"\[curate-research\].*?digest_chars=(\d+)", text)]
-        findings = [int(x) for x in re.findall(r"\[curate-decide\].*?findings_chars=(\d+)", text)]
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            when = _log_line_time(line)
+            if when is not None and when < since:
+                continue
+            digest_hit = re.search(r"\[curate-research\].*?digest_chars=(\d+)", line)
+            if digest_hit:
+                digests.append(int(digest_hit.group(1)))
+            findings_hit = re.search(r"\[curate-decide\].*?findings_chars=(\d+)", line)
+            if findings_hit:
+                findings.append(int(findings_hit.group(1)))
 
     checks = {
         "no_placeholder_notes": not bad_notes,

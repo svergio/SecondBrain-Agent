@@ -16,10 +16,12 @@ for _p in (ROOT, ROOT / "tools"):
 
 
 def _load_dotenv() -> None:
-    """Personal tools/second_brain/.env only — not host local-llm-agent/.env."""
+    """Repo-root .env only — not the host project local-llm-agent/.env."""
     import os
 
-    path = ROOT / "tools" / "second_brain" / ".env"
+    path = ROOT / ".env"
+    if not path.is_file():
+        path = ROOT / "tools" / "second_brain" / ".env"
     if not path.is_file():
         return
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():

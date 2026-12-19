@@ -136,12 +136,13 @@ pipelines:
     # Inkling (tools model) walks the vault and returns a compact FINDINGS digest.
     # Qwen decide never sees tool JSON: it gets FINDINGS only and answers with the plan JSON.
     # One shard = at most max_candidates_per_shard candidates and max_steps tool calls.
-    # timeout_sec is the wall deadline per shard; an empty answer gets one tool-less final turn
+    # timeout_sec is the shard wall ceiling; code raises the floor for 3-wide Inkling prefill/decode.
+    # An empty answer gets one tool-less final turn
     # (final_max_tokens, reasoning off), then NOISE/MERGE/KEEP lines are salvaged from the trace.
     # parallel_shards: 0 uses up to chat_slots workers, throttled dynamically by chat_slot_max_chars + KV.
     max_steps: 12
-    max_tokens: 2048
-    timeout_sec: 300
+    max_tokens: 640
+    timeout_sec: 3600
     max_candidates_per_shard: 10
     parallel_shards: 0
     final_max_tokens: 1536

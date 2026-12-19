@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 — 2026-12-18
+## 1.0.0 — 2026-12-19
 
 First stable release. Closes the findings of the 2026-12-18 overnight hybrid run audit: 89 scaffold-only notes and 12 agent status reports were saved as finished notes and their Raw sources were deleted; research digests came back empty; decide and write calls hung on stalled upstream slots; SIGTERM took minutes.
 
@@ -10,14 +10,15 @@ First stable release. Closes the findings of the 2026-12-18 overnight hybrid run
 - **Drafts never delete Raw.** Raw is deleted only behind a note that passed the gate, and only after a snapshot in `Raw/_machine/revisions/` (`command: delete_raw_source`). If the snapshot fails, the file stays.
 - **Soft-landing message.** Agents with a deliverable (`target_note`, `required_headings` or `final_format`) get `DELIVERABLE_LANDING_MSG`, which asks for the deliverable and forbids summaries, remaining-task lists and continuation requests. Other agents keep the generic message.
 - **Decide output budget.** `pipelines.curate_decide.max_tokens` defaults to 4096 (was 8192); the decide prompt is kept under 25 000 characters.
-- **Research shard keys.** `pipelines.curate_research.min_candidates_per_shard` is replaced by `max_candidates_per_shard` (10). New keys: `parallel_shards` (0 = auto up to `chat_slots`, dynamically throttled by chars and unified KV), `final_max_tokens` (1536), `final_timeout_sec` (180). Defaults: `max_steps` 12, `timeout_sec` 300.
+- **Research shard keys.** `pipelines.curate_research.min_candidates_per_shard` is replaced by `max_candidates_per_shard` (10). New keys: `parallel_shards` (0 = auto up to `chat_slots`, dynamically throttled by chars and unified KV), `final_max_tokens` (1536), `final_timeout_sec` (180). Defaults: `max_steps` 12, `max_tokens` 640 (tool-turn decode cap 768), `timeout_sec` 3600. Shard count is capped at `chat_slots` so a typical batch stays one wave. Research call and shard timeouts are sized for 3-wide Inkling (30 tok/s prefill, 7 tok/s decode); yaml `timeout_sec` is a ceiling, and a leftover 300 s value cannot undercut that floor.
 - **`curate_write.max_steps`** defaults to 6 (was 3).
 - **JEV renamed to Decisions.** Modules `decisions_client` / `decisions_judge`, YAML section `decisions:` and role `models.decisions`, env `DECISIONS_*`, broker `run_decisions_batch`, `decisions_rerank_rag_hits`. Old `JEV_*` env names and the `jev` YAML keys are still read as aliases.
 
 ### Added
 
 - `curate-repair` command: restores sources of scaffold and status-report notes from `Экспорты чатов` into Raw, clears their strikes, marks the notes `status: "draft"`, strips broken `- Из [[…]]` lines in Wiki and reverts Wiki overwrites by revision prefix (`--revert-revisions`). Dry-run by default, `--apply` to write, idempotent.
-- `scripts/audit_curation_run.py`: checks a curate-raw run for placeholder notes, Raw deletes vs snapshots and verified sources, empty research digests and decide findings.
+- `scripts/audit_curation_run.py`: checks a curate-raw run for placeholder notes, Raw deletes vs snapshots and verified sources, empty research digests and decide findings. `--log` lines before `--since` are ignored.
+- Raw catalog cards: `raw-catalog.json` stores `user_preview` and `assistant_preview`; research reads those cards, uses compact `vault_rag` hits, and writes `Raw/_machine/research-digest.md`.
 - Secret guard (`safety.secret_hits`): Raw with recovery phrases, credential assignments, private-key blocks, provider tokens or key-like base64 is never auto-deleted and is listed in `Raw/_machine/needs-review.jsonl`.
 - Dynamic slot budgeting (`chat_slot(input_chars=…, max_tokens=…)`): parallel Qwen and Inkling calls share `pipelines.chat_slot_max_chars` (default 80 000) and `chat_slot_kv_tokens` (default 85% of `headroom_model_limit` under `--kv-unified`). Light tasks run 2-3 wide; oversized prompts automatically run solo, and `HeadroomCompressMiddleware` updates slot usage and remaining context live across ReAct turns.
 - `UpstreamRetryMiddleware` and `llm.call_with_upstream_retry`: one retry after an endpoint probe on 5xx and connection errors, in agent loops and one-shot calls. Read timeouts are not retried.

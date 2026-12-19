@@ -129,6 +129,68 @@ def raw_index_md_path(vault: Path) -> Path:
     return vault / "Raw" / "_machine" / "raw-index.md"
 
 
+def research_digest_path(vault: Path) -> Path:
+    return vault / "Raw" / "_machine" / "research-digest.md"
+
+
+_DIGEST_LOCK = threading.Lock()
+RESEARCH_TOOL_MAX_TOKENS = 768
+
+
+def load_raw_catalog_items(vault: Path) -> list[dict[str, Any]]:
+    path = raw_catalog_path(vault)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return []
+    return [row for row in (data.get("items") or []) if isinstance(row, dict) and row.get("rel")]
+
+
+def attach_raw_cards(vault: Path, summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cards = {str(row.get("rel")): row for row in load_raw_catalog_items(vault)}
+    out: list[dict[str, Any]] = []
+    for summary in summaries:
+        row = dict(summary)
+        card = cards.get(str(row.get("rel") or "")) or {}
+        for key in ("title", "chars", "turns_count", "user_preview", "assistant_preview"):
+            if not row.get(key) and card.get(key):
+                row[key] = card[key]
+        if (not row.get("user_preview") or not row.get("assistant_preview")) and row.get("rel"):
+            path = vault / str(row["rel"])
+            if path.is_file():
+                fresh = summarize_raw_candidate(vault, path)
+                for key in ("title", "chars", "turns_count", "user_preview", "assistant_preview"):
+                    row.setdefault(key, fresh.get(key))
+                    if not row.get(key):
+                        row[key] = fresh.get(key)
+        out.append(row)
+    return out
+
+
+def persist_research_digest(vault: Path, digest: str, *, replace: bool = False) -> None:
+    text = (digest or "").strip()
+    path = research_digest_path(vault)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _DIGEST_LOCK:
+        if replace:
+            path.write_text((text + "\n") if text else "", encoding="utf-8")
+            return
+        if not text:
+            return
+        prev = path.read_text(encoding="utf-8", errors="replace").strip() if path.is_file() else ""
+        joined = text if not prev else prev + "\n" + text
+        path.write_text(joined + "\n", encoding="utf-8")
+
+
+def load_research_digest(vault: Path) -> str:
+    path = research_digest_path(vault)
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8", errors="replace").strip()
+
+
 def _token_set(text: str) -> set[str]:
     return {
         t.casefold()
@@ -168,6 +230,8 @@ def build_or_update_raw_catalog(vault: Path, *, force: bool = False) -> list[dic
                 and int(old.get("mtime") or 0) == int(st.st_mtime)
                 and int(old.get("size") or 0) == int(st.st_size)
                 and old.get("first_user_line") is not None
+                and "user_preview" in old
+                and "assistant_preview" in old
             ):
                 items.append(old)
                 continue
@@ -189,6 +253,8 @@ def build_or_update_raw_catalog(vault: Path, *, force: bool = False) -> list[dic
                     "turns_count": int(summary.get("turns_count") or 0),
                     "is_smoke_hint": bool(summary.get("is_smoke_hint")),
                     "first_user_line": user_line,
+                    "user_preview": str(summary.get("user_preview") or "")[:600],
+                    "assistant_preview": str(summary.get("assistant_preview") or "")[:600],
                     "keywords": sorted(_token_set(blob))[:24],
                     "mtime": int(st.st_mtime),
                     "size": int(st.st_size),
@@ -416,7 +482,7 @@ def summarize_raw_candidate(vault: Path, path: Path) -> dict[str, Any]:
         "turns_count": len(turns),
         "urls_count": len(parsed.get("urls") or []),
         "is_smoke_hint": is_smoke,
-        "user_preview": " | ".join(user_texts[:3])[:600],
+        "user_preview": (" | ".join(user_texts[:3])[:600] or raw[:500]),
         "assistant_preview": (asst_texts[0][:600] if asst_texts else raw[:500]),
     }
 
@@ -592,6 +658,7 @@ def research_curation_batch(
     max_chars: int = 12000,
 ) -> str:
     emodel = (executor_model or config.agent_model()).strip()
+    cards = attach_raw_cards(vault, summaries)
     rows = [
         {
             "rel": s.get("rel"),
@@ -602,7 +669,7 @@ def research_curation_batch(
             "hint": s.get("decision_action_hint") or "",
             "family_hint": s.get("decision_family_hint") or "",
         }
-        for s in summaries
+        for s in cards
     ]
     families = existing_families_overview(vault, max_titles=3)
     fanout = config.pipeline_int("curate_research", "max_parallel_tools")
@@ -613,22 +680,25 @@ def research_curation_batch(
         "Never paste tool output or JSON into the answer; the curator reads only your digest."
     )
     user = (
-        f"Candidates: {len(rows)}. The previews below usually decide NOISE vs KEEP on their own. "
-        "Open a note (obsidian_get) only when its preview cannot decide the verdict or the thread; "
+        f"Candidates: {len(rows)}. The cards below usually decide NOISE vs KEEP on their own. "
+        "Open a note (obsidian_get) only when its card cannot decide the verdict or the thread; "
         f"reads return the first ~{read_chars or 12000} chars, pass offset only if the head is not enough. "
-        f"Keep each turn to about 6-{fanout or 12} tool calls and prefer one vault_rag/vault_grep over many reads. "
+        f"Keep each turn to about 6-{fanout or 12} tool calls and prefer one compact vault_rag/vault_grep over many reads. "
         "Check overlaps with existing wiki notes (wiki_toc / vault_rag / vault_grep) and spot threads that belong together.\n\n"
         f"EXISTING_FAMILIES:\n{json.dumps(families, ensure_ascii=False, separators=(',', ':'))}\n\n"
         f"CANDIDATES:\n{json.dumps(rows, ensure_ascii=False, separators=(',', ':'))}\n\n"
         f"Final answer format, one line per finding, no tool calls, max 60 lines:\n{_RESEARCH_FORMAT}"
     )
     set_call_context(phase="curate-research", command="curate-raw", decision_model=emodel)
+    yaml_tokens = config.pipeline_max_tokens("curate_research", default=RESEARCH_TOOL_MAX_TOKENS)
+    research_tokens = min(yaml_tokens, RESEARCH_TOOL_MAX_TOKENS)
+    research_chars = max(len(system) + len(user), config.chat_slot_max_chars())
     try:
         res = run_agent_loop(
             user,
             model=emodel,
             max_steps=config.pipeline_max_steps("curate_research"),
-            max_tokens=config.pipeline_max_tokens("curate_research", default=2048),
+            max_tokens=research_tokens,
             system_prompt=system,
             include_tools=set(config.pipeline_tools("curate_research")),
             agent_name="curate-research",
@@ -636,7 +706,10 @@ def research_curation_batch(
             enable_history=False,
             enable_grounding=False,
             enable_delegate=False,
-            deadline_sec=config.pipeline_timeout_sec("curate_research", default=300),
+            timeout=config.research_call_timeout_sec(
+                input_chars=research_chars, max_tokens=research_tokens
+            ),
+            deadline_sec=config.research_shard_timeout_sec(),
             max_continuations=0,
             max_parallel_tools=fanout,
             read_max_chars=read_chars,
@@ -667,7 +740,9 @@ def research_curation_batch(
         res.get("steps") or len(trace),
         res.get("deferred_tools"),
     )
-    return digest[:max_chars]
+    clipped = digest[:max_chars]
+    persist_research_digest(vault, clipped)
+    return clipped
 
 
 _RESEARCH_FORMAT = (
@@ -694,13 +769,18 @@ def _force_research_answer(model: str, task: str, trace: list[dict[str, Any]]) -
         + "\n\nTools are closed. Reply now with the digest lines only, in the format above."
     )
     try:
+        final_tokens = config.pipeline_int("curate_research", "final_max_tokens", 1536)
         return _oneshot_text(
             model=model,
             system="You turn vault tool results into a curation digest. Output only NOISE/MERGE/KEEP lines.",
             user=user,
-            max_tokens=config.pipeline_int("curate_research", "final_max_tokens", 1536),
+            max_tokens=final_tokens,
             phase="curate-research-final",
-            timeout=config.pipeline_int("curate_research", "final_timeout_sec", 180),
+            timeout=int(
+                config.research_final_timeout_sec(
+                    input_chars=len(user), max_tokens=final_tokens
+                )
+            ),
             max_continuations=0,
         ).strip()
     except Exception as exc:  # noqa: BLE001
@@ -729,6 +809,7 @@ def research_curation_parallel(
     cfg_shards = config.pipeline_int("curate_research", "parallel_shards", 0)
     max_slots = config.chat_slots()
     shards_n = max(1, -(-len(summaries) // per_shard))
+    shards_n = min(shards_n, max_slots)
     workers = max(1, min(cfg_shards if cfg_shards > 0 else max_slots, max_slots, shards_n))
     # Related notes stay adjacent so one shard sees the whole thread; cross-shard merges are left to the curator.
     ordered = sorted(
@@ -741,7 +822,10 @@ def research_curation_parallel(
         "[curate-research] shards=%s sizes=%s workers=%s", len(shards), [len(s) for s in shards], workers
     )
     max_chars = max(4000, 12000 // len(shards))
-    slot_tokens = config.pipeline_max_tokens("curate_research", default=2048) + 8192
+    slot_tokens = min(
+        config.pipeline_max_tokens("curate_research", default=RESEARCH_TOOL_MAX_TOKENS),
+        RESEARCH_TOOL_MAX_TOKENS,
+    ) + 8192
 
     def _one(shard: list[dict[str, Any]]) -> str:
         shard_chars = 2500 + sum(min(520, int(s.get("chars") or 0)) + 260 for s in shard)
@@ -752,13 +836,16 @@ def research_curation_parallel(
             logging.warning("[curate-research] shard failed: %s", exc)
             return ""
 
+    persist_research_digest(vault, "", replace=True)
     with vault_rag_cycle_cache():
         if workers == 1:
             results = [_one(shard) for shard in shards]
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 results = list(pool.map(_one, shards))
-    return "\n".join(text.strip() for text in results if text.strip())
+    combined = "\n".join(text.strip() for text in results if text.strip())
+    persist_research_digest(vault, combined, replace=True)
+    return combined
 
 
 DECIDE_PROMPT_MAX_CHARS = 25_000
@@ -834,6 +921,8 @@ def decide_curation_plan(
         for r in related_raw
     ]
     covered = len({h["rel"] for h in decision_hints})
+    if findings is not None and not str(findings).strip():
+        findings = load_research_digest(vault)
     digest_mode = findings is not None
     hint_note = (
         f"DECISION_HINTS cover {covered}/{len(compact_rows)} files as a prior filter — "

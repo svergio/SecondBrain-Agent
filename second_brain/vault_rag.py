@@ -732,3 +732,14 @@ def format_hits(hits: list[dict[str, Any]]) -> str:
             f"{i}. `{h['path']}`{heading} [{h.get('source')}|score={h.get('score')}]\n{h.get('snippet','')}"
         )
     return "\n\n".join(lines)
+
+
+def format_hits_compact(hits: list[dict[str, Any]], *, snippet_chars: int = 120) -> str:
+    if not hits:
+        return "(vault_rag: no hits)"
+    lines = [f"vault_rag hits={len(hits)} compact"]
+    for i, h in enumerate(hits, 1):
+        heading = f" · {h['heading']}" if h.get("heading") else ""
+        snip = " ".join(str(h.get("snippet") or "").split())[: max(0, int(snippet_chars))]
+        lines.append(f"{i}. `{h['path']}`{heading} {snip}".rstrip())
+    return "\n".join(lines)

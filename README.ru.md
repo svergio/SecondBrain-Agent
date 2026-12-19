@@ -72,7 +72,7 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 
 | Команда | Что делает | Бюджет (ориентир) | Роль |
 |---|---|---|---|
-| `curate-raw` | Raw triage → delete / merge / single note | research 12 шагов на шард из 10 (300 с) · decide 4k · write 6 шагов, `max_tokens` из калькулятора | decisions → tools → decision |
+| `curate-raw` | Raw triage → delete / merge / single note | research читает карточки Raw, 12 шагов, ход с тулами 640 токенов, шардов не больше `chat_slots` (потолок 3600 с) · decide 4k · write 6 шагов, `max_tokens` из калькулятора | decisions → tools → decision |
 | `curate-repair` | вернуть источники заметок-скелетов в Raw, пометить заметки черновиками, откатить перезаписи Wiki | по умолчанию dry-run, `--apply` | — |
 | `wiki-*` | extract / write / link / audit | extract ~8 · write из калькулятора (от 12k) | decision (+ tools research) |
 | `thought-*` | deep evergreen notes | калькулятор + continuation | decision |

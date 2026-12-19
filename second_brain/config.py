@@ -284,7 +284,7 @@ _PIPELINE_STEP_DEFAULTS: dict[str, int] = {
 
 _PIPELINE_TOKEN_DEFAULTS: dict[str, int] = {
     "curate_decide": 4096,
-    "curate_research": 4096,
+    "curate_research": 768,
     "curate_stage": 12288,
     "curate_write": 24576,
     "wiki_extract": 4096,
@@ -1491,6 +1491,36 @@ def sized_call_timeout_sec(*, input_chars: int, max_tokens: int, ceiling: float 
     if ceiling > 0:
         sized = min(sized, float(ceiling))
     return round(sized, 1)
+
+
+def research_call_timeout_sec(*, input_chars: int, max_tokens: int, ceiling: float = 0) -> float:
+    # 3-wide Inkling on MainW: contended prefill ~43-52 tok/s, decode ~7 tok/s per slot.
+    # Size with the same 30 tok/s prefill floor as writes, and 7 tok/s decode.
+    from .chat_slots import estimate_prompt_tokens
+
+    prompt_tok = estimate_prompt_tokens(max(0, int(input_chars)))
+    sized = 120.0 + prompt_tok / 30.0 + max(0, int(max_tokens)) / 7.0
+    if ceiling > 0:
+        sized = min(sized, float(ceiling))
+    return round(sized, 1)
+
+
+def research_shard_timeout_sec() -> float:
+    yaml_to = pipeline_timeout_sec("curate_research", default=300)
+    worst = research_call_timeout_sec(
+        input_chars=max(chat_slot_max_chars(), 1),
+        max_tokens=pipeline_max_tokens("curate_research", default=2048),
+    )
+    floor = worst * 2.0 + 180.0
+    if yaml_to >= 86400.0:
+        return yaml_to
+    return max(float(yaml_to), floor)
+
+
+def research_final_timeout_sec(*, input_chars: int, max_tokens: int) -> float:
+    yaml_to = float(pipeline_int("curate_research", "final_timeout_sec", 180))
+    sized = research_call_timeout_sec(input_chars=input_chars, max_tokens=max_tokens)
+    return max(yaml_to, sized)
 
 
 def chat_http_retries(timeout_sec: float) -> int:

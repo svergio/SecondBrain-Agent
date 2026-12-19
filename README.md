@@ -72,7 +72,7 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 
 | Command | What it does | Budget (guideline) | Role |
 |---|---|---|---|
-| `curate-raw` | Raw triage → delete / merge / single note | research 12 steps per shard of 10 (300 s) · decide 4k · write 6 steps, `max_tokens` from the calculator | decisions → tools → decision |
+| `curate-raw` | Raw triage → delete / merge / single note | research reads Raw cards, 12 steps, tool-turn 640 tokens, shards ≤ `chat_slots` (ceiling 3600 s) · decide 4k · write 6 steps, `max_tokens` from the calculator | decisions → tools → decision |
 | `curate-repair` | restore sources of scaffold notes into Raw, mark notes as drafts, revert Wiki overwrites | dry-run by default, `--apply` | — |
 | `wiki-*` | extract / write / link / audit | extract ~8 steps · write from the calculator (12k floor) | decision (+ tools research) |
 | `thought-*` | deep evergreen notes | calculator + continuation | decision |

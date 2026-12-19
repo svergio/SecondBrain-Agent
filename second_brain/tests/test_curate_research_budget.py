@@ -92,8 +92,10 @@ def test_shards_run_serially_and_stay_small(vault: Path, monkeypatch: pytest.Mon
 
 def test_vault_rag_repeats_are_served_from_cycle_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from second_brain import tools, vault_rag
+    from second_brain.mainw_forensics import clear_call_context
 
     searched: list[str] = []
+    clear_call_context()
     monkeypatch.setattr(vault_rag, "search", lambda vault, query, k=8: searched.append(query) or [])
     monkeypatch.setattr(vault_rag, "format_hits", lambda hits: "no hits")
     monkeypatch.setattr(tools.config, "vault_root", lambda: tmp_path)
@@ -166,3 +168,17 @@ def test_agent_loop_deadline_stops_between_steps() -> None:
     assert out["ok"] is False
     assert "deadline" in out["error"]
     assert _SlowAgent.steps <= 4
+
+
+def test_research_timeouts_cover_3wide_inkling_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
+    from second_brain import config
+
+    monkeypatch.setattr(config, "pipeline_timeout_sec", lambda *_a, **_k: 300.0)
+    monkeypatch.setattr(config, "pipeline_int", lambda name, key, default=0: 180 if key == "final_timeout_sec" else default)
+    # Live 2026-12-19: 3-wide Inkling research prompt grew to 65365 chars and died at 300s.
+    call = config.research_call_timeout_sec(input_chars=65_365, max_tokens=2048)
+    shard = config.research_shard_timeout_sec()
+    final = config.research_final_timeout_sec(input_chars=17_244, max_tokens=1536)
+    assert call > 300
+    assert shard > call
+    assert final > 180

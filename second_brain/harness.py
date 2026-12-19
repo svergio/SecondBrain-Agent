@@ -804,18 +804,28 @@ def run_agent_loop(
             pipe_name = "hybrid_planner"
         elif "wiki-write" in an or an.startswith("wiki"):
             pipe_name = "wiki_write"
+        elif "curate-research" in an or "curate_research" in an:
+            pipe_name = "curate_research"
         elif "curate-write" in an or "curate_write" in an or "curate-repair" in an:
             pipe_name = "curate_write"
         elif "thought" in an:
             pipe_name = "thought_write"
         elif "delegate-inkling" in an or "inkling" in an:
             pipe_name = "wiki_write"
-        use_timeout = config.adaptive_chat_timeout_sec(
-            pipeline=pipe_name,
-            steps=max_steps,
-            input_chars=len(resolved_system) + len(task),
-            env_override=config.env("HYBRID_PLANNER_TIMEOUT_SEC", "") if pipe_name == "hybrid_planner" else "",
-        )
+        if pipe_name == "curate_research":
+            use_timeout = config.research_call_timeout_sec(
+                input_chars=max(
+                    len(resolved_system) + len(task), config.chat_slot_max_chars()
+                ),
+                max_tokens=dyn_max,
+            )
+        else:
+            use_timeout = config.adaptive_chat_timeout_sec(
+                pipeline=pipe_name,
+                steps=max_steps,
+                input_chars=len(resolved_system) + len(task),
+                env_override=config.env("HYBRID_PLANNER_TIMEOUT_SEC", "") if pipe_name == "hybrid_planner" else "",
+            )
         if not pipe_name and use_timeout < provider_timeout:
             use_timeout = provider_timeout
     elif timeout is None:

@@ -7,7 +7,7 @@
 ## Стадии
 
 1. **Decisions pre-triage** — классификатор (`models.decisions`) ставит каждому кандидату подсказку `delete_noise | single_note | merge_candidate` и раздел. Кандидаты идут чанками; между чанками проверяется стоп-флаг.
-2. **Research** — роль `tools` обходит vault и возвращает digest из строк `NOISE / MERGE / KEEP`. Бюджет описан ниже.
+2. **Research** — роль `tools` читает короткие карточки Raw из `Raw/_machine/raw-catalog.json` и возвращает digest из строк `NOISE / MERGE / KEEP`. Digest пишется в `Raw/_machine/research-digest.md`. Бюджет описан ниже.
 3. **Decide** — роль `decision` получает подсказки, digest и превью и отвечает JSON-планом `delete / groups / singles`.
 4. **Stage prep** — удаление шума, RAG по связанным заметкам, бюджет `max_tokens` на заметку.
 5. **Write** — роль `decision` пишет каждую заметку агентным циклом (`curate_write`, 6 шагов), при неудаче oneshot без тулов.
@@ -65,19 +65,24 @@ Raw с ключами, паролями или токенами не удаля�
 
 | Ключ `pipelines.curate_research` | Значение | Смысл |
 |---|---|---|
-| `max_candidates_per_shard` | 10 | кандидатов в одном шарде |
+| `max_candidates_per_shard` | 10 | кандидатов в одном шарде; число шардов не больше `chat_slots`, чтобы не было второй волны |
 | `max_steps` | 12 | вызовов тулов на шард |
+| `max_tokens` | 640 | потолок decode хода с тулами; код не поднимает его выше 768 |
 | `parallel_shards` | 0 (auto) | до `chat_slots` воркеров; реальное число шардов в полёте ограничивается `chat_slot_max_chars` и unified KV ([model-broker.md](model-broker.md#чат-слоты-и-динамический-бюджет)) |
-| `timeout_sec` | 300 | дедлайн шарда по wall-clock; после него шард пропускается |
+| `timeout_sec` | 3600 | потолок wall-clock шарда; код не опускает дедлайн ниже двух 3-wide вызовов (prefill 30 tok/s, decode 7 tok/s) |
 | `final_max_tokens` | 1536 | бюджет финального хода без тулов |
-| `final_timeout_sec` | 180 | таймаут этого хода |
+| `final_timeout_sec` | 180 | пол таймаута финального хода; фактическое значение считается по размеру промпта |
 
 Если агент вернул пустой ответ или упал по таймауту, харнес отдаёт частичный трейс (агент идёт через `stream`). Тогда:
 
 1. Финальный ход без тулов и с reasoning off: модели дают задачу, собранные результаты тулов и формат строк.
 2. Если и он пустой, строки `NOISE / MERGE / KEEP` собираются из текста и reasoning трейса.
 
-Одинаковые запросы `vault_rag` в рамках цикла research отдаются из кэша (`vault_rag_cycle_cache`) с пометкой о повторе.
+Карточка Raw хранит `user_preview` и `assistant_preview` (до 600 символов). Каталог пересчитывает файл только при смене mtime/size. `obsidian_get` нужен, только если карточки мало для вердикта. В фазе research `vault_rag` отдаёт путь, заголовок и одну короткую строку, без сниппета на тысячи символов.
+
+Одинаковые запросы `vault_rag` в рамках цикла research отдаются из кэша (`vault_rag_cycle_cache`) с пометкой о повторе. Digest шарда дописывается в `Raw/_machine/research-digest.md`; decide читает этот файл, если строка findings пустая.
+
+Аудит `--log` учитывает только строки лога не раньше `--since`.
 
 В логе: `[curate-research] model=… digest_chars=… source=agent|forced|trace`. Decide логирует `findings_chars=…`.
 

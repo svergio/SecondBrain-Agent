@@ -77,7 +77,7 @@ flowchart LR
 
 | Контекст | Ориентир `max_steps` | Заметки |
 |---|---|---|
-| `curate_research` | 12 на шард (≤10 кандидатов, 300 с) | роль `tools` собирает digest `NOISE / MERGE / KEEP` |
+| `curate_research` | 12 на шард (≤10 кандидатов, до 3600 с) | роль `tools` собирает digest `NOISE / MERGE / KEEP` |
 | `curate_decide` | 16 | JSON-план по digest и подсказкам Decisions |
 | `curate_write` | 6 | синтез заметки; гейт записи перед удалением Raw |
 | wiki / thought write | 8–10 | vault tools + проверка ссылок |
@@ -127,7 +127,7 @@ Machine-логи hybrid/curate лежат под `Raw/_machine/`.
 
 1. Опционально `incoming-convert`, если включён в YAML/`SECOND_BRAIN_INCOMING_CONVERT`.
 2. Каталог кандидатов из Raw и pre-triage классификатором Decisions.
-3. `curate-research`: шарды по ≤10 кандидатов на роли `tools` → digest `NOISE / MERGE / KEEP`.
+3. `curate-research`: карточки Raw с диска, шарды не больше `chat_slots` на роли `tools` → digest `NOISE / MERGE / KEEP` в `Raw/_machine/research-digest.md`.
 4. `curate-decide` на роли `decision` → JSON-план; oneshot-fallback, если цикл сорвался.
 5. Стадия prep (удаление шума, RAG связей, бюджеты).
 6. Синтез заметок на роли `decision`. Raw удаляется только за заметкой, прошедшей гейт записи, и только со снимком в `revisions`.
