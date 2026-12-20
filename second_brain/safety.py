@@ -36,9 +36,14 @@ def _looks_like_key(token: str) -> bool:
     )
 
 
+_URL_RE = re.compile(r"https?://\S+")
+
+
 def secret_hits(text: str) -> list[str]:
     hits = [name for name, pattern in _SECRET_PATTERNS if pattern.search(text or "")]
-    if any(_looks_like_key(m.group(0)) for m in _BASE64_RE.finditer(text or "")):
+    # URL paths and query strings (MORE+THAN, ?id=) satisfy the key heuristic; they are public links, not keys.
+    without_urls = _URL_RE.sub(" ", text or "")
+    if any(_looks_like_key(m.group(0)) for m in _BASE64_RE.finditer(without_urls)):
         hits.append("base64_key")
     return hits
 

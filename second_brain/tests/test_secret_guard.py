@@ -50,6 +50,17 @@ def test_secret_hits_ignores_plain_chat() -> None:
     assert secret_hits("Ссылка https://grok.com/c/32c41a07-c7a1-4b1e-9d3f-0a1b2c3d4e5f и путь Wiki/Concepts/Homelab") == []
 
 
+def test_secret_hits_ignores_urls_with_plus_and_padding() -> None:
+    from second_brain.safety import secret_hits
+
+    text = (
+        "[iFixit](https://www.ifixit.com/Answers/View/Zk9fQe3TnW1+Lc8RbYp2HsXa7Vd4GmJo6KtE=) "
+        "https://example.org/MORE+THAN+JUST+SKIN(S)+IN+THE+GAME%3a+HOW"
+    )
+    assert secret_hits(text) == []
+    assert secret_hits("key dump:\nZk9fQe3TnW1+Lc8RbYp2HsXa7Vd4GmJo6KtE=\n") == ["base64_key"]
+
+
 def test_raw_with_secrets_is_kept_and_flagged(vault: Path) -> None:
     rel = "Raw/grok-disk-recovery.md"
     (vault / rel).write_text(RECOVERY, encoding="utf-8")
