@@ -557,7 +557,12 @@ def _resolve_thinking(agent_name: str, thinking: bool | None) -> bool:
         return False
     if raw in {"1", "true", "on", "yes"}:
         return True
-    return (agent_name or "").strip() in THINKING_AGENTS
+    name = (agent_name or "").strip()
+    # Qwen has no graded reasoning budget; long-form writers can burn 25k+ hidden tokens per card.
+    off = config.env("SECOND_BRAIN_NO_THINKING_AGENTS", "") or ""
+    if name in {a.strip() for a in off.split(",") if a.strip()}:
+        return False
+    return name in THINKING_AGENTS
 
 
 def _should_continue_answer(

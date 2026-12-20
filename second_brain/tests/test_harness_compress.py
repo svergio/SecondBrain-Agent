@@ -510,6 +510,17 @@ def test_resolve_thinking_for_write_and_subagents() -> None:
         assert _resolve_thinking("unknown-agent", True) is True
 
 
+def test_resolve_thinking_per_agent_off_list() -> None:
+    from second_brain.harness import _resolve_thinking
+
+    env = {"SECOND_BRAIN_AGENT_THINKING": "", "SECOND_BRAIN_NO_THINKING_AGENTS": "curate-write, wiki-write"}
+    with patch.dict(os.environ, env, clear=False):
+        assert _resolve_thinking("curate-write", None) is False
+        assert _resolve_thinking("wiki-write", None) is False
+        assert _resolve_thinking("curate-decide", None) is True
+        assert _resolve_thinking("curate-write", True) is True
+
+
 def test_prior_reasoning_injected_in_tool_budget_middleware() -> None:
     from second_brain.harness import ToolBudgetMiddleware
 

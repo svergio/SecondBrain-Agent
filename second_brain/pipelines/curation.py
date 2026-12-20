@@ -1342,7 +1342,7 @@ def repair_missing_sections(
                 max_written_notes=1,
                 required_headings=req_headings,
                 max_continuations=2,
-                thinking=True,
+                thinking=None,
             )
             if loop_res.get("ok"):
                 addon = str(loop_res.get("answer") or "")
@@ -1565,7 +1565,7 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
                 max_written_notes=1,
                 required_headings=req_headings,
                 max_continuations=3,
-                thinking=True,
+                thinking=None,
             )
             if loop_res.get("ok"):
                 draft = str(loop_res.get("answer") or "")
