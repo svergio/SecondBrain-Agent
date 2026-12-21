@@ -1412,6 +1412,20 @@ def build_tools(
         return _wrap("todowrite", lambda **_: tool_todowrite(todos_json, scope or todo_scope))()
 
     @tool
+    def memory(action: str, target: str = "memory", content: str = "", old_text: str = "") -> str:
+        """Edit persistent memory that is injected into every future run.
+
+        action: add | replace | remove. target: memory (your notes: routing rules, recurring fixes)
+        or user (stable user preferences). replace/remove pick the single entry containing old_text.
+        """
+        from . import agent_memory
+
+        return _wrap(
+            "memory",
+            lambda **_: agent_memory.apply(config.vault_root(), action, target, content, old_text),
+        )()
+
+    @tool
     def plan_read_() -> str:
         """Read the hybrid orchestrator checkbox checklist ([ ]/[~]/[x]/[!])."""
         return _wrap("plan_read_", lambda **_: tool_plan_read_())()
@@ -1487,6 +1501,7 @@ def build_tools(
         load_skill,
         todoread,
         todowrite,
+        memory,
         plan_read_,
         plan_write_,
         plan_update_,

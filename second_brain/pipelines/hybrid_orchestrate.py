@@ -108,6 +108,7 @@ PLANNER_AGENT_TOOLS = frozenset(
         "plan_read_",
         "python_calc",
         "set_reasoning",
+        "memory",
     }
 )
 
