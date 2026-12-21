@@ -548,6 +548,25 @@ def _planner_agent_steps() -> int:
     return max(0, min(24, config.pipeline_max_steps("hybrid_planner", default=10)))
 
 
+def _sync_vault_rag(vault: Path) -> None:
+    from .. import vault_rag
+
+    t0 = time.monotonic()
+    try:
+        st = vault_rag.reindex(vault)
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("[hybrid] vault-rag sync failed: %s", exc)
+        return
+    logging.info(
+        "[hybrid] vault-rag sync %.1fs indexed=%s dropped=%s skipped=%s failed=%s",
+        time.monotonic() - t0,
+        st.get("indexed"),
+        st.get("dropped"),
+        st.get("skipped"),
+        st.get("failed"),
+    )
+
+
 def _wait_before_plan(vault: Path) -> None:
     timeout = float(config.env("HYBRID_SWAP_WAIT_SEC", "3600") or "3600")
     poll = float(config.env("HYBRID_SWAP_POLL_SEC", "5") or "5")
@@ -1535,6 +1554,7 @@ def run_hybrid_orchestrate(
             broker.gc_shared_context()
         except Exception:  # noqa: BLE001
             broker.gc_queues()
+        _sync_vault_rag(vault)
         time.sleep(max(3, sleep_seconds))
 
     return {

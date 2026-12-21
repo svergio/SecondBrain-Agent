@@ -91,7 +91,7 @@ def _mac_omlx_key() -> str:
 def connect(path: Path | None = None) -> sqlite3.Connection:
     db = path or db_path()
     db.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db))
+    conn = sqlite3.connect(str(db), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -349,6 +349,19 @@ def _delete_path_chunks(conn: sqlite3.Connection, path: str) -> None:
         conn.execute("DELETE FROM chunks WHERE path = ?", (path,))
 
 
+def drop_path(rel: str) -> None:
+    rel = rel.replace("\\", "/").strip().lstrip("/")
+    if not rel:
+        return
+    conn = connect()
+    try:
+        _delete_path_chunks(conn, rel)
+        conn.execute("DELETE FROM documents WHERE path = ?", (rel,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def upsert_path(vault: Path, path: Path, *, force: bool = False, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     vault = vault.resolve()
     path = path.resolve()
@@ -426,7 +439,7 @@ def rebuild_vec_index(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
 def reindex(vault: Path, *, force: bool = False, limit: int = 0) -> dict[str, Any]:
     vault = vault.resolve()
     conn = connect()
-    stats = {"indexed": 0, "skipped": 0, "empty": 0, "failed": 0, "files": 0, "errors": []}
+    stats = {"indexed": 0, "skipped": 0, "empty": 0, "failed": 0, "dropped": 0, "files": 0, "errors": []}
     try:
         seen: set[str] = set()
         for i, path in enumerate(iter_corpus(vault)):
@@ -454,16 +467,18 @@ def reindex(vault: Path, *, force: bool = False, limit: int = 0) -> dict[str, An
         rows = conn.execute("SELECT path FROM documents").fetchall()
         for row in rows:
             p = row["path"]
-            if p not in seen:
+            if p not in seen and not (limit and (vault / p).is_file()):
                 _delete_path_chunks(conn, p)
                 conn.execute("DELETE FROM documents WHERE path = ?", (p,))
+                stats["dropped"] += 1
         conn.commit()
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_reindex_at', ?)",
             (str(time.time()),),
         )
         conn.commit()
-        if config.vault_rag_vec_index() == "faiss_ivf":
+        changed = stats["indexed"] or stats["empty"] or stats["dropped"]
+        if config.vault_rag_vec_index() == "faiss_ivf" and changed:
             stats["faiss"] = rebuild_vec_index(conn)
     finally:
         conn.close()
@@ -509,12 +524,26 @@ def _vec_search_ids(conn: sqlite3.Connection, q_vec: list[float], limit: int) ->
         return _vec_search_bruteforce(conn, q_vec, limit)
 
 
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
+
+
+def _ru_stem(token: str) -> str:
+    # Russian inflection lives in the last 1-2 chars; exact-form FTS misses ~2/3 of matches.
+    if len(token) < 5 or not _CYRILLIC_RE.search(token):
+        return ""
+    return token[:-2] if len(token) >= 7 else token[:-1]
+
+
 def _fts_query(query: str) -> str:
     tokens = re.findall(r"[\w\u0400-\u04FF]+", query, flags=re.UNICODE)
     tokens = [t for t in tokens if len(t) > 1][:12]
     if not tokens:
         return '""'
-    return " OR ".join(f'"{t}"' for t in tokens)
+    terms: list[str] = []
+    for t in tokens:
+        stem = _ru_stem(t.lower())
+        terms.append(f'"{stem}"*' if stem else f'"{t}"')
+    return " OR ".join(dict.fromkeys(terms))
 
 
 def _rrf(rank_lists: list[list[int]], k: int = 60) -> dict[int, float]:
@@ -609,6 +638,7 @@ def search(
         return []
     k = max(1, min(int(k or DEFAULT_K), 20))
     fetch_n = k * 2 if (rerank is not False and config.decisions_rerank_enabled()) else k
+    root = Path(vault) if vault is not None else config.vault_root()
     conn = connect()
     try:
         fts_ids: list[int] = []
@@ -645,12 +675,14 @@ def search(
             ordered_ids = [cid for cid, _ in sorted(fused.items(), key=lambda kv: kv[1], reverse=True)]
 
         results: list[dict[str, Any]] = []
-        for cid in ordered_ids[:fetch_n]:
+        for cid in ordered_ids:
+            if len(results) >= fetch_n:
+                break
             row = conn.execute(
                 "SELECT c.id, c.path, c.heading, c.text, c.chunk_index FROM chunks c WHERE c.id = ?",
                 (cid,),
             ).fetchone()
-            if not row:
+            if not row or not (root / row["path"]).is_file():
                 continue
             src = []
             if cid in fts_ids:

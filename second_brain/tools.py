@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import ssl
@@ -770,6 +771,15 @@ def _best_effort_vault_rag_upsert(rel: str) -> None:
         pass
 
 
+def best_effort_vault_rag_drop(rel: str) -> None:
+    try:
+        from . import vault_rag
+
+        vault_rag.drop_path(rel)
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("vault-rag drop failed for %s: %s", rel, exc)
+
+
 def _apply_heading_patch_fs(existing: str, operation: str, target_type: str, target: str, content: str) -> str:
     op = (operation or "append").strip().lower()
     ttype = (target_type or "heading").strip().lower()
@@ -885,6 +895,7 @@ def tool_vault_delete_safe(path: str) -> str:
     if raw_delete_blocked(_vault, rel):
         raise PermissionError(f"vault_delete_safe: {rel} contains secrets, kept as needs_review")
     _best_effort_snapshot(rel, op="delete", command="vault_delete_safe")
+    best_effort_vault_rag_drop(rel)
     try:
         status, _body = obsidian_request(
             "DELETE",

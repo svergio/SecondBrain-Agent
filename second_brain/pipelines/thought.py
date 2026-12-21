@@ -171,6 +171,9 @@ def delete_raw_source(vault: Path, rel: str) -> bool:
         logging.warning("thought kept Raw source %s: revision snapshot failed", rel)
         return False
     path.unlink()
+    from ..tools import best_effort_vault_rag_drop
+
+    best_effort_vault_rag_drop(rel)
     logging.info("thought deleted Raw source %s", rel)
     return True
 
