@@ -12,6 +12,9 @@ from .vault_rag import _fts_query
 
 RETENTION_DAYS = 90
 _TEXT_CAP = {"user": 1500, "assistant": 4000, "tool": 600}
+# Run records only point at the result: the written card itself is already in the vault and vault-rag.
+_RUN_TASK_CAP = 600
+_RUN_ANSWER_CAP = 800
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns(
     id INTEGER PRIMARY KEY,
@@ -117,9 +120,9 @@ def archive_jsonl_lines(lines: Iterable[str]) -> int:
 def archive_run(session_id: str, agent: str, task: str, answer: str, tools: list[str], target_note: str = "") -> None:
     ts = _utc_now()
     head = f"target: {target_note}\n" if target_note else ""
-    rows = [(session_id, ts, agent, "user", (head + task).strip()[: _TEXT_CAP["user"]], "")]
+    rows = [(session_id, ts, agent, "user", (head + task).strip()[:_RUN_TASK_CAP], "")]
     if answer.strip() or tools:
-        rows.append((session_id, ts, agent, "assistant", answer.strip()[: _TEXT_CAP["assistant"]] or "-", ",".join(tools)))
+        rows.append((session_id, ts, agent, "assistant", answer.strip()[:_RUN_ANSWER_CAP] or "-", ",".join(tools)))
     conn = connect()
     try:
         _insert(conn, rows)
