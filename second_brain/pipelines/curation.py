@@ -417,6 +417,11 @@ def iter_curation_candidates(
         if isinstance(raw_failed, dict):
             failed_map = raw_failed
     max_strikes = int(os.environ.get("SECOND_BRAIN_CURATE_MAX_STRIKES", "2") or "2")
+    from ..safety import secret_review_rels, still_has_secrets
+
+    # Secret-flagged sources survive the write (delete is blocked), so without this they
+    # head the alphabetical queue every batch and get re-merged into duplicate cards.
+    review_rels = secret_review_rels(vault)
     flat: list[Path] = []
     nested: list[Path] = []
     for path in raw_root.rglob("*.md"):
@@ -433,6 +438,8 @@ def iter_curation_candidates(
             f_entry = failed_map.get(rel)
             if isinstance(f_entry, dict) and int(f_entry.get("count") or 0) >= max_strikes:
                 continue
+        if rel in review_rels and still_has_secrets(vault, rel):
+            continue
         if prefixes:
             if not any(
                 rel.startswith(p.rstrip("/") + "/")

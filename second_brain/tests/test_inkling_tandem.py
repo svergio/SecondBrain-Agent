@@ -194,6 +194,27 @@ def test_curation_quarantines_repeated_failures(tmp_path: Path) -> None:
     assert "Raw/bad-zookeeper.md" in rels_retry
 
 
+def test_curation_skips_secret_review_sources(tmp_path: Path) -> None:
+    from second_brain.pipelines.curation import iter_curation_candidates
+    from second_brain.safety import raw_delete_blocked
+
+    raw_dir = tmp_path / "Raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    secret = raw_dir / "cursor-secret.md"
+    plain = raw_dir / "cursor-plain.md"
+    secret.write_text("# Deploy\npassword: hunter2hunter2\n", encoding="utf-8")
+    plain.write_text("# Notes\n" + ("content " * 50), encoding="utf-8")
+
+    assert raw_delete_blocked(tmp_path, "Raw/cursor-secret.md")
+    rels = [p.relative_to(tmp_path).as_posix() for p in iter_curation_candidates(tmp_path)]
+    assert "Raw/cursor-secret.md" not in rels
+    assert "Raw/cursor-plain.md" in rels
+
+    secret.write_text("# Deploy\npassword stored in vault\n", encoding="utf-8")
+    rels = [p.relative_to(tmp_path).as_posix() for p in iter_curation_candidates(tmp_path)]
+    assert "Raw/cursor-secret.md" in rels
+
+
 def test_todowrite_todoread_and_gc(tmp_path: Path, monkeypatch) -> None:
     from second_brain import config
     from second_brain.tools import gc_agent_todos, tool_todoread, tool_todowrite

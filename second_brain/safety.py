@@ -67,6 +67,28 @@ def flag_needs_review(vault: Path, rel: str, *, reason: str, hits: list[str]) ->
     logging.warning("kept %s for review: %s (%s hit kinds)", rel, reason, len(labels))
 
 
+def secret_review_rels(vault: Path) -> set[str]:
+    path = vault / "Raw" / "_machine" / "needs-review.jsonl"
+    if not path.is_file():
+        return set()
+    rels: set[str] = set()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("reason") == "secrets" and row.get("rel"):
+            rels.add(str(row["rel"]))
+    return rels
+
+
+def still_has_secrets(vault: Path, rel: str) -> bool:
+    path = vault / rel
+    if not path.is_file():
+        return False
+    return bool(secret_hits(path.read_text(encoding="utf-8", errors="replace")))
+
+
 def raw_delete_blocked(vault: Path, rel: str) -> bool:
     path = vault / rel
     if not rel.startswith("Raw/") or not path.is_file():
