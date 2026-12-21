@@ -63,9 +63,9 @@ def title_similarity(a: str, b: str) -> float:
         return 0.0
     shared = len(ta & tb)
     jaccard = shared / len(ta | tb)
-    # Containment catches "X" vs "X- details"; needs 3+ tokens so short generic titles stay apart.
-    overlap = shared / min(len(ta), len(tb)) if min(len(ta), len(tb)) >= 3 else 0.0
-    return max(jaccard, overlap)
+    # Full containment catches "X" vs "X- details"; needs 3+ tokens so short generic titles stay apart.
+    contained = 1.0 if shared == min(len(ta), len(tb)) >= 3 else 0.0
+    return max(jaccard, contained)
 
 
 def _source_stem(source: str) -> str:
@@ -93,14 +93,14 @@ def load_cards(vault: Path) -> list[Card]:
                 Card(
                     rel=rel,
                     title=str(fm.get("title") or path.stem),
-                    aliases=tuple(str(a) for a in fm.get("aliases") or ()),
+                    aliases=tuple(str(a) for a in fm.get("aliases") or () if "[[" not in str(a)),
                     source_stems=frozenset(_source_stem(s) for s in fm.get("sources") or ()),
                 )
             )
     return cards
 
 
-def _card_score(card: Card, title: str, slug: str) -> float:
+def card_score(card: Card, title: str, slug: str) -> float:
     names = (card.title, Path(card.rel).stem, *card.aliases)
     if any(n.casefold() == slug.casefold() or n.casefold() == title.casefold() for n in names):
         return 1.0
@@ -108,7 +108,7 @@ def _card_score(card: Card, title: str, slug: str) -> float:
 
 
 def resolve_card(cards: list[Card], title: str, slug: str, rels: list[str]) -> Resolution:
-    scored = sorted(((_card_score(c, title, slug), c) for c in cards), key=lambda t: -t[0])
+    scored = sorted(((card_score(c, title, slug), c) for c in cards), key=lambda t: -t[0])
     similar = tuple(c.rel for s, c in scored[:4] if SIMILAR_THRESHOLD <= s < UPDATE_THRESHOLD)[:3]
     if not scored or scored[0][0] < UPDATE_THRESHOLD:
         return Resolution("ADD", similar=similar)

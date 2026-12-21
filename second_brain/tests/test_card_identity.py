@@ -36,6 +36,20 @@ def test_titles_differing_by_short_country_code_stay_separate(vault) -> None:
     assert res.action == "ADD"
 
 
+def test_partial_overlap_and_source_link_aliases_do_not_match(vault) -> None:
+    path = vault / "Life/DWH и потоковая обработка.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '---\ntitle: "DWH и потоковая обработка"\naliases:\n'
+        '  - "[[Экспорты чатов/grok-Arenadata_QM_чтение_1С_шины_по_JDBC]]"\n'
+        '  - "Self-hosted CRM/LMS подбор"\n---\n',
+        encoding="utf-8",
+    )
+    cards = load_cards(vault)
+    for title in ("Arenadata QM- чтение 1С шины по JDBC", "Self-hosted VPN и CRM"):
+        assert resolve_card(cards, title, title, ["Raw/a.md"]).action == "ADD"
+
+
 def test_sources_already_merged_is_noop(vault) -> None:
     _card(vault, "new-ru-tech/Docker сеть.md", "Docker сеть", sources=["chat-a.md", "chat-b.md"])
     res = resolve_card(load_cards(vault), "Docker сеть", "Docker сеть", ["Raw/chat-a.md"])
