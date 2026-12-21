@@ -420,13 +420,13 @@ def test_gc_turn_compacts_dupes_without_deleting() -> None:
         AIMessage(content="end"),
     ]
     once = gc_turn_messages(msgs, protect_recent=2)
-    # Both ToolMessages kept (no orphan tool_call_id); older duplicate compacted
+    # Both ToolMessages kept (no orphan tool_call_id); later duplicate compacted so the prefix stays cached
     tools = [m for m in once if isinstance(m, ToolMessage)]
     assert len(tools) == 2
     assert tools[0].tool_call_id == "a"
-    assert tools[0].content == "[gc: duplicate tool output omitted]"
+    assert tools[0].content == fat
     assert tools[1].tool_call_id == "b"
-    assert tools[1].content == fat
+    assert tools[1].content == "[gc: duplicate tool output omitted]"
 
     grown = once + [
         AIMessage(content="", tool_calls=[{"id": "c", "name": "obsidian_get", "args": {}}]),
@@ -437,7 +437,7 @@ def test_gc_turn_compacts_dupes_without_deleting() -> None:
     assert ids == {"a", "b", "c"}
     kept_fat = [m for m in twice if isinstance(m, ToolMessage) and m.content == fat]
     assert kept_fat
-    assert kept_fat[0].tool_call_id == "b"
+    assert kept_fat[0].tool_call_id == "a"
 
 
 def test_gc_drop_from_head_preserves_tail_bodies() -> None:

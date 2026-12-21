@@ -74,7 +74,9 @@ def gc_turn_messages(messages: list[Any], *, protect_recent: int = 4) -> list[An
     seen_tool: set[str] = set()
     compact_idx: dict[int, str] = {}
 
-    for idx in range(len(messages) - 1, -1, -1):
+    # Forward scan keeps the first copy: rewriting an early message would invalidate the
+    # provider's KV prefix cache for everything after it.
+    for idx in range(len(messages)):
         m = messages[idx]
         if not isinstance(m, ToolMessage):
             continue

@@ -223,6 +223,14 @@ def _normalize_page_path(raw: str) -> str:
     return p.strip("/").casefold()
 
 
+_QUERY_TOOLS = frozenset({"vault_rag", "vault_deep_search", "obsidian_search", "web_search"})
+
+# Re-reading these is legitimate (state changes between calls), so only consecutive repeats count.
+_STATEFUL_TOOLS = frozenset(
+    {"sequentialthinking", "set_reasoning", "todoread", "todowrite", "plan_read_", "obsidian_status", "calendar_now"}
+)
+
+
 def canonical_call_signature(name: str, args: Any) -> str:
     if name in _PAGE_PATH_TOOLS and isinstance(args, dict) and isinstance(args.get("path"), str):
         page = _normalize_page_path(args["path"])
@@ -230,7 +238,26 @@ def canonical_call_signature(name: str, args: Any) -> str:
             rest = {k: v for k, v in args.items() if k != "path"}
             sig = f"{name}:page:{page}"
             return f"{sig}:{_canonical_tool_args(rest)}" if rest else sig
+    if name in _QUERY_TOOLS and isinstance(args, dict) and isinstance(args.get("query"), str):
+        args = {**args, "query": " ".join(args["query"].casefold().split())}
     return f"{name}:{_canonical_tool_args(args)}"
+
+
+def doom_loop_tripped(sigs: list[str]) -> bool:
+    if len(sigs) >= 3 and sigs[-1] == sigs[-2] == sigs[-3]:
+        return True
+    if len(sigs) >= 4 and sigs[-1] == sigs[-3] and sigs[-2] == sigs[-4] and sigs[-1] != sigs[-2]:
+        return True
+    countable = [s for s in sigs if s.split(":", 1)[0] not in _STATEFUL_TOOLS]
+    return len(countable) - len(set(countable)) >= 2
+
+
+def _current_turn_start(msgs: list[Any]) -> int:
+    for i in range(len(msgs) - 1, -1, -1):
+        m = msgs[i]
+        if isinstance(m, HumanMessage) and not str(getattr(m, "content", "") or "").startswith(_LANDING_MARKER):
+            return i
+    return 0
 
 
 class ToolBudgetMiddleware(AgentMiddleware):
@@ -274,19 +301,9 @@ class ToolBudgetMiddleware(AgentMiddleware):
         return handler(request)
 
     def note_tool_call(self, name: str, args: Any = None) -> bool:
-        """Record a tool call; return True if doom-loop tripped (3 identical)."""
-        sig = canonical_call_signature(name, args)
-        self._call_sigs.append(sig)
-        if len(self._call_sigs) >= 3 and self._call_sigs[-1] == self._call_sigs[-2] == self._call_sigs[-3]:
-            self.counter["doom_loop"] = 1
-            return True
-        # alternating A-B-A-B with identical pairs
-        if (
-            len(self._call_sigs) >= 4
-            and self._call_sigs[-1] == self._call_sigs[-3]
-            and self._call_sigs[-2] == self._call_sigs[-4]
-            and self._call_sigs[-1] != self._call_sigs[-2]
-        ):
+        """Record a tool call; return True if doom-loop tripped."""
+        self._call_sigs.append(canonical_call_signature(name, args))
+        if doom_loop_tripped(self._call_sigs):
             self.counter["doom_loop"] = 1
             return True
         return False
@@ -322,24 +339,14 @@ class ToolBudgetMiddleware(AgentMiddleware):
         if changed:
             request = request.override(messages=msgs)
 
-        # Rebuild signatures from recent AI tool-call messages (idempotent per wrap)
+        # Rebuild signatures from this task's AI tool calls only; replayed session history must not count.
         sigs: list[str] = []
-        for m in msgs:
+        for m in msgs[_current_turn_start(msgs) :]:
             if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
                 for call in m.tool_calls or []:
                     sigs.append(canonical_call_signature(call.get("name") or "", call.get("args")))
         self._call_sigs = sigs
-        doom = False
-        if len(sigs) >= 3 and sigs[-1] == sigs[-2] == sigs[-3]:
-            doom = True
-        elif (
-            len(sigs) >= 4
-            and sigs[-1] == sigs[-3]
-            and sigs[-2] == sigs[-4]
-            and sigs[-1] != sigs[-2]
-        ):
-            doom = True
-        if doom:
+        if doom_loop_tripped(sigs):
             self.counter["doom_loop"] = 1
 
         n = int(self.counter.get("n") or 0)

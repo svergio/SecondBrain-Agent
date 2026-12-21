@@ -400,7 +400,11 @@ def vault_rag_cycle_cache():
         _RAG_CYCLE = None
 
 
-def tool_vault_rag(query: str, k: int = 8) -> str:
+def _rag_hit_key(hit: dict[str, Any]) -> str:
+    return f"{hit.get('path') or ''}#{hit.get('heading') or ''}"
+
+
+def tool_vault_rag(query: str, k: int = 8, seen_hits: set[str] | None = None) -> str:
     """Hybrid semantic+FTS search over the curated second-brain vault index."""
     from . import vault_rag
 
@@ -414,10 +418,26 @@ def tool_vault_rag(query: str, k: int = 8) -> str:
     if cache is not None and key in cache:
         return "(repeat of an earlier vault_rag query this cycle; same hits)\n" + cache[key][:600]
     hits = vault_rag.search(config.vault_root(), query, k=k)
+    omitted = 0
+    if seen_hits is not None and hits:
+        # Rephrased queries mostly return chunks the agent already holds; resending them only
+        # grows the prompt and invites another rephrase.
+        fresh = [h for h in hits if _rag_hit_key(h) not in seen_hits]
+        if not fresh:
+            paths = sorted({str(h.get("path") or "") for h in hits})
+            return (
+                f"(vault_rag: no new notes; all {len(hits)} hits were already returned earlier in this task: "
+                f"{', '.join(paths[:8])}. Stop searching and work with what you have.)"
+            )
+        omitted = len(hits) - len(fresh)
+        seen_hits.update(_rag_hit_key(h) for h in fresh)
+        hits = fresh
     if phase.startswith("curate-research"):
         out = vault_rag.format_hits_compact(hits)
     else:
         out = vault_rag.format_hits(hits)
+    if omitted:
+        out += f"\n\n({omitted} more hits omitted: already returned earlier in this task)"
     if cache is not None:
         cache[key] = out
     return out
@@ -1139,6 +1159,7 @@ def build_tools(
     reasoning_state: dict[str, str] | None = None,
 ) -> list[Any]:
     written_vault_notes: set[str] = set()
+    rag_seen_hits: set[str] = set()
     note_read_chars = int(read_max_chars) if read_max_chars and int(read_max_chars) > 0 else 12000
     target_note_s = (target_note or "").replace("\\", "/").strip().lstrip("/")
     allowed_norm: set[str] = set()
@@ -1254,7 +1275,7 @@ def build_tools(
     @tool
     def vault_rag(query: str, k: int = 8) -> str:
         """Hybrid FTS+embedding search over curated second-brain notes (families/Wiki/distilled)."""
-        return _wrap("vault_rag", lambda **_: tool_vault_rag(query, k))()
+        return _wrap("vault_rag", lambda **_: tool_vault_rag(query, k, seen_hits=rag_seen_hits))()
 
     @tool
     def wiki_toc(query: str = "", kind: str = "", max_items: int = 60) -> str:
