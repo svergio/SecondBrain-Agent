@@ -81,6 +81,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "todowrite",
             "todoread",
             "memory",
+            "session_search",
         }
     ),
     "curate_research": frozenset(
@@ -240,6 +241,7 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "python_calc",
             "set_reasoning",
             "memory",
+            "session_search",
         }
     ),
     "family_heal": frozenset(

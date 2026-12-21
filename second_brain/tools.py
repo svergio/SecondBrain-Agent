@@ -1426,6 +1426,25 @@ def build_tools(
         )()
 
     @tool
+    def session_search(query: str, k: int = 8) -> str:
+        """Search past agent runs (90 days): what was decided, written, or tried before. Words or code/path substrings."""
+
+        def _do(**_: Any) -> str:
+            from .session_archive import search
+
+            hits = search(query, max(1, min(int(k or 8), 20)))
+            if not hits:
+                return "No results"
+            return "\n".join(
+                f"- {h['ts'][:10]} {h['session_id']} {h['agent'] or '?'}/{h['role']}"
+                + (f" [{h['tool_name']}]" if h["tool_name"] else "")
+                + f": {h['snippet']}"
+                for h in hits
+            )
+
+        return _wrap("session_search", _do)()
+
+    @tool
     def plan_read_() -> str:
         """Read the hybrid orchestrator checkbox checklist ([ ]/[~]/[x]/[!])."""
         return _wrap("plan_read_", lambda **_: tool_plan_read_())()
@@ -1502,6 +1521,7 @@ def build_tools(
         todoread,
         todowrite,
         memory,
+        session_search,
         plan_read_,
         plan_write_,
         plan_update_,

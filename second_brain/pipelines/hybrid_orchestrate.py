@@ -109,6 +109,7 @@ PLANNER_AGENT_TOOLS = frozenset(
         "python_calc",
         "set_reasoning",
         "memory",
+        "session_search",
     }
 )
 

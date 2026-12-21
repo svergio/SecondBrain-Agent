@@ -18,6 +18,7 @@ from .agent_session import (
     default_session_id,
     history_enabled,
     load_session_messages,
+    sanitize_session_id,
 )
 from .context_compress import (
     HeadroomCompressMiddleware,
@@ -981,6 +982,20 @@ def run_agent_loop(
             )
         except Exception:  # noqa: BLE001
             pass
+    else:
+        try:
+            from .session_archive import archive_run
+
+            archive_run(
+                sid or sanitize_session_id(agent_name),
+                agent_name,
+                task,
+                answer or _extract_answer(messages),
+                [str(t.get("tool")) for t in trace if isinstance(t, dict) and t.get("tool")],
+                target_note=target_note_s,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("session archive skipped for %s: %s", agent_name, exc)
 
     return {
         "ok": True,

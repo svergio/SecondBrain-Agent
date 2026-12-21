@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from datetime import datetime, timezone
@@ -110,8 +111,10 @@ def append_session_turn(
         "messages": openai_msgs,
         "meta": meta or {},
     }
+    line = json.dumps(row, ensure_ascii=False)
     with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        fh.write(line + "\n")
+    _archive([line], path)
     return path
 
 
@@ -207,8 +210,19 @@ def session_ttl_hours() -> int:
         return 24
 
 
+def _archive(lines: list[str], path: Path) -> bool:
+    from .session_archive import archive_jsonl_lines
+
+    try:
+        archive_jsonl_lines(lines)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("session archive failed for %s, keeping JSONL: %s", path.name, exc)
+        return False
+
+
 def gc_agent_sessions(vault: Path | None = None, *, max_turns: int = 40) -> dict[str, Any]:
-    """Compact oversized session JSONL and delete expired sessions."""
+    """Archive expired/compacted turns to SQLite, then compact or delete session JSONL."""
     root = sessions_dir(vault)
     if not root.is_dir():
         return {"ok": True, "compacted": 0, "deleted": 0}
@@ -219,12 +233,13 @@ def gc_agent_sessions(vault: Path | None = None, *, max_turns: int = 40) -> dict
     for path in root.glob("*.jsonl"):
         try:
             age = now - path.stat().st_mtime
-            if age > ttl_sec:
-                path.unlink(missing_ok=True)
-                deleted += 1
-                continue
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            if len(lines) <= max_turns:
+            if age > ttl_sec:
+                if _archive(lines, path):
+                    path.unlink(missing_ok=True)
+                    deleted += 1
+                continue
+            if len(lines) <= max_turns or not _archive(lines[:-max_turns], path):
                 continue
             kept = lines[-max_turns:]
             # Shrink old tool bodies in kept lines
@@ -248,6 +263,12 @@ def gc_agent_sessions(vault: Path | None = None, *, max_turns: int = 40) -> dict
             compacted += 1
         except OSError:
             continue
+    try:
+        from .session_archive import prune
+
+        prune()
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("session archive prune failed: %s", exc)
     return {"ok": True, "compacted": compacted, "deleted": deleted}
 
 

@@ -133,6 +133,7 @@ pipelines:
       - todowrite
       - todoread
       - memory
+      - session_search
   curate_research:
     # Inkling (tools model) walks the vault and returns a compact FINDINGS digest.
     # Qwen decide never sees tool JSON: it gets FINDINGS only and answers with the plan JSON.
@@ -314,6 +315,7 @@ pipelines:
       - python_calc
       - set_reasoning
       - memory
+      - session_search
 
 vault:
   rag:
