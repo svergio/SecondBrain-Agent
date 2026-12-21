@@ -1183,6 +1183,8 @@ def run_hybrid_orchestrate(
     configure_forensics(vault, run_id=run_id)
     set_call_context(phase="hybrid", command="orchestrate-hybrid")
     broker = ModelBroker(vault, swap_cooldown_sec=20.0)
+    # A killed run leaves queued jobs on disk that would block every rotate in this one.
+    broker.drop_orphaned_jobs()
     install_stop_handlers()
     no_progress_curate_streak = 0
     flat_raw_unchanged_streak = 0

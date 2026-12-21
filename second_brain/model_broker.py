@@ -202,6 +202,16 @@ class ModelBroker:
             logging.info("[model-broker] gc_queues dropped=%s", cleared)
         return cleared
 
+    def drop_orphaned_jobs(self) -> dict[str, int]:
+        queues: dict[str, list[dict[str, Any]]] = self._state.setdefault("queues", {})
+        dropped = {mid: len(jobs) for mid, jobs in queues.items() if jobs}
+        if dropped:
+            for mid in dropped:
+                queues[mid] = []
+            self._save()
+            logging.warning("[model-broker] dropped orphaned jobs from previous run %s", dropped)
+        return dropped
+
     def gc_shared_context(self) -> dict[str, Any]:
         """Phase-boundary GC: queues, sessions, todos, revision snapshots, then gc.collect()."""
         from .tools import gc_agent_todos
