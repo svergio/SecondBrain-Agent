@@ -23,6 +23,7 @@ from typing import Any, Callable
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from .. import config
+from ..card_identity import load_cards, resolve_card
 from ..gpu_lock import acquire_gpu
 from ..harness import CONTINUE_AFTER_OUTPUT_LIMIT, _missing_required_headings, run_agent_loop
 
@@ -1121,7 +1122,9 @@ def execute_inkling_stage_prep(
         except Exception as exc:  # noqa: BLE001
             delete_errors.append(f"{rel}: {exc}")
 
-    enriched_tasks: list[dict[str, Any]] = []
+    cards = load_cards(vault)
+    planned: dict[str, dict[str, Any]] = {}
+    noop_rels: list[str] = []
     for task in write_tasks:
         title = str(task.get("title") or "").strip()
         family = str(task.get("family") or "Идеи").strip()
@@ -1133,7 +1136,45 @@ def execute_inkling_stage_prep(
         rels = [r for r in rels if (vault / r).is_file()]
         if not rels:
             continue
+        res = resolve_card(cards, title, slugify_title(title), rels)
+        action = res.action
+        if action == "NOOP":
+            card_mtime = (vault / res.rel).stat().st_mtime
+            if any((vault / r).stat().st_mtime > card_mtime for r in rels):
+                action = "UPDATE"
+            else:
+                noop_rels.extend(r for r in rels if delete_raw_source(vault, r))
+                logging.info("[curation:resolve] NOOP %s already merged into %s", rels, res.rel)
+                continue
+        aliases: list[str] = []
+        if action == "UPDATE":
+            dest_rel = res.rel
+            family = dest_rel.split("/", 1)[0]
+            if title.casefold() != res.title.casefold():
+                aliases.append(title)
+            title = res.title
+        else:
+            dest_rel = f"{family}/{slugify_title(title)}.md"
+        logging.info("[curation:resolve] %s %s -> %s score=%s", action, rels, dest_rel, res.score)
+        if dest_rel in planned:
+            merged = planned[dest_rel]
+            merged["rels"] += [r for r in rels if r not in merged["rels"]]
+            merged["aliases"] += [a for a in aliases if a not in merged["aliases"]]
+            continue
+        planned[dest_rel] = {
+            **task,
+            "family": family,
+            "title": title,
+            "rels": rels,
+            "dest_rel": dest_rel,
+            "aliases": aliases,
+            "similar_cards": list(res.similar),
+            "resolve_action": action,
+        }
 
+    enriched_tasks: list[dict[str, Any]] = []
+    for task in planned.values():
+        title, rels, dest_rel = task["title"], task["rels"], task["dest_rel"]
         combined_text = "\n\n".join(
             (vault / r).read_text(encoding="utf-8", errors="replace")[:15_000] for r in rels
         )
@@ -1148,14 +1189,9 @@ def execute_inkling_stage_prep(
         )[:6]
         metrics = _task_metrics(vault, rels, related)
         budget = decide_token_budget_with_inkling(metrics, model=emodel, broker=broker)
-        dest_rel = f"{family}/{slugify_title(title)}.md"
         enriched_tasks.append(
             {
                 **task,
-                "family": family,
-                "title": title,
-                "rels": rels,
-                "dest_rel": dest_rel,
                 "related": related,
                 "required_links": required_links,
                 "metrics": metrics,
@@ -1254,6 +1290,7 @@ def execute_inkling_stage_prep(
         "executor_model": emodel,
         "deleted": deleted_ok,
         "delete_errors": delete_errors,
+        "noop_rels": noop_rels,
         "tasks": enriched_tasks,
         "inkling_agent": inkling_agent_summary,
     }
@@ -1397,6 +1434,7 @@ def synthesize_curated_note(
     related: list[dict[str, str]] = list(task.get("related") or [])
     required_links: list[str] = filter_required_links(list(task.get("required_links") or []))
     tags: list[str] = [str(t) for t in (task.get("tags") or []) if str(t).strip()]
+    aliases: list[str] = [str(a) for a in (task.get("aliases") or []) if str(a).strip()]
     budget = int(max_tokens or task.get("recommended_max_tokens") or 0)
     if budget <= 0:
         metrics = task.get("metrics") or _task_metrics(vault, rels, related)
@@ -1466,6 +1504,7 @@ def synthesize_curated_note(
         "tags": tags,
         "required_links": required_links,
         "related_notes": [r.get("path") for r in related],
+        "similar_cards": task.get("similar_cards") or [],
         "allowed_urls": all_urls[:50],
         "export_archives": export_archives,
         "stage_dossier": task.get("stage_dossier"),
@@ -1641,6 +1680,7 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
         note_type="merged-thought" if len(rels) > 1 else "thought",
         status="active",
         tags=[family.lower(), *tags],
+        aliases=aliases,
         sources=export_archives or None,
         source_date=source_date,
         source_span=source_span,
@@ -1704,6 +1744,7 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
             note_type="merged-thought" if len(rels) > 1 else "thought",
             status="active",
             tags=[family.lower(), *tags],
+            aliases=aliases,
             sources=export_archives or None,
             source_date=source_date,
             source_span=source_span,
