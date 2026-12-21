@@ -77,6 +77,8 @@ from .thought import (
     save_thought_state,
 )
 
+EXISTING_NOTE_CHARS = 30_000
+
 SMOKE_TEST_PATTERNS = re.compile(
     r"(?i)(ce[-_]test|runlist\d*|smoke[-_]copilot|reply[-_]ok|simple[-_]acknowledgment|"
     r"ping[-_]runlist|cdt[-_]probe|cdt[-_]14|force[-_]a[-_]chosen[-_]title|"
@@ -1552,10 +1554,15 @@ def synthesize_curated_note(
             f"(path `{dest_path}`, exact find/replace); then answer `DONE`. Otherwise answer with the full "
             "updated note."
         )
+        shown = (
+            f" (first {EXISTING_NOTE_CHARS} of {len(existing)} chars; extend it with obsidian_patch, do not rewrite)"
+            if len(existing) > EXISTING_NOTE_CHARS
+            else ""
+        )
         existing_block = f"""
-EXISTING_NOTE:
+EXISTING_NOTE{shown}:
 <data source="existing_note">
-{existing[:30_000]}
+{existing[:EXISTING_NOTE_CHARS]}
 </data>
 """
     user = f"""\
@@ -1837,6 +1844,10 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
     retention, salvaged = 1.0, False
     if existing.strip():
         draft, retention, salvaged = salvage_lost_content(existing, draft)
+        if len(existing) > EXISTING_NOTE_CHARS:
+            # The writer never saw this tail, so anything missing from it was dropped blindly.
+            draft, _, tail_salvaged = salvage_lost_content(existing[EXISTING_NOTE_CHARS:], draft, min_retention=1.01)
+            salvaged = salvaged or tail_salvaged
         if salvaged:
             logging.warning("[curation] %s retention=%.2f: salvaged lost content", dest_rel, retention)
 

@@ -108,7 +108,7 @@ def _merge_one(vault: Path, cluster: dict[str, Any], item: dict[str, Any], write
 
     keep, rel = cluster["keep"], item["rel"]
     if not (vault / keep).is_file() or not (vault / rel).is_file():
-        return {"rel": rel, "ok": False, "error": "missing file"}
+        return {"rel": rel, "ok": True, "skipped": "missing file"}
     task = {
         "title": cluster["keep_title"],
         "family": keep.split("/", 1)[0],
@@ -134,13 +134,19 @@ def run_dedup_cards(vault: Path, *, apply: bool = False, writer_model: str = "")
     plan_path = vault / PLAN_REL
     if not plan_path.is_file():
         return {"ok": False, "error": f"run dedup-cards --dry-run and review {REPORT_REL} first"}
-    results = []
+    results, failed = [], []
     for cluster in json.loads(plan_path.read_text(encoding="utf-8")):
+        retry = []
         for item in cluster["merge"]:
             out = _merge_one(vault, cluster, item, writer_model)
             logging.info("[dedup-cards] %s -> %s: %s", item["rel"], cluster["keep"], out)
             results.append(out)
             if not out["ok"]:
-                return {"ok": False, "applied": results}
-    plan_path.unlink()
-    return {"ok": True, "applied": results}
+                retry.append(item)
+        if retry:
+            failed.append({**cluster, "merge": retry})
+    if failed:
+        plan_path.write_text(json.dumps(failed, ensure_ascii=False, indent=2), encoding="utf-8")
+    else:
+        plan_path.unlink()
+    return {"ok": not failed, "applied": results, "failed": sum(len(c["merge"]) for c in failed)}

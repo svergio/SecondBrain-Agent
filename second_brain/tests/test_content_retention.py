@@ -27,6 +27,13 @@ def test_draft_keeping_ninety_percent_of_lines_passes_unchanged() -> None:
     assert (out, retention, salvaged) == (draft, 0.9, False)
 
 
+def test_lines_lost_from_unseen_tail_are_salvaged_even_with_high_retention() -> None:
+    draft = "# X\n\n## Решение\n\n" + "\n".join(FACTS[:9]) + "\n"
+    out, retention, salvaged = salvage_lost_content("\n".join(FACTS[9:]), draft, min_retention=1.01)
+    assert salvaged and retention == 0.0
+    assert FACTS[9] in out.split(SALVAGE_HEADING, 1)[1]
+
+
 def test_full_rewrite_below_threshold_salvages_lost_lines() -> None:
     draft = "# X\n\n## Решение\n\n" + "\n".join(FACTS[:3]) + "\n\n```bash\ndocker compose up -d postgres\n```\n"
     out, retention, salvaged = salvage_lost_content(OLD, draft)
