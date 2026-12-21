@@ -7,9 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from .obsidian_format import FRONTMATTER_RE, today_iso
-from .thought_parse import extract_source_date, extract_sys_meta
+from .thought_parse import CODE_RE, extract_source_date, extract_sys_meta
 
 EVOLUTION_HEADING = "## Эволюция решений (Timeline)"
+SALVAGE_HEADING = "## Из предыдущей версии"
+RETENTION_MIN = 0.6
+_MIN_SUBSTANTIVE_CHARS = 20
 _PRIORITY_FM_RE = re.compile(r"(?m)^priority:\s*[\"']?(p[0-3])[\"']?\s*$", re.IGNORECASE)
 _AS_OF_FM_RE = re.compile(r"(?m)^as_of:\s*[\"']?([0-9]{4}-[0-9]{2}-[0-9]{2})[\"']?\s*$")
 _SOURCE_DATE_FM_RE = re.compile(r"(?m)^source_date:\s*[\"']?([0-9]{4}-[0-9]{2}-[0-9]{2})[\"']?\s*$")
@@ -128,6 +131,50 @@ def merge_inplace_with_evolution(
     if evolution_bullet.strip():
         merged = ensure_evolution_section(merged, date=as_of_str, bullet=evolution_bullet.strip())
     return upsert_temporal_frontmatter(merged, as_of=as_of_str, updated=today_iso())
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _substantive_lines(body: str) -> list[str]:
+    lines = []
+    for line in CODE_RE.sub("", body).splitlines():
+        line = line.rstrip()
+        if line.lstrip().startswith("#") or len(_flat(line.lstrip("-*+> \t"))) < _MIN_SUBSTANTIVE_CHARS:
+            continue
+        lines.append(line)
+    return lines
+
+
+def content_retention(old: str, new: str) -> tuple[float, list[str], list[str]]:
+    """Share of the old card's substantive lines still present in new, plus lost lines and code blocks."""
+    old_body = FRONTMATTER_RE.sub("", old or "", count=1)
+    new_flat = _flat(FRONTMATTER_RE.sub("", new or "", count=1))
+    lines = _substantive_lines(old_body)
+    lost_lines = [ln for ln in lines if _flat(ln.lstrip("-*+> \t")) not in new_flat]
+    lost_code = [
+        m.group(0)
+        for m in CODE_RE.finditer(old_body)
+        if m.group(2).strip() and _flat(m.group(2)) not in new_flat
+    ]
+    retention = 1 - len(lost_lines) / len(lines) if lines else 1.0
+    return round(retention, 3), lost_lines, lost_code
+
+
+def salvage_lost_content(old: str, new: str, *, min_retention: float = RETENTION_MIN) -> tuple[str, float, bool]:
+    retention, lost_lines, lost_code = content_retention(old, new)
+    salvage = lost_code + (lost_lines if retention < min_retention else [])
+    if not salvage:
+        return new, retention, False
+    block = "\n\n".join(s.strip("\n") for s in salvage)
+    text = (new or "").rstrip()
+    if SALVAGE_HEADING in text:
+        head, tail = text.split(SALVAGE_HEADING, 1)
+        text = f"{head}{SALVAGE_HEADING}\n\n{block}\n{tail}"
+    else:
+        text += f"\n\n{SALVAGE_HEADING}\n\n{block}"
+    return text.rstrip() + "\n", retention, True
 
 
 def upsert_temporal_frontmatter(

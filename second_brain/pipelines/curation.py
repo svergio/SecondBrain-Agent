@@ -49,6 +49,7 @@ from ..skills import (
 )
 from ..temporal import (
     merge_inplace_with_evolution,
+    salvage_lost_content,
     source_dates_for_paths,
     span_from_dates,
     upsert_temporal_frontmatter,
@@ -1448,6 +1449,10 @@ def synthesize_curated_note(
         )
 
     assert_obsidian_writable(dest_rel)
+    dest_path = vault / dest_rel
+    existing = dest_path.read_text(encoding="utf-8", errors="replace") if dest_path.is_file() else ""
+    if existing.strip():
+        budget = max(budget, len(existing) // 3 + 2048)
 
     source_blobs: list[str] = []
     all_urls: list[str] = []
@@ -1538,10 +1543,25 @@ def synthesize_curated_note(
             "or architectural derivation, and operational edge case in full detail."
         )
     )
+    existing_block = ""
+    if existing.strip():
+        group_hint += (
+            f"\n\nUPDATE MODE: `{dest_rel}` already exists (EXISTING_NOTE). Extend its sections with new facts "
+            "from SOURCES; do not rewrite or drop existing text, code blocks, or Timeline. You may edit it in place "
+            f"with `obsidian_patch` (path `{dest_rel}`, append/prepend/replace under a heading) or `edit_file` "
+            f"(path `{dest_path}`, exact find/replace); then answer `DONE`. Otherwise answer with the full "
+            "updated note."
+        )
+        existing_block = f"""
+EXISTING_NOTE:
+<data source="existing_note">
+{existing[:30_000]}
+</data>
+"""
     user = f"""\
 Synthesize one deep second-brain note (Obsidian Flavored Markdown per `obsidian-markdown` skill).
 {group_hint}
-
+{existing_block}
 CURATION_DOSSIER:
 <data source="dossier">
 {json.dumps(dossier_meta, ensure_ascii=False, indent=2)}
@@ -1580,8 +1600,9 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
     else:
         tools.discard("delegate_to_inkling")
         tools.discard("vault_deep_search")
+    if existing.strip():
+        tools |= {"obsidian_patch", "edit_file"}
     sid = f"curate-write-{family.lower()}-{dt.date.today().isoformat()}"
-    dest_path = vault / dest_rel
     pre_mtime = dest_path.stat().st_mtime if dest_path.is_file() else 0.0
     h2, h3 = config.required_thought_headings()
     req_headings = [*h2, *h3]
@@ -1663,8 +1684,6 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
             draft = draft.replace("### Заметки", f"### Заметки\n- {home_link}", 1)
     draft = _drop_disallowed_urls(draft, all_urls)
     draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
-    draft = _drop_disallowed_urls(draft, all_urls)
-    draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
     draft = ensure_thought_scaffold(draft, title=title)
     src_dates = source_dates_for_paths(vault, rels)
     source_date, source_span = span_from_dates(src_dates)
@@ -1697,15 +1716,9 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
         provenance=provenance,
         updated=today_iso(),
     )
-    prev_body = ""
-    if dest_path.is_file():
-        try:
-            prev_body = dest_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            prev_body = ""
-    if prev_body.strip():
+    if existing.strip():
         draft = merge_inplace_with_evolution(
-            prev_body,
+            existing,
             draft,
             as_of=as_of,
             evolution_bullet=(
@@ -1734,8 +1747,6 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
         )
         draft = _drop_disallowed_urls(draft, all_urls)
         draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
-        draft = _drop_disallowed_urls(draft, all_urls)
-        draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
         draft = ensure_thought_scaffold(draft, title=title)
         draft = ensure_frontmatter(
             draft,
@@ -1752,9 +1763,9 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
             priority=priority,
             provenance=provenance,
         )
-        if prev_body.strip():
+        if existing.strip():
             draft = merge_inplace_with_evolution(
-                prev_body,
+                existing,
                 draft,
                 as_of=as_of,
                 evolution_bullet="Repair pass after curation verify",
@@ -1823,6 +1834,11 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
         }
     if problems:
         logging.warning("curation soft verify ignored for %s: %s", dest_rel, problems)
+    retention, salvaged = 1.0, False
+    if existing.strip():
+        draft, retention, salvaged = salvage_lost_content(existing, draft)
+        if salvaged:
+            logging.warning("[curation] %s retention=%.2f: salvaged lost content", dest_rel, retention)
 
     try:
         from ..revisions import snapshot_before_write
@@ -1913,6 +1929,9 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
                 "tool_counts": tool_counts,
                 "obsidian_get": int(tool_counts.get("obsidian_get") or 0),
                 "max_tokens": budget,
+                "update": bool(existing.strip()),
+                "retention": retention,
+                "salvaged": salvaged,
             },
         )
     except Exception:  # noqa: BLE001
@@ -1926,6 +1945,8 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
         "sources": rels,
         "deleted_raws": deleted_raws,
         "max_tokens": budget,
+        "retention": retention,
+        "salvaged": salvaged,
         "repaired": repaired,
         "agent_steps": agent_steps,
         "tool_counts": tool_counts,
