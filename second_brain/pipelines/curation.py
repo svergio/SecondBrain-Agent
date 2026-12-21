@@ -1481,6 +1481,8 @@ def synthesize_curated_note(
         "`vault_deep_search` when you need facts/wikilinks across existing notes, "
         "or `delegate_to_inkling` for missing external/web facts. "
         "Avoid opening every source with `obsidian_get` — SOURCES and RELATED_VAULT_NOTES are already inlined. "
+        "Do at most 2 lookups, never repeat or rephrase a search you already ran; when a lookup returns "
+        "no new notes, stop calling tools and write. "
         "Set YAML source_date/as_of/priority/provenance honestly. "
         "If updating an existing project note with a new decision, keep living canon current and "
         "include/extend `## Эволюция решений (Timeline)` with dated bullets — never flat-erase history. "
@@ -1961,6 +1963,7 @@ def decisions_preclassify_raw_batch(
     *,
     broker: ModelBroker | None = None,
     force: bool = False,
+    return_model: str = "",
 ) -> list[dict[str, Any]]:
     """Fast decision-model pre-triage of Raw candidates before heavy curate_decide."""
     from .. import decisions_client
@@ -2036,13 +2039,23 @@ def decisions_preclassify_raw_batch(
             _run,
             lock_name="curate-decisions-pre",
             skip_lock=True,
-            return_model="",
+            return_model=return_model,
             allow_mid_batch=True,
             stash_parent_queue=True,
         )
     if force or decisions_client.decisions_can_run_without_thrash(allow_if_unloaded=True):
         return _run()
     return summaries
+
+
+def _env_on(name: str, default: str = "0") -> bool:
+    return (config.env(name, default) or default).strip().lower() not in {"0", "false", "off", "no", ""}
+
+
+def _stage_prep_needs_llm(use_inkling_agent: bool) -> bool:
+    return (use_inkling_agent and _env_on("CURATION_INKLING_AGENT_LOOP")) or _env_on(
+        "SECOND_BRAIN_LLM_TOKEN_BUDGET"
+    )
 
 
 def run_curate_raw(
@@ -2085,8 +2098,15 @@ def run_curate_raw(
             return {"ok": True, "candidates": 0, "deleted": [], "written": []}
 
         summaries = [summarize_raw_candidate(vault, p) for p in candidates]
+        research_on = curate_research_enabled()
         try:
-            summaries = decisions_preclassify_raw_batch(summaries, broker=broker, force=True)
+            # Return straight to the next phase's model; bouncing through the planner's model costs a full VRAM swap.
+            summaries = decisions_preclassify_raw_batch(
+                summaries,
+                broker=broker,
+                force=True,
+                return_model=executor if research_on else decision,
+            )
             decision_noise = [s for s in summaries if s.get("decision_action_hint") == "delete_noise"]
             decision_merge = [s for s in summaries if s.get("decision_action_hint") == "merge_candidate"]
             decision_fam = [s for s in summaries if s.get("decision_family_hint")]
@@ -2107,7 +2127,7 @@ def run_curate_raw(
 
         # Phase 0: inkling owns tool calls and hands qwen a plain-text digest
         findings: str | None = None
-        if curate_research_enabled():
+        if research_on:
             logging.info("[curate-raw] PHASE0 rotate/drain research=%s", executor)
             broker.enqueue(executor, "curate-research", {"candidates": len(summaries)})
             research_holder: dict[str, str] = {}
@@ -2185,13 +2205,6 @@ def run_curate_raw(
                 "plan_singles": [t for t in write_tasks if len(t.get("rels") or []) == 1],
             }
 
-        # Phase 2: rotate once to inkling, drain entire prep batch (no mid-phase swap)
-        logging.info("[curate-raw] PHASE2 rotate/drain executor=%s", executor)
-        broker.enqueue(
-            executor,
-            "inkling-stage-prep",
-            {"delete_count": len(delete_items), "write_count": len(write_tasks)},
-        )
         stage2_holder: dict[str, Any] = {}
 
         def _phase2_handler(_job: dict[str, Any]) -> dict[str, Any]:
@@ -2205,7 +2218,19 @@ def run_curate_raw(
             )
             return {"ok": True}
 
-        broker.drain_model_queue(executor, _phase2_handler, skip_lock=True)
+        if _stage_prep_needs_llm(use_inkling_agent):
+            # Phase 2: rotate once to inkling, drain entire prep batch (no mid-phase swap)
+            logging.info("[curate-raw] PHASE2 rotate/drain executor=%s", executor)
+            broker.enqueue(
+                executor,
+                "inkling-stage-prep",
+                {"delete_count": len(delete_items), "write_count": len(write_tasks)},
+            )
+            broker.drain_model_queue(executor, _phase2_handler, skip_lock=True)
+        else:
+            # Deletes, RAG lookups and heuristic token budgets are pure Python; a swap here buys nothing.
+            logging.info("[curate-raw] PHASE2 local (no LLM, no rotate)")
+            _phase2_handler({})
         stage2 = stage2_holder.get("stage2") or {
             "executor_model": executor,
             "deleted": [],
