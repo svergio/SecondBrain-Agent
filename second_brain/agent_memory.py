@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import fcntl
 import os
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
 
 from . import config
+from .file_lock import flock_exclusive
 from .obsidian_format import FRONTMATTER_RE
 
 MEMORY_DIR_REL = "Raw/_machine/memory"
@@ -20,16 +18,8 @@ def _path(vault: Path, target: str) -> Path:
     return vault / MEMORY_DIR_REL / FILES[target]
 
 
-@contextmanager
-def _locked(vault: Path) -> Iterator[None]:
-    lock = vault / MEMORY_DIR_REL / ".lock"
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock, "w") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+def _locked(vault: Path):
+    return flock_exclusive(vault / MEMORY_DIR_REL / "memory")
 
 
 def _parse(text: str) -> list[str]:
