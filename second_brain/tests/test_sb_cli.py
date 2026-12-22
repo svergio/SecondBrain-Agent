@@ -637,6 +637,78 @@ def test_plan_watch_surfaces_snapshot_errors(isolated_env: Path, monkeypatch: py
     assert cmd_plan(ui, watch=True) == 2
 
 
+def test_maintainer_filters_pipeline_tools_to_read_allowlist(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from second_brain import config
+    from second_brain.pipelines import maintainer as mod
+
+    monkeypatch.setattr(
+        config,
+        "pipeline_tools",
+        lambda name, default: set(default) | {"obsidian_put", "memory", "web_search"},
+    )
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(mod, "run_agent_loop", lambda *a, **k: seen.update(tools=k.get("include_tools")) or {"answer": "ok"})
+    monkeypatch.setattr(mod, "acquire_gpu", lambda *_a, **_k: _DummyLock())
+    mod.run_maintainer(isolated_env, "inspect")
+    tools = seen.get("tools") or set()
+    assert "obsidian_put" not in tools
+    assert "memory" not in tools
+    assert "web_search" not in tools
+    assert "vault_grep" in tools
+
+
+def test_build_tools_scan_docs_policy() -> None:
+    from second_brain.thinking import SequentialThinkingSession
+    from second_brain.tools import build_tools
+
+    def names(*, include: set[str] | None = None, agent_name: str = "") -> set[str]:
+        inc = include if include is not None else {"obsidian_get"}
+        return {
+            getattr(t, "name", "")
+            for t in build_tools(SequentialThinkingSession(), include=inc, agent_name=agent_name)
+        }
+
+    assert "scan_docs" in names()
+    assert "scan_docs" not in names(agent_name="maintainer")
+    assert "scan_docs" not in names(agent_name="handbook")
+    assert "scan_docs" in names(agent_name="handbook", include={"obsidian_get", "web_search"})
+    assert "scan_docs" in names(agent_name="hybrid-planner")
+
+
+def test_maintain_yes_prints_plan_to_stderr_before_apply(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from second_brain.pipelines import maintainer as maint_mod
+    from second_brain.pipelines.maintainer import PlannedAction
+
+    rel = "Ideas/note.md"
+    _vault_layout(isolated_env, rel, "# Note\n\nbody\n")
+
+    plan_actions = [
+        PlannedAction(name="restore", params={"rel": rel, "rev_id": "r1"}, preview={}),
+    ]
+
+    def fake_run(*_a: Any, **_k: Any) -> Any:
+        from second_brain.pipelines.maintainer import MaintainPlan
+
+        return MaintainPlan(request="x", answer="done", actions=plan_actions)
+
+    monkeypatch.setattr(maint_mod, "run_maintainer", fake_run)
+    monkeypatch.setattr(maint_mod, "apply_plan", lambda v, p: [{"name": "restore", "ok": True, "result": {}}])
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    from second_brain.cli import main
+
+    rc = main(["maintain", "apply fix", "--yes"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "Planned actions" in captured.err
+    assert "restore" in captured.err
+
+
 def test_plan_shows_paused_without_live_lock(isolated_env: Path) -> None:
     from second_brain.cli.plan_view import format_plan_plain
 

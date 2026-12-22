@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,12 @@ from .maintain import (
     run_maintain_quarantine,
     run_maintain_restore,
     run_maintain_rollback,
+)
+
+log = logging.getLogger(__name__)
+
+_MAINTAINER_READ_TOOLS = frozenset(
+    {"vault_rag", "obsidian_get", "obsidian_list", "sequentialthinking", "vault_grep"}
 )
 
 
@@ -353,19 +360,11 @@ def run_maintainer(
     planned: list[PlannedAction] = []
     collector = _PlanCollector(planned)
     extra = build_maintainer_extra_tools(vault, collector)
-    include = set(
-        config.pipeline_tools(
-            "maintainer",
-            frozenset(
-                {
-                    "vault_rag",
-                    "obsidian_get",
-                    "obsidian_list",
-                    "sequentialthinking",
-                }
-            ),
-        )
-    )
+    include = set(config.pipeline_tools("maintainer", _MAINTAINER_READ_TOOLS))
+    dropped = include - _MAINTAINER_READ_TOOLS
+    include &= _MAINTAINER_READ_TOOLS
+    if dropped:
+        log.warning("maintainer dropped non-read tools: %s", ", ".join(sorted(dropped)))
     chosen = (model or config.maintainer_model()).strip()
     system = config.load_prompt("maintainer.md")
     task = f"""User maintenance request:

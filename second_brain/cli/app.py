@@ -254,6 +254,13 @@ def cmd_maintain(
     if not do_apply:
         return 0
 
+    if not sys.stdin.isatty() and yes and plan.actions:
+        from rich.console import Console
+
+        err_ui = Ui(console=Console(file=sys.stderr))
+        err_ui.plain = True
+        err_ui.plan(plan)
+
     try:
         with ui.spinner("Applying"):
             results = apply_plan(vault, plan)
