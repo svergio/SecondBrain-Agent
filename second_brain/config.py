@@ -96,6 +96,18 @@ _PIPELINE_TOOL_DEFAULTS: dict[str, frozenset[str]] = {
             "calendar_now",
         }
     ),
+    "curate_research": frozenset(
+        {
+            "wiki_toc",
+            "vault_links",
+            "vault_rag",
+            "vault_grep",
+            "obsidian_search",
+            "obsidian_list",
+            "obsidian_get",
+            "calendar_now",
+        }
+    ),
     "curate_stage": frozenset(
         {
             "sequentialthinking",

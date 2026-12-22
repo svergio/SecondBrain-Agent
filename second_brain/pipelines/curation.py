@@ -705,6 +705,16 @@ def _write_timeout(system: str, user: str, max_tokens: int) -> int:
     )
 
 
+def _write_timeout(system: str, user: str, max_tokens: int) -> int:
+    return int(
+        config.sized_call_timeout_sec(
+            input_chars=len(system) + len(user),
+            max_tokens=max_tokens,
+            ceiling=config.pipeline_timeout_sec("curate_write"),
+        )
+    )
+
+
 def _oneshot_text(
     *,
     model: str,
@@ -741,6 +751,237 @@ def _oneshot_text(
         tag=f"curation:{phase}",
     )
     return text
+
+
+_CURATE_RAW_STAGES = frozenset(
+    {"curate-research", "decide-curation-plan", "inkling-stage-prep", "synthesize-note"}
+)
+
+
+def curate_research_enabled() -> bool:
+    raw = (config.env("CURATE_RESEARCH_INKLING", "1") or "1").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def research_curation_batch(
+    vault: Path,
+    summaries: list[dict[str, Any]],
+    *,
+    executor_model: str = "",
+    max_chars: int = 12000,
+) -> str:
+    emodel = (executor_model or config.agent_model()).strip()
+    cards = attach_raw_cards(vault, summaries)
+    rows = [
+        {
+            "rel": s.get("rel"),
+            "title": s.get("title"),
+            "chars": s.get("chars"),
+            "user": str(s.get("user_preview") or "")[:320],
+            "assistant": str(s.get("assistant_preview") or "")[:200],
+            "hint": s.get("decision_action_hint") or "",
+            "family_hint": s.get("decision_family_hint") or "",
+        }
+        for s in cards
+    ]
+    families = existing_families_overview(vault, max_titles=3)
+    fanout = config.pipeline_int("curate_research", "max_parallel_tools")
+    read_chars = config.pipeline_int("curate_research", "read_max_chars")
+    system = (
+        f"You are the vault reconnaissance hands (`{emodel}`) for the curator model. "
+        "Use vault tools to verify candidates, then reply with a compact plain-text digest. "
+        "Never paste tool output or JSON into the answer; the curator reads only your digest."
+    )
+    user = (
+        f"Candidates: {len(rows)}. The cards below usually decide NOISE vs KEEP on their own. "
+        "Open a note (obsidian_get) only when its card cannot decide the verdict or the thread; "
+        f"reads return the first ~{read_chars or 12000} chars, pass offset only if the head is not enough. "
+        "Use at most two compact vault_rag or vault_grep calls for the whole shard, then answer. "
+        "Do not search once per candidate. Spot threads that belong together from the cards.\n\n"
+        f"EXISTING_FAMILIES:\n{json.dumps(families, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        f"CANDIDATES:\n{json.dumps(rows, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        f"Final answer format, one line per finding, no tool calls, max 60 lines:\n{_RESEARCH_FORMAT}"
+    )
+    set_call_context(phase="curate-research", command="curate-raw", decision_model=emodel)
+    yaml_tokens = config.pipeline_max_tokens("curate_research", default=RESEARCH_TOOL_MAX_TOKENS)
+    research_tokens = min(yaml_tokens, RESEARCH_TOOL_MAX_TOKENS)
+    research_chars = max(len(system) + len(user), config.chat_slot_max_chars())
+    try:
+        res = run_agent_loop(
+            user,
+            model=emodel,
+            max_steps=config.pipeline_max_steps("curate_research"),
+            max_tokens=research_tokens,
+            system_prompt=system,
+            include_tools=set(config.pipeline_tools("curate_research")),
+            agent_name="curate-research",
+            session_id=f"curate-research-{dt.date.today().isoformat()}",
+            enable_history=False,
+            enable_grounding=False,
+            enable_delegate=False,
+            thinking=False,
+            timeout=config.research_call_timeout_sec(
+                input_chars=research_chars, max_tokens=research_tokens
+            ),
+            deadline_sec=config.research_shard_timeout_sec(),
+            max_continuations=0,
+            max_parallel_tools=fanout,
+            read_max_chars=read_chars,
+            summarize_trigger_tokens=config.pipeline_int(
+                "curate_research", "context_summarize_max_input_tokens"
+            ),
+            final_format=_RESEARCH_FORMAT,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("[curate-research] agent loop error: %s", exc)
+        res = {"ok": False, "error": str(exc), "trace": []}
+    if not res.get("ok"):
+        logging.warning("[curate-research] agent loop failed: %s", res.get("error"))
+    trace = list(res.get("trace") or [])
+    digest = str(res.get("answer") or "").strip() if res.get("ok") else ""
+    source = "agent"
+    if not digest and trace:
+        digest = _force_research_answer(emodel, user, trace)
+        source = "forced"
+    if not digest:
+        digest = _salvage_research_lines(trace)
+        source = "trace"
+    if not digest:
+        digest = _digest_from_cards(cards)
+        source = "cards"
+    logging.info(
+        "[curate-research] model=%s digest_chars=%s source=%s tool_calls=%s deferred=%s",
+        emodel,
+        len(digest),
+        source,
+        res.get("steps") or len(trace),
+        res.get("deferred_tools"),
+    )
+    clipped = digest[:max_chars]
+    persist_research_digest(vault, clipped)
+    return clipped
+
+
+_RESEARCH_FORMAT = (
+    "NOISE <rel> | reason\n"
+    "MERGE <rel>,<rel>,... | shared thread\n"
+    "KEEP <rel> | durable topic | suggested family | existing wiki overlap or -\n"
+)
+_RESEARCH_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?((?:NOISE|MERGE|KEEP)\s+\S.*?)\s*$", re.MULTILINE)
+
+
+def _force_research_answer(model: str, task: str, trace: list[dict[str, Any]]) -> str:
+    budget = 20000
+    notes: list[str] = []
+    for entry in trace:
+        if not entry.get("tool"):
+            continue
+        line = f"- {entry['tool']} {entry.get('args') or ''}\n  {str(entry.get('result') or '')[:800]}"
+        budget -= len(line)
+        if budget < 0:
+            break
+        notes.append(line)
+    user = (
+        f"{task}\n\nTOOL RESULTS GATHERED SO FAR:\n" + "\n".join(notes)
+        + "\n\nTools are closed. Reply now with the digest lines only, in the format above."
+    )
+    try:
+        final_tokens = config.pipeline_int("curate_research", "final_max_tokens", 1536)
+        return _oneshot_text(
+            model=model,
+            system="You turn vault tool results into a curation digest. Output only NOISE/MERGE/KEEP lines.",
+            user=user,
+            max_tokens=final_tokens,
+            phase="curate-research-final",
+            timeout=int(
+                config.research_final_timeout_sec(
+                    input_chars=len(user), max_tokens=final_tokens
+                )
+            ),
+            max_continuations=0,
+        ).strip()
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("[curate-research] forced final answer failed: %s", exc)
+        return ""
+
+
+def _digest_from_cards(cards: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for row in cards:
+        rel = str(row.get("rel") or "").strip()
+        if not rel:
+            continue
+        title = str(row.get("title") or rel).replace("|", "/")
+        family = str(row.get("decision_family_hint") or "-").replace("|", "/")
+        hint = str(row.get("decision_action_hint") or "")
+        if hint == "delete_noise":
+            lines.append(f"NOISE {rel} | card: {title}")
+        else:
+            lines.append(f"KEEP {rel} | {title} | {family} | -")
+    return "\n".join(lines)
+
+
+def _salvage_research_lines(trace: list[dict[str, Any]]) -> str:
+    seen: dict[str, None] = {}
+    for entry in trace:
+        for field in ("text", "reasoning"):
+            for match in _RESEARCH_LINE_RE.finditer(str(entry.get(field) or "")):
+                seen.setdefault(match.group(1), None)
+    return "\n".join(seen)
+
+
+def research_curation_parallel(
+    vault: Path,
+    summaries: list[dict[str, Any]],
+    *,
+    executor_model: str = "",
+) -> str:
+    from ..chat_slots import chat_slot
+
+    per_shard = max(1, config.pipeline_int("curate_research", "max_candidates_per_shard", 10))
+    cfg_shards = config.pipeline_int("curate_research", "parallel_shards", 0)
+    max_slots = config.chat_slots()
+    shards_n = max(1, -(-len(summaries) // per_shard))
+    shards_n = min(shards_n, max_slots)
+    workers = max(1, min(cfg_shards if cfg_shards > 0 else max_slots, max_slots, shards_n))
+    # Related notes stay adjacent so one shard sees the whole thread; cross-shard merges are left to the curator.
+    ordered = sorted(
+        summaries,
+        key=lambda s: (str(s.get("decision_family_hint") or "~"), str(s.get("title") or "")),
+    )
+    size = -(-len(ordered) // shards_n)
+    shards = [ordered[i : i + size] for i in range(0, len(ordered), size)]
+    logging.info(
+        "[curate-research] shards=%s sizes=%s workers=%s", len(shards), [len(s) for s in shards], workers
+    )
+    max_chars = max(4000, 12000 // len(shards))
+    slot_tokens = min(
+        config.pipeline_max_tokens("curate_research", default=RESEARCH_TOOL_MAX_TOKENS),
+        RESEARCH_TOOL_MAX_TOKENS,
+    ) + 8192
+
+    def _one(shard: list[dict[str, Any]]) -> str:
+        shard_chars = 2500 + sum(min(520, int(s.get("chars") or 0)) + 260 for s in shard)
+        try:
+            with chat_slot(input_chars=shard_chars, max_tokens=slot_tokens):
+                return research_curation_batch(vault, shard, executor_model=executor_model, max_chars=max_chars)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[curate-research] shard failed: %s", exc)
+            return ""
+
+    persist_research_digest(vault, "", replace=True)
+    with vault_rag_cycle_cache():
+        if workers == 1:
+            results = [_one(shard) for shard in shards]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_one, shards))
+    combined = "\n".join(text.strip() for text in results if text.strip())
+    persist_research_digest(vault, combined, replace=True)
+    return combined
+
+
+DECIDE_PROMPT_MAX_CHARS = 25_000
 
 
 _CURATE_RAW_STAGES = frozenset(
