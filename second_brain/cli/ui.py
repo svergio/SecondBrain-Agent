@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -10,6 +11,10 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+
+from .agent_steps import reduce_step_events
+
+_SPINNER = "|/-\\"
 
 if TYPE_CHECKING:
     from ..pipelines.maintainer import MaintainPlan
@@ -47,14 +52,59 @@ class Ui:
             _ = status
             yield
 
-    def step(self, event: dict[str, Any]) -> None:
+    def _render_agent_panel(self, agent: str, model: str, start: float, stamps: list[tuple[float, dict[str, Any]]]) -> Panel:
+        elapsed_hdr = time.monotonic() - start
+        header = f"{agent} / {model or 'default'} / {elapsed_hdr:.0f}s"
+        rows = reduce_step_events(stamps)
+        body = Text()
+        frame = _SPINNER[int(time.monotonic() * 8) % len(_SPINNER)]
+        for row in rows:
+            step_n = int(row.get("step") or 0)
+            step_max = int(row.get("max_steps") or 0)
+            label = str(row.get("label") or "")
+            tag = f"step {step_n}/{step_max}"
+            if row.get("running"):
+                body.append(f"{frame} {label}  {tag}\n", style="yellow")
+            else:
+                sec = float(row.get("elapsed") or 0)
+                body.append(f"  {label}  {tag}  {sec:.1f}s\n", style="dim")
+        return Panel(body, title=header, border_style="green")
+
+    @contextmanager
+    def agent_view(self, agent: str, model: str) -> Iterator[Any]:
+        class _Noop:
+            def push(self, event: dict[str, Any]) -> None:
+                return None
+
         if self.plain:
+            yield _Noop()
             return
-        phase = str(event.get("phase") or "")
-        if phase == "tool":
-            tool = str(event.get("tool") or "")
-            if tool:
-                self.console.print(f"  [dim]> {tool}[/dim]")
+
+        from rich.live import Live
+
+        stamps: list[tuple[float, dict[str, Any]]] = []
+        start = time.monotonic()
+
+        class _LiveSink:
+            def __init__(self, panel_fn: Any) -> None:
+                self._panel_fn = panel_fn
+                self._live: Live | None = None
+
+            def attach(self, live: Live) -> None:
+                self._live = live
+
+            def push(self, event: dict[str, Any]) -> None:
+                stamps.append((time.monotonic(), dict(event)))
+                if self._live is not None:
+                    self._live.update(self._panel_fn())
+
+        def panel_fn() -> Panel:
+            return self._render_agent_panel(agent, model, start, stamps)
+
+        sink = _LiveSink(panel_fn)
+        with Live(panel_fn(), console=self.console, refresh_per_second=8) as live:
+            sink.attach(live)
+            yield sink
 
     def answer(self, markdown: str, paths: list[str] | None = None) -> None:
         text = (markdown or "").strip()
