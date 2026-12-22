@@ -25,7 +25,7 @@ flowchart LR
   sess --> loop
 ```
 
-Details (docs are written in Russian): [docs/harness.md](docs/harness.md) · [docs/architecture.md](docs/architecture.md)
+Details (docs are written in Russian): [docs/cli.md](docs/cli.md) · [docs/harness.md](docs/harness.md) · [docs/architecture.md](docs/architecture.md)
 
 ## Key decisions
 
@@ -56,6 +56,7 @@ cp config/second_brain.example.yaml config/second_brain.yaml
 Fill `.env` and the `models:` ids as described in [docs/user-setup.md](docs/user-setup.md). Then:
 
 ```bash
+scripts/sb ask "What lives in my homelab notes?"
 python scripts/second_brainctl.py status
 python scripts/second_brainctl.py curate-raw --max-files 10 --max-items 3
 python scripts/second_brainctl.py orchestrate-hybrid --once
