@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.1 — 2026-12-22
+
+Review fixes for the `sb` CLI and new README with English and Russian demo GIFs.
+
+### Fixed
+
+- Maintainer tools are limited to a read-only allowlist even when `pipelines.maintainer.tools` in YAML adds write tools. `scan_docs` is no longer added automatically to Handbook (without `--web`) and Maintainer.
+- `sb maintain --yes` prints the planned actions to stderr before applying them.
+- `sb plan`, `sb agents` and `sb read` no longer crash on a corrupt checklist, a bad `llm-usage.jsonl` row, an unreadable `.pid` file, or a path with a null byte or an absolute path.
+- `sb --print maintain "..."` runs the Maintainer instead of asking the Handbook. A chat line such as `status of wiki` is a question, not the `status` command. `--model` without a value no longer swallows the next command. `--verbose` is only read before the command.
+- `sb --watch` and `--full` flags are accepted. Watch views report errors instead of printing a traceback.
+- `sb plan` and `sb agents` mark an active plan as paused when no orchestrator is running.
+- Two restores of one note in a single Maintainer plan collapse into one, so the second no longer undoes the first.
+
+### Changed
+
+- README rewritten in English and Russian, with the demo GIF first (`docs/assets/sb-demo-en.gif`, `docs/assets/sb-demo-ru.gif`).
+
 ## 2.0.0 — 2026-12-22
 
 The `sb` CLI. One command for people who ask questions and for operators who run pipelines. See [docs/cli.md](docs/cli.md).
