@@ -16,7 +16,9 @@ from .. import config
 from ..pipelines.maintainer import apply_plan, run_maintainer
 from ..pipelines.query import run_query
 from ..vault_rag import search as rag_search
-from .agents_list import format_agents_report
+from .agents_list import build_agents_live, format_agents_report
+from .logging_quiet import configure_sb_logging, strip_verbose_flag
+from .plan_view import format_plan_plain, render_plan_rich
 from .read_note import close_matches, read_note_payload, resolve_read_file
 from .ui import Ui
 
@@ -24,6 +26,7 @@ AGENT_COMMANDS: dict[str, str] = {
     "ask": "Handbook Q&A over the vault (read-only)",
     "maintain": "Maintainer repairs with confirm-before-write",
     "read": "Print a vault note (read-only)",
+    "plan": "Hybrid orchestrator checklist (read-only)",
     "agents": "Show running pipeline PID locks",
     "help": "Show agent and operator commands",
     "version": "Print package version",
@@ -96,11 +99,11 @@ def cmd_ask(
     vault = _vault_path()
     chosen_model = (model or config.handbook_model()).strip()
 
-    def on_step(ev: dict[str, Any]) -> None:
-        ui.step(ev)
-
     try:
-        with ui.spinner("Handbook"):
+        with ui.agent_view("handbook", chosen_model) as sink:
+            def on_step(ev: dict[str, Any]) -> None:
+                sink.push(ev)
+
             result = run_query(
                 vault,
                 question,
@@ -148,15 +151,17 @@ def cmd_read(ui: Ui, rel_path: str, *, full: bool = False) -> int:
     return 0
 
 
-def cmd_agents(ui: Ui, *, watch: bool = False) -> int:
+def cmd_plan(ui: Ui, *, watch: bool = False) -> int:
     import time
 
     from rich.live import Live
 
     vault = _vault_path()
 
-    def snapshot() -> str:
-        return format_agents_report(vault)
+    def snapshot() -> Any:
+        if ui.plain:
+            return format_plan_plain(vault=vault)
+        return render_plan_rich(vault=vault)
 
     if watch and not ui.plain:
         try:
@@ -167,7 +172,34 @@ def cmd_agents(ui: Ui, *, watch: bool = False) -> int:
         except KeyboardInterrupt:
             ui.console.print()
             return 0
-    ui.console.print(snapshot())
+    if ui.plain:
+        ui.console.print(snapshot(), markup=False)
+    else:
+        ui.console.print(snapshot())
+    return 0
+
+
+def cmd_agents(ui: Ui, *, watch: bool = False) -> int:
+    import time
+
+    from rich.live import Live
+
+    vault = _vault_path()
+
+    if watch and not ui.plain:
+        try:
+            with Live(build_agents_live(vault), console=ui.console, refresh_per_second=2) as live:
+                while True:
+                    time.sleep(2)
+                    live.update(build_agents_live(vault))
+        except KeyboardInterrupt:
+            ui.console.print()
+            return 0
+    text = format_agents_report(vault)
+    if ui.plain:
+        ui.console.print(text, markup=False)
+    else:
+        ui.console.print(text)
     return 0
 
 
@@ -181,11 +213,11 @@ def cmd_maintain(
     vault = _vault_path()
     chosen_model = (model or config.maintainer_model()).strip()
 
-    def on_step(ev: dict[str, Any]) -> None:
-        ui.step(ev)
-
     try:
-        with ui.spinner("Maintainer"):
+        with ui.agent_view("maintainer", chosen_model) as sink:
+            def on_step(ev: dict[str, Any]) -> None:
+                sink.push(ev)
+
             plan = run_maintainer(
                 vault,
                 phrase,
@@ -237,7 +269,7 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
     vault = _vault_path()
 
     ui.banner(__version__)
-    ui.console.print("Handbook chat. Slash commands: /help /ask /maintain /read /agents /status /rag /model /new /quit")
+    ui.console.print("Handbook chat. Slash commands: /help /ask /maintain /read /plan /agents /status /rag /model /new /quit")
     ui.console.print(f"session {session_id}")
 
     ctl_set = set(ctl_commands)
@@ -270,6 +302,9 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
             if cmd == "read":
                 if arg:
                     cmd_read(ui, arg)
+                continue
+            if cmd == "plan":
+                cmd_plan(ui)
                 continue
             if cmd == "agents":
                 cmd_agents(ui)
@@ -318,10 +353,16 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
             continue
         first = tokens[0]
         if first in ctl_set:
-            _dispatch_ctl(tokens)
+            ctl_verbose = "--verbose" in tokens
+            ctl_argv = [t for t in tokens if t != "--verbose"]
+            _dispatch_ctl(ctl_argv, verbose=ctl_verbose)
             continue
-        if first in ("ask", "maintain", "read", "agents"):
+        if first in ("ask", "maintain", "read", "plan", "agents"):
             arg = line.split(None, 1)[1].strip() if len(tokens) > 1 else ""
+            if first == "plan":
+                watch = "--watch" in tokens
+                cmd_plan(ui, watch=watch)
+                continue
             if first == "agents":
                 watch = "--watch" in tokens
                 cmd_agents(ui, watch=watch)
@@ -349,8 +390,16 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
         cmd_ask(ui, line, model=model, session_id=session_id)
 
 
-def _dispatch_ctl(argv: list[str]) -> int:
+def _dispatch_ctl(argv: list[str], *, verbose: bool = False) -> int:
     mod = _load_ctl_module()
+    if hasattr(mod, "_setup_logging"):
+        orig_setup = mod._setup_logging
+
+        def _quiet_setup(vault: Path, name: str) -> None:
+            orig_setup(vault, name)
+            configure_sb_logging(verbose=verbose)
+
+        mod._setup_logging = _quiet_setup
     return int(mod.main(argv))
 
 
@@ -380,6 +429,7 @@ def _parse_agent_argv(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--web", action="store_true")
     parser.add_argument("--continue", dest="session_cont", default="")
     parser.add_argument("--yes", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
     parser.add_argument("rest", nargs="*")
     ns = parser.parse_intermixed_args(argv)
     return ns, list(ns.rest)
@@ -394,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
     from . import __version__
 
     raw = list(argv if argv is not None else sys.argv[1:])
+    verbose_cli, raw = strip_verbose_flag(raw)
+    configure_sb_logging(verbose=verbose_cli)
+
     ui = Ui()
 
     def ctl_list() -> tuple[str, ...]:
@@ -407,9 +460,11 @@ def main(argv: list[str] | None = None) -> int:
 
     head = _first_command_token(raw)
     if head and head in ctl_list() and head not in AGENT_COMMANDS:
-        return _dispatch_ctl(raw)
+        return _dispatch_ctl(raw, verbose=verbose_cli)
 
     opts, rest = _parse_agent_argv(raw)
+    if opts.verbose:
+        configure_sb_logging(verbose=True)
     if opts.print_mode:
         if rest and rest[0] == "ask":
             rest = rest[1:]
@@ -476,12 +531,15 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         path_arg = args[0]
         return cmd_read(ui, path_arg, full=full)
+    if sub == "plan":
+        watch = "--watch" in rest
+        return cmd_plan(ui, watch=watch)
     if sub == "agents":
         watch = "--watch" in rest
         return cmd_agents(ui, watch=watch)
 
     if sub in ctl_list():
-        return _dispatch_ctl(raw)
+        return _dispatch_ctl(raw, verbose=verbose_cli or opts.verbose)
 
     ui.error(f"unknown command: {sub}")
     return 2

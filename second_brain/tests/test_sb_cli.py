@@ -395,6 +395,104 @@ def test_sb_read_suggests_close_matches(
     assert "homelab" in out
 
 
+def test_sb_plan_renders_checklist_marks(isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+
+    mdir = isolated_env / "Raw" / "_machine"
+    mdir.mkdir(parents=True)
+    plan = {
+        "plan_id": "abc12",
+        "task": "sync wiki",
+        "active": True,
+        "steps": [
+            {"id": 0, "title": "curate", "status": "done", "evidence": ""},
+            {"id": 1, "title": "write", "status": "in_progress", "evidence": "2 notes"},
+            {"id": 2, "title": "lint", "status": "pending", "evidence": ""},
+            {"id": 3, "title": "rollback", "status": "failed", "evidence": "timeout"},
+        ],
+    }
+    (mdir / "hybrid-checklist.json").write_text(json.dumps(plan), encoding="utf-8")
+    monkeypatch.setenv("NO_COLOR", "1")
+    from second_brain.cli import main
+
+    rc = main(["plan"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "abc12" in out
+    assert "[x]" in out and "[~]" in out and "[ ]" in out and "[!]" in out
+    assert "2 notes" in out
+
+
+def test_sb_agents_usage_columns(isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+
+    mdir = isolated_env / "Raw" / "_machine"
+    mdir.mkdir(parents=True)
+    wiki_m = isolated_env / "Wiki" / "_machine"
+    wiki_m.mkdir(parents=True)
+    (wiki_m / "curate-raw.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    usage = (
+        '{"ts":"2025-06-01T12:00:00Z","run_id":"r1","model":"m1","phase":"shard","command":"curate-raw",'
+        '"prompt_tokens":1,"completion_tokens":2,"total_tokens":3,"wall_ms":1500}\n'
+    )
+    (mdir / "llm-usage.jsonl").write_text(usage, encoding="utf-8")
+    (mdir / "model-broker-queue.json").write_text(
+        json.dumps({"active_model": "qwen-test", "queues": {"qwen-test": [{"id": "j1", "stage": "curate"}]}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NO_COLOR", "1")
+    from second_brain.cli import main
+
+    rc = main(["agents"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "curate-raw" in out
+    assert "active_model=qwen-test" in out
+    from second_brain.cli.machine_data import format_usage_row, load_llm_usage_rows, usage_for_lock
+
+    rows = usage_for_lock(load_llm_usage_rows(isolated_env), "curate-raw")
+    assert rows
+    assert "12:00:00" in format_usage_row(rows[0])
+    from second_brain.cli.agents_list import _lock_column
+
+    panel = _lock_column("curate-raw", os.getpid(), load_llm_usage_rows(isolated_env))
+    assert "shard" in str(panel.renderable)
+
+
+def test_agent_step_rows_builder() -> None:
+    from second_brain.cli.agent_steps import reduce_step_events
+
+    stamps = [
+        (0.0, {"step": 0, "max_steps": 5, "phase": "llm"}),
+        (1.2, {"step": 1, "max_steps": 5, "phase": "tool", "tool": "obsidian_get"}),
+        (3.5, {"step": 2, "max_steps": 5, "phase": "llm"}),
+    ]
+    rows = reduce_step_events(stamps, end=5.0)
+    assert len(rows) == 3
+    assert rows[0]["label"] == "thinking"
+    assert rows[0]["running"] is False
+    assert rows[0]["elapsed"] == pytest.approx(1.2)
+    assert rows[1]["label"] == "obsidian_get"
+    assert rows[2]["elapsed"] == pytest.approx(1.5)
+
+
+def test_sb_quiet_logs_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from second_brain.cli.logging_quiet import configure_sb_logging
+
+    for key in (
+        "HF_HUB_DISABLE_PROGRESS_BARS",
+        "HF_HUB_VERBOSITY",
+        "TRANSFORMERS_VERBOSITY",
+        "TOKENIZERS_PARALLELISM",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    configure_sb_logging(verbose=False)
+    assert os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS") == "1"
+    assert os.environ.get("HF_HUB_VERBOSITY") == "error"
+    assert os.environ.get("TRANSFORMERS_VERBOSITY") == "error"
+    assert os.environ.get("TOKENIZERS_PARALLELISM") == "false"
+
+
 def test_sb_agents_live_and_stale_pid(
     isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

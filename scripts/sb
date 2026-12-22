@@ -10,6 +10,11 @@ for _p in (ROOT, ROOT / "tools"):
     if s not in sys.path:
         sys.path.insert(0, s)
 
+from second_brain.cli.logging_quiet import configure_sb_logging, strip_verbose_flag
+
+_verbose, _argv = strip_verbose_flag(sys.argv[1:])
+configure_sb_logging(verbose=_verbose)
+
 from second_brain.cli import main
 
 if __name__ == "__main__":

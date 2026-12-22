@@ -68,6 +68,21 @@ sb agents --watch   # обновление каждые 2 с в TTY (Ctrl-C — 
 
 Список живых `.pid` в `Wiki/_machine/`, устаревшие файлы отдельно, хвост `status.log` (5 строк). Блокировки GPU не берёт.
 
+В режиме `--watch` (TTY): колонки по живым локам (до 4) с последними строками `llm-usage.jsonl`, панели Plan и Broker (`model-broker-queue.json`), хвост `orchestrate_hybrid.log`. Без watch: строка `plan: step i/n …` и `broker active_model=…`.
+
+### Hybrid checklist
+
+```bash
+sb plan
+sb plan --watch
+```
+
+Читает `Raw/_machine/hybrid-checklist.json` (только чтение). Показывает task, plan_id, active и шаги `[x] [~] [ ] [!]`. Для `in_progress` / `failed` — evidence под строкой. Если нет активного плана: `no active plan`.
+
+### Шум логов и `--verbose`
+
+По умолчанию `sb` глушит INFO/WARNING от `httpx`, `huggingface_hub`, `sentence_transformers`, `transformers` и отключает progress bars HF (`HF_HUB_DISABLE_PROGRESS_BARS=1`, …). Для отладки: `sb --verbose vault-rag-search …` или любая агентская команда с `--verbose`.
+
 ### Интерактивный чат (TTY)
 
 ```bash
@@ -82,6 +97,7 @@ sb
 | `/ask <вопрос>` | Разовый вопрос Handbook |
 | `/maintain <фраза>` | Maintainer |
 | `/read <путь>` | Печать заметки |
+| `/plan` | Hybrid checklist |
 | `/agents` | PID-локи пайплайнов |
 | `/status` | JSON health |
 | `/rag <запрос>` | Топ-5 RAG-хитов |
