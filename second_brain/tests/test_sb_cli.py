@@ -534,3 +534,15 @@ def test_watch_and_full_flags_reach_commands(isolated_env: Path, monkeypatch: py
     assert main(["plan", "--watch"]) == 0
     assert main(["read", "--full", "Some", "Note"]) == 0
     assert seen == {"agents": True, "plan": True, "read": ("Some Note", True)}
+
+
+def test_plan_shows_paused_without_live_lock(isolated_env: Path) -> None:
+    from second_brain.cli.plan_view import format_plan_plain
+
+    plan = {"plan_id": "p1", "task": "t", "active": True, "steps": [{"id": 0, "title": "step", "status": "in_progress", "evidence": ""}]}
+    assert "paused (no orchestrator running)" in format_plan_plain(plan, vault=isolated_env)
+    machine = isolated_env / "Wiki" / "_machine"
+    machine.mkdir(parents=True)
+    (machine / "curate-raw.pid").write_text(str(os.getpid()), encoding="utf-8")
+    text = format_plan_plain(plan, vault=isolated_env)
+    assert "status: running" in text and "paused" not in text
