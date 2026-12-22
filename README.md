@@ -55,6 +55,8 @@ cp config/second_brain.example.yaml config/second_brain.yaml
 
 Fill `.env` and the `models:` ids as described in [docs/user-setup.md](docs/user-setup.md). Then:
 
+![sb demo](docs/assets/sb-demo.gif)
+
 ```bash
 scripts/sb ask "What lives in my homelab notes?"
 python scripts/second_brainctl.py status

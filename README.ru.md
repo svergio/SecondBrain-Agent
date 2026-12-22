@@ -55,6 +55,8 @@ cp config/second_brain.example.yaml config/second_brain.yaml
 
 Заполните `.env` и id в `models:` по [docs/user-setup.md](docs/user-setup.md). Затем:
 
+![sb demo](docs/assets/sb-demo.gif)
+
 ```bash
 scripts/sb ask "Что у меня в заметках про homelab?"
 python scripts/second_brainctl.py status
