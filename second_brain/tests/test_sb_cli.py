@@ -215,3 +215,15 @@ def test_error_in_plain_mode_goes_to_stderr(monkeypatch: pytest.MonkeyPatch, cap
     captured = capsys.readouterr()
     assert "error: GPU busy" in captured.err
     assert "GPU busy" not in captured.out
+
+
+def test_agent_models_split(monkeypatch: pytest.MonkeyPatch) -> None:
+    from second_brain import config
+
+    monkeypatch.delenv("LOCAL_HANDBOOK_MODEL", raising=False)
+    monkeypatch.delenv("LOCAL_MAINTAINER_MODEL", raising=False)
+    monkeypatch.setattr(config, "_yaml_model", lambda role, default="": {"handbook": "answer-model", "maintainer": "work-model"}.get(role, default))
+    assert config.handbook_model() == "answer-model"
+    assert config.maintainer_model() == "work-model"
+    monkeypatch.setenv("LOCAL_HANDBOOK_MODEL", "override")
+    assert config.handbook_model() == "override"

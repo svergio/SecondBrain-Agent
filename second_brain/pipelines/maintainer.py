@@ -360,7 +360,7 @@ def run_maintainer(
             ),
         )
     )
-    chosen = (model or config.agent_model()).strip()
+    chosen = (model or config.maintainer_model()).strip()
     system = config.load_prompt("maintainer.md")
     task = f"""User maintenance request:
 <data source="user">

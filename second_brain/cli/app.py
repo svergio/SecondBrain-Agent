@@ -89,7 +89,7 @@ def cmd_ask(
     session_id: str = "",
 ) -> int:
     vault = _vault_path()
-    chosen_model = (model or config.agent_model()).strip()
+    chosen_model = (model or config.handbook_model()).strip()
 
     def on_step(ev: dict[str, Any]) -> None:
         ui.step(ev)
@@ -126,7 +126,7 @@ def cmd_maintain(
     yes: bool = False,
 ) -> int:
     vault = _vault_path()
-    chosen_model = (model or config.agent_model()).strip()
+    chosen_model = (model or config.maintainer_model()).strip()
 
     def on_step(ev: dict[str, Any]) -> None:
         ui.step(ev)
@@ -180,7 +180,7 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
     history_path = cache / "sb_history"
     session = PromptSession(history=FileHistory(str(history_path)))
     session_id = _session_id()
-    model = config.agent_model()
+    model = ""
     vault = _vault_path()
 
     ui.banner(__version__)
@@ -236,7 +236,7 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
             if cmd == "model":
                 if arg:
                     model = arg
-                ui.console.print(f"model={model}")
+                ui.console.print(f"handbook={model or config.handbook_model()} maintainer={model or config.maintainer_model()}")
                 continue
             if cmd == "new":
                 session_id = _session_id()

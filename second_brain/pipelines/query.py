@@ -60,7 +60,7 @@ def run_query(
 
     lock = acquire_gpu(vault, "query")
     try:
-        chosen = (model or config.agent_model()).strip()
+        chosen = (model or config.handbook_model()).strip()
         system = config.load_prompt("query.md")
         web_line = (
             "Web search ALLOWED via web_search, fetch_url, and scrape_site if vault needs external context."

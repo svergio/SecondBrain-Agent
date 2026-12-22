@@ -764,6 +764,20 @@ def agent_model() -> str:
     )
 
 
+def handbook_model() -> str:
+    return env_first(
+        "LOCAL_HANDBOOK_MODEL",
+        default=_yaml_model("handbook", "") or decision_model(),
+    )
+
+
+def maintainer_model() -> str:
+    return env_first(
+        "LOCAL_MAINTAINER_MODEL",
+        default=_yaml_model("maintainer", "") or agent_model(),
+    )
+
+
 def vision_model() -> str:
     """Primary VLM for screenshots / OCR PDF (YAML role: models.vision)."""
     return (

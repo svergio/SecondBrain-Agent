@@ -35,6 +35,8 @@ sb ask "продолжи тему" --continue sb-20260101T120000Z
 
 Опции: `--model`, `--web` (разрешить web-тулы), `--continue SESSION` (история сессии).
 
+Модели по умолчанию: Справочник берёт `models.handbook` (иначе `models.decision`), Майнтенер берёт `models.maintainer` (иначе `models.tools`). Переопределение: `LOCAL_HANDBOOK_MODEL`, `LOCAL_MAINTAINER_MODEL` или `--model`.
+
 ### Maintainer — ремонт с подтверждением
 
 ```bash
