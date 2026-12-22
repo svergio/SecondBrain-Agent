@@ -130,12 +130,6 @@ def cmd_read(ui: Ui, rel_path: str, *, full: bool = False) -> int:
     vault = _vault_path()
     try:
         path = resolve_read_file(vault, rel_path)
-    except (ValueError, OSError) as exc:
-        ui.error(str(exc))
-        return 2
-    except PermissionError as exc:
-        ui.error(str(exc))
-        return 2
     except FileNotFoundError:
         ui.console.print(f"not found: {rel_path}")
         matches = close_matches(vault, rel_path)
@@ -143,6 +137,12 @@ def cmd_read(ui: Ui, rel_path: str, *, full: bool = False) -> int:
             ui.console.print("close matches:")
             for m in matches:
                 ui.console.print(f"  {m}")
+        return 2
+    except PermissionError as exc:
+        ui.error(str(exc))
+        return 2
+    except (ValueError, OSError) as exc:
+        ui.error(str(exc))
         return 2
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -368,7 +368,9 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
             ui.error(str(exc))
             continue
         first = tokens[0]
-        if first in ctl_set:
+        if first in ctl_set and (
+            len(tokens) == 1 or (len(tokens) > 1 and tokens[1].startswith("-"))
+        ):
             ctl_verbose = "--verbose" in tokens
             ctl_argv = [t for t in tokens if t != "--verbose"]
             _dispatch_ctl(ctl_argv, verbose=ctl_verbose)
@@ -423,11 +425,24 @@ def _ctl_value_flags() -> frozenset[str]:
     return frozenset(_load_ctl_module().value_flags()) | {"--model", "--continue"}
 
 
+def _known_command_words() -> frozenset[str]:
+    return frozenset(AGENT_COMMANDS) | frozenset(_ctl_commands())
+
+
 def _first_command_token(argv: list[str]) -> str | None:
     value_flags = _ctl_value_flags()
+    known = _known_command_words()
     i = 0
     while i < len(argv):
         tok = argv[i]
+        if tok == "--model":
+            if i + 1 < len(argv):
+                nxt = argv[i + 1]
+                if not nxt.startswith("-") and nxt not in known:
+                    i += 2
+                    continue
+            i += 1
+            continue
         if tok in value_flags and i + 1 < len(argv):
             i += 2
             continue
@@ -445,7 +460,6 @@ def _parse_agent_argv(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--web", action="store_true")
     parser.add_argument("--continue", dest="session_cont", default="")
     parser.add_argument("--yes", action="store_true")
-    parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("--full", action="store_true")
     parser.add_argument("rest", nargs="*")
@@ -481,24 +495,24 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch_ctl(raw, verbose=verbose_cli)
 
     opts, rest = _parse_agent_argv(raw)
-    if opts.verbose:
-        configure_sb_logging(verbose=True)
+    known_cmds = set(AGENT_COMMANDS) | set(ctl_list())
     if opts.print_mode:
-        if rest and rest[0] == "ask":
-            rest = rest[1:]
-        if not rest:
-            ui.error("--print requires a question")
-            return 2
-        question = " ".join(rest).strip()
         os.environ["NO_COLOR"] = os.environ.get("NO_COLOR", "1")
-        ui = Ui()
-        return cmd_ask(
-            ui,
-            question,
-            model=opts.model,
-            web=opts.web,
-            session_id=opts.session_cont,
-        )
+        ui.plain = True
+        print_rest = list(rest)
+        if print_rest and print_rest[0] == "ask" and len(print_rest) > 1:
+            print_rest = print_rest[1:]
+        if not print_rest or print_rest[0] not in known_cmds:
+            if not print_rest:
+                ui.error("--print requires a question")
+                return 2
+            return cmd_ask(
+                ui,
+                " ".join(print_rest).strip(),
+                model=opts.model,
+                web=opts.web,
+                session_id=opts.session_cont,
+            )
 
     if not rest:
         if sys.stdin.isatty():
@@ -521,8 +535,6 @@ def main(argv: list[str] | None = None) -> int:
             ui.error('sb ask requires a question, e.g. sb ask "..."')
             return 2
         question = " ".join(rest[1:]).strip()
-        if question.startswith('"') and question.endswith('"'):
-            question = question[1:-1]
         return cmd_ask(
             ui,
             question,
@@ -535,8 +547,6 @@ def main(argv: list[str] | None = None) -> int:
             ui.error('sb maintain requires a phrase')
             return 2
         phrase = " ".join(rest[1:]).strip()
-        if phrase.startswith('"') and phrase.endswith('"'):
-            phrase = phrase[1:-1]
         return cmd_maintain(ui, phrase, model=opts.model, yes=opts.yes)
     if sub == "read":
         path_arg = " ".join(rest[1:]).strip()
@@ -550,7 +560,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_agents(ui, watch=opts.watch)
 
     if sub in ctl_list():
-        return _dispatch_ctl(raw, verbose=verbose_cli or opts.verbose)
+        return _dispatch_ctl(raw, verbose=verbose_cli)
 
     ui.error(f"unknown command: {sub}")
     return 2

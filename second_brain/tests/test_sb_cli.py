@@ -258,6 +258,71 @@ def test_ctl_value_flag_before_command_reaches_ctl(isolated_env: Path, monkeypat
     assert _Ctl.calls and _Ctl.calls[0][2] == "query"
 
 
+def test_print_dispatches_maintain_not_handbook(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    maintained: list[str] = []
+    asked: list[str] = []
+
+    monkeypatch.setattr("second_brain.cli.app.cmd_maintain", lambda ui, p, **k: maintained.append(p) or 0)
+    monkeypatch.setattr("second_brain.cli.app.cmd_ask", lambda ui, q, **k: asked.append(q) or 0)
+    from second_brain.cli import main
+
+    assert main(["--print", "maintain", "fix links"]) == 0
+    assert maintained == ["fix links"]
+    assert asked == []
+
+
+def test_model_flag_before_maintain_dispatches_maintain(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    models: list[str] = []
+    phrases: list[str] = []
+
+    def capture(ui: Any, phrase: str, *, model: str = "", **k: Any) -> int:
+        models.append(model)
+        phrases.append(phrase)
+        return 0
+
+    monkeypatch.setattr("second_brain.cli.app.cmd_maintain", capture)
+    from second_brain.cli import main
+
+    assert main(["--model", "custom", "maintain", "sync"]) == 0
+    assert models == ["custom"]
+    assert phrases == ["sync"]
+
+
+def test_strip_verbose_only_before_command() -> None:
+    from second_brain.cli.logging_quiet import strip_verbose_flag
+
+    verbose, argv = strip_verbose_flag(["--verbose", "ask", "hello"])
+    assert verbose is True
+    assert argv == ["ask", "hello"]
+    verbose2, argv2 = strip_verbose_flag(["ask", "use", "--verbose", "flag"])
+    assert verbose2 is False
+    assert "--verbose" in argv2
+
+
+def test_chat_plain_words_go_to_handbook_not_ctl(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Ctl(_FakeCtlBase):
+        calls: list[list[str]] = []
+
+    lines = iter(["status of wiki", "/quit"])
+    asked: list[str] = []
+
+    class _Session:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            pass
+
+        def prompt(self, *_a: Any, **_k: Any) -> str:
+            return next(lines)
+
+    monkeypatch.setattr("second_brain.cli.app._load_ctl_module", lambda: _Ctl)
+    monkeypatch.setattr("second_brain.cli.app.PromptSession", _Session)
+    monkeypatch.setattr("second_brain.cli.app.cmd_ask", lambda ui, q, **kw: asked.append(q) or 0)
+    from second_brain.cli.app import Ui, _run_interactive_chat
+
+    assert _run_interactive_chat(Ui(), _Ctl.COMMANDS) == 0
+    assert _Ctl.calls == []
+    assert asked == ["status of wiki"]
+
+
 def test_print_mode_drops_ask_word(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     class _Ctl(_FakeCtlBase):
         calls: list[list[str]] = []
@@ -695,8 +760,8 @@ def test_maintain_yes_prints_plan_to_stderr_before_apply(
 
         return MaintainPlan(request="x", answer="done", actions=plan_actions)
 
-    monkeypatch.setattr(maint_mod, "run_maintainer", fake_run)
-    monkeypatch.setattr(maint_mod, "apply_plan", lambda v, p: [{"name": "restore", "ok": True, "result": {}}])
+    monkeypatch.setattr("second_brain.cli.app.run_maintainer", fake_run)
+    monkeypatch.setattr("second_brain.cli.app.apply_plan", lambda v, p: [{"name": "restore", "ok": True, "result": {}}])
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
 

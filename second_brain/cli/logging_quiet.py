@@ -14,14 +14,40 @@ _LOGGERS = (
 )
 
 
+_SB_COMMANDS = frozenset({"ask", "maintain", "read", "plan", "agents", "help", "version"})
+_AGENT_FLAGS = frozenset({"--print", "--model", "--web", "--continue", "--yes", "--verbose", "--watch", "--full"})
+
+
+def _command_token_index(argv: list[str]) -> int:
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--model" and i + 1 < len(argv):
+            nxt = argv[i + 1]
+            if not nxt.startswith("-") and nxt not in _SB_COMMANDS:
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok in _AGENT_FLAGS:
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return i
+    return len(argv)
+
+
 def strip_verbose_flag(argv: list[str]) -> tuple[bool, list[str]]:
+    cmd_i = _command_token_index(argv)
     verbose = False
     out: list[str] = []
-    for tok in argv:
-        if tok == "--verbose":
+    for i, tok in enumerate(argv):
+        if tok == "--verbose" and i < cmd_i:
             verbose = True
-        else:
-            out.append(tok)
+            continue
+        out.append(tok)
     return verbose, out
 
 
