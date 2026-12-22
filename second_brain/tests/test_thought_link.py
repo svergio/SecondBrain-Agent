@@ -375,6 +375,19 @@ def test_parse_wikilink_table_escape_and_sanitize() -> None:
     assert "https://example.com/Users/guide/setup.html" in clean
 
 
+def test_sanitize_unlinks_raw_sources_before_junk_gate() -> None:
+    draft = (
+        "Из [[Raw/cursor-sales-ceb55848-2026-02-20|Cursor-чат: sales-скрипт]], "
+        "[[Raw/knowledgebase-dbt-server-2026-09-27|dbt-server]] и [[Raw/_machine/state]]; "
+        "см. [[Homelab/Other]]. ![[Raw/скрины/imac-temp.png|600]]"
+    )
+    clean = sanitize_obsidian_note(draft, note_rel="new-ru-tech/Sales.md")
+    assert "![[Raw/скрины/imac-temp.png|600]]" in clean
+    assert "[[Raw/" not in clean.replace("![[Raw/", "")
+    assert "Cursor-чат: sales-скрипт" in clean and "dbt-server" in clean
+    assert "[[Homelab/Other]]" in clean
+
+
 if __name__ == "__main__":
     test_parse_github_export()
     test_schema_rejects_extra_url_and_missing_code()

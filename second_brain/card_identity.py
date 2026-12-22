@@ -10,6 +10,7 @@ from typing import Literal
 from . import config
 from .obsidian_format import _parse_existing_frontmatter
 from .safety import is_protected_vault_rel
+from .source_kind import LIBRARY_DIR, is_reference_rel, library_rel, norm_rel
 
 Action = Literal["ADD", "UPDATE", "NOOP"]
 
@@ -29,7 +30,7 @@ class Card:
     rel: str
     title: str
     aliases: tuple[str, ...]
-    source_stems: frozenset[str]
+    source_keys: frozenset[str]
 
     @property
     def family(self) -> str:
@@ -68,8 +69,12 @@ def title_similarity(a: str, b: str) -> float:
     return max(jaccard, contained)
 
 
-def _source_stem(source: str) -> str:
-    return Path(source.strip().strip("[]\"'").split("|", 1)[0]).stem
+def source_key(source: str) -> str:
+    ref = norm_rel(source.strip().strip("[]\"'").split("|", 1)[0]).removesuffix(".md")
+    if is_reference_rel(ref + ".md"):
+        return library_rel(ref + ".md")[:-3]
+    # Reference pages share names like README, so they keep their Library path; chats are unique by stem.
+    return ref if ref.startswith(f"{LIBRARY_DIR}/") else Path(ref).stem
 
 
 def load_cards(vault: Path) -> list[Card]:
@@ -94,7 +99,7 @@ def load_cards(vault: Path) -> list[Card]:
                     rel=rel,
                     title=str(fm.get("title") or path.stem),
                     aliases=tuple(str(a) for a in fm.get("aliases") or () if "[[" not in str(a)),
-                    source_stems=frozenset(_source_stem(s) for s in fm.get("sources") or ()),
+                    source_keys=frozenset(source_key(str(s)) for s in fm.get("sources") or ()),
                 )
             )
     return cards
@@ -108,11 +113,15 @@ def card_score(card: Card, title: str, slug: str) -> float:
 
 
 def resolve_card(cards: list[Card], title: str, slug: str, rels: list[str]) -> Resolution:
+    keys = {source_key(r) for r in rels}
+    cited = max(cards, key=lambda c: len(keys & c.source_keys), default=None)
+    if cited is not None and keys & cited.source_keys:
+        action: Action = "NOOP" if keys <= cited.source_keys else "UPDATE"
+        return Resolution(action, rel=cited.rel, title=cited.title, score=1.0)
     scored = sorted(((card_score(c, title, slug), c) for c in cards), key=lambda t: -t[0])
     similar = tuple(c.rel for s, c in scored[:4] if SIMILAR_THRESHOLD <= s < UPDATE_THRESHOLD)[:3]
     if not scored or scored[0][0] < UPDATE_THRESHOLD:
         return Resolution("ADD", similar=similar)
     score, card = scored[0]
-    stems = {Path(r).stem for r in rels}
-    action: Action = "NOOP" if stems and stems <= card.source_stems else "UPDATE"
+    action = "NOOP" if keys and keys <= card.source_keys else "UPDATE"
     return Resolution(action, rel=card.rel, title=card.title, score=round(score, 3), similar=similar)

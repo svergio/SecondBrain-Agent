@@ -15,7 +15,7 @@ from ..tools import best_effort_vault_rag_drop
 
 REPORT_REL = "Raw/_machine/dedup-report.md"
 PLAN_REL = "Raw/_machine/dedup-report.json"
-_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)((?:#[^\]|]*)?(?:\|[^\]]*)?)\]\]")
+_WIKILINK_RE = re.compile(r"\[\[([^\]|#\\]+)((?:#[^\]|\\]*)?(?:\\?\|[^\]]*)?)\]\]")
 
 
 def find_clusters(vault: Path) -> list[dict[str, Any]]:
@@ -95,12 +95,51 @@ def rewrite_links(vault: Path, old_rel: str, new_rel: str) -> list[str]:
     return changed
 
 
+def remap_wiki_state(vault: Path, old_rel: str, new_rel: str) -> int:
+    path = vault / "Wiki" / "_machine" / "state.json"
+    if not path.is_file():
+        return 0
+    state = json.loads(path.read_text(encoding="utf-8"))
+    items = state.get("items", state)
+    changed = 0
+    for item in items.values() if isinstance(items, dict) else []:
+        paths = item.get("source_paths") if isinstance(item, dict) else None
+        if isinstance(paths, list) and old_rel in paths:
+            item["source_paths"] = list(dict.fromkeys(new_rel if p == old_rel else p for p in paths))
+            changed += 1
+    if changed:
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    return changed
+
+
 def delete_card(vault: Path, rel: str) -> bool:
     if snapshot_before_write(vault, rel, op="delete", command="dedup-cards") is None:
         return False
     (vault / rel).unlink()
     best_effort_vault_rag_drop(rel)
     return True
+
+
+def _union_merged_frontmatter(vault: Path, keep: str, dropped: str) -> None:
+    from ..obsidian_format import _parse_existing_frontmatter, ensure_frontmatter
+
+    keep_path, dropped_path = vault / keep, vault / dropped
+    if not keep_path.is_file() or not dropped_path.is_file():
+        return
+    dropped_fm = _parse_existing_frontmatter(dropped_path.read_text(encoding="utf-8", errors="replace"))
+    aliases = [str(a) for a in (dropped_fm.get("aliases") or []) if str(a).strip()]
+    sources = [str(s) for s in (dropped_fm.get("sources") or []) if str(s).strip()]
+    if not aliases and not sources:
+        return
+    keep_text = keep_path.read_text(encoding="utf-8", errors="replace")
+    keep_fm = _parse_existing_frontmatter(keep_text)
+    have_a = set(keep_fm.get("aliases") or [])
+    have_s = set(keep_fm.get("sources") or [])
+    if all(a in have_a for a in aliases) and all(s in have_s for s in sources):
+        return
+    merged = ensure_frontmatter(keep_text, aliases=aliases, sources=sources)
+    if merged != keep_text:
+        keep_path.write_text(merged if merged.endswith("\n") else merged + "\n", encoding="utf-8")
 
 
 def _merge_one(vault: Path, cluster: dict[str, Any], item: dict[str, Any], writer_model: str) -> dict[str, Any]:
@@ -121,7 +160,9 @@ def _merge_one(vault: Path, cluster: dict[str, Any], item: dict[str, Any], write
     res = synthesize_curated_note(vault, task, writer_model=writer_model)
     if not res.get("ok"):
         return {"rel": rel, "ok": False, "error": res.get("error") or res.get("problems")}
+    _union_merged_frontmatter(vault, keep, rel)
     relinked = rewrite_links(vault, rel, keep)
+    remap_wiki_state(vault, rel, keep)
     return {"rel": rel, "ok": delete_card(vault, rel), "relinked": relinked, "retention": res.get("retention")}
 
 
@@ -138,7 +179,10 @@ def run_dedup_cards(vault: Path, *, apply: bool = False, writer_model: str = "")
     for cluster in json.loads(plan_path.read_text(encoding="utf-8")):
         retry = []
         for item in cluster["merge"]:
-            out = _merge_one(vault, cluster, item, writer_model)
+            try:
+                out = _merge_one(vault, cluster, item, writer_model)
+            except Exception as exc:
+                out = {"rel": item["rel"], "ok": False, "error": f"{type(exc).__name__}: {exc}"}
             logging.info("[dedup-cards] %s -> %s: %s", item["rel"], cluster["keep"], out)
             results.append(out)
             if not out["ok"]:

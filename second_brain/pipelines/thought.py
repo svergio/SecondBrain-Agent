@@ -6,7 +6,9 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -88,6 +90,9 @@ def exports_dir(vault: Path) -> Path:
     return vault.parent / "Экспорты чатов"
 
 
+_THOUGHT_STATE_LOCK = threading.Lock()
+
+
 def load_thought_state(vault: Path) -> dict[str, Any]:
     path = thought_state_path(vault)
     if not path.exists():
@@ -104,9 +109,26 @@ def save_thought_state(vault: Path, state: dict[str, Any]) -> None:
     state["updated_at"] = now_utc()
     path = thought_state_path(vault)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def mutate_thought_state(vault: Path, mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+    with _THOUGHT_STATE_LOCK:
+        state = load_thought_state(vault)
+        mutator(state)
+        save_thought_state(vault, state)
+        return state
+
+
+def patch_thought_item(vault: Path, rel: str, patch: dict[str, Any]) -> dict[str, Any]:
+    def _apply(state: dict[str, Any]) -> None:
+        item = state.setdefault("items", {}).setdefault(rel, {})
+        item.update(patch)
+
+    state = mutate_thought_state(vault, _apply)
+    return (state.get("items") or {}).get(rel) or {}
 
 
 def dossier_id(rel: str) -> str:
@@ -155,7 +177,7 @@ def _suggested_target(family: str | None, intake: dict[str, Any], rel: str) -> s
 
 
 def delete_raw_source(vault: Path, rel: str) -> bool:
-    """Delete distilled Raw chat md. Never touches Экспорты чатов or Raw/_machine."""
+    """Consume a Raw source. Chats are deleted. Docs and books move to Library/."""
     rel = rel.replace("\\", "/").lstrip("/")
     if not rel.startswith("Raw/") or "/_machine/" in f"/{rel}/" or rel.startswith("Raw/_machine/"):
         return False
@@ -164,15 +186,33 @@ def delete_raw_source(vault: Path, rel: str) -> bool:
         return False
     from ..revisions import snapshot_before_write
     from ..safety import raw_delete_blocked
+    from ..source_kind import is_reference_rel, library_rel
 
     if raw_delete_blocked(vault, rel):
         return False
     if snapshot_before_write(vault, rel, op="delete", command="delete_raw_source") is None:
         logging.warning("thought kept Raw source %s: revision snapshot failed", rel)
         return False
-    path.unlink()
     from ..tools import best_effort_vault_rag_drop
 
+    if is_reference_rel(rel):
+        dest_rel = library_rel(rel)
+        dest = vault / dest_rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            logging.warning("thought kept Raw source %s: %s already exists", rel, dest_rel)
+            return False
+        path.replace(dest)
+        best_effort_vault_rag_drop(rel)
+        try:
+            from ..vault_rag import upsert_path
+
+            upsert_path(vault, dest, force=True)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("library rag upsert failed for %s: %s", dest_rel, exc)
+        logging.info("thought moved reference source %s -> %s", rel, dest_rel)
+        return True
+    path.unlink()
     best_effort_vault_rag_drop(rel)
     logging.info("thought deleted Raw source %s", rel)
     return True
@@ -376,7 +416,6 @@ def prepare_one(vault: Path, rel: str) -> dict[str, Any]:
     inbox = inbox_dir(vault) / f"{dossier['id']}.json"
     inbox.parent.mkdir(parents=True, exist_ok=True)
     inbox.write_text(json.dumps(dossier, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    state = load_thought_state(vault)
     item = {
         "status": target_mode if target_mode == "keep-existing" else "prepared",
         "sha1": dossier["sha1"],
@@ -393,8 +432,11 @@ def prepare_one(vault: Path, rel: str) -> dict[str, Any]:
     # Full existing thought: do not rewrite; drop Raw immediately.
     if target_mode == "keep-existing" and is_full_thought(existing_text):
         item["raw_deleted"] = delete_raw_source(vault, rel)
-    state.setdefault("items", {})[rel] = item
-    save_thought_state(vault, state)
+
+    def _store_prepared(state: dict[str, Any]) -> None:
+        state.setdefault("items", {})[rel] = item
+
+    mutate_thought_state(vault, _store_prepared)
     logging.info(
         "thought-prepare %s mode=%s family=%s turns=%s urls=%s related=%s export_cite=%s",
         rel,
@@ -526,22 +568,23 @@ def apply_merge(
         if delete_raw_source(vault, rel):
             deleted.append(rel)
             extras.append(rel)
-            state = load_thought_state(vault)
-            item = state.setdefault("items", {}).setdefault(rel, {})
-            item.update(
-                {
-                    "status": "written",
-                    "target_path": dest_rel,
-                    "target_mode": "merge",
-                    "merged_into": dest_rel,
-                    "merge_primary": primary_rel,
-                    "write_backend": "cursor-merge",
-                    "raw_deleted": True,
-                    "error": None,
-                    "updated_at": now_utc(),
-                }
-            )
-            save_thought_state(vault, state)
+            def _mark_merged(state: dict[str, Any], extra_rel: str = rel) -> None:
+                item = state.setdefault("items", {}).setdefault(extra_rel, {})
+                item.update(
+                    {
+                        "status": "written",
+                        "target_path": dest_rel,
+                        "target_mode": "merge",
+                        "merged_into": dest_rel,
+                        "merge_primary": primary_rel,
+                        "write_backend": "cursor-merge",
+                        "raw_deleted": True,
+                        "error": None,
+                        "updated_at": now_utc(),
+                    }
+                )
+
+            mutate_thought_state(vault, _mark_merged)
     result["merged_raw_deleted"] = deleted
     result["extra_deleted"] = extras
     return result
@@ -594,18 +637,17 @@ def apply_one(
         allowed_urls=allowed_urls,
         required_links=required,
     )
-    state = load_thought_state(vault)
-    item = state.setdefault("items", {}).setdefault(rel, {})
     if problems:
-        item.update(
+        item = patch_thought_item(
+            vault,
+            rel,
             {
                 "status": "failed",
                 "error": "; ".join(problems[:12]),
                 "target_path": dest,
                 "updated_at": now_utc(),
-            }
+            },
         )
-        save_thought_state(vault, state)
         logging.error("thought-apply rejected %s: %s", rel, item["error"])
         return {"ok": False, "problems": problems, "path": dest}
     try:
@@ -616,8 +658,11 @@ def apply_one(
         logging.warning("thought revision snapshot failed for %s: %s", dest, exc)
     result = tool_obsidian_put(dest, draft if draft.endswith("\n") else draft + "\n")
     if "http=2" not in result:
-        item.update({"status": "failed", "error": result[:300], "target_path": dest, "updated_at": now_utc()})
-        save_thought_state(vault, state)
+        patch_thought_item(
+            vault,
+            rel,
+            {"status": "failed", "error": result[:300], "target_path": dest, "updated_at": now_utc()},
+        )
         return {"ok": False, "problems": [result], "path": dest}
     written = vault / dest
     if written.exists():
@@ -628,18 +673,21 @@ def apply_one(
             required_links=required,
         )
         if disk_problems:
-            item.update(
+            patch_thought_item(
+                vault,
+                rel,
                 {
                     "status": "failed",
                     "error": "post-verify: " + "; ".join(disk_problems[:8]),
                     "target_path": dest,
                     "updated_at": now_utc(),
-                }
+                },
             )
-            save_thought_state(vault, state)
             return {"ok": False, "problems": disk_problems, "path": dest}
     raw_deleted = delete_raw_source(vault, rel)
-    item.update(
+    patch_thought_item(
+        vault,
+        rel,
         {
             "status": "written",
             "sha1": dossier.get("sha1"),
@@ -652,9 +700,8 @@ def apply_one(
             "raw_deleted": raw_deleted,
             "error": None,
             "updated_at": now_utc(),
-        }
+        },
     )
-    save_thought_state(vault, state)
     logging.info("thought-apply wrote %s -> %s raw_deleted=%s backend=%s", rel, dest, raw_deleted, write_backend)
     return {"ok": True, "problems": [], "path": dest, "raw_deleted": raw_deleted}
 
@@ -881,6 +928,10 @@ def iter_raw_chat_files(vault: Path, prefixes: list[str] | None = None) -> list[
         if not path.is_file() or path.name.startswith("_"):
             continue
         rel = path.relative_to(vault).as_posix()
+        from ..source_kind import is_reference_rel
+
+        if is_reference_rel(rel):
+            continue
         if _is_raw_export_dump(rel, path.name):
             continue
         # Skip most _machine; keep chat-distill knowledge cards.
@@ -994,13 +1045,16 @@ def _run_thought_batch_locked(
         if prev.get("status") == "failed" and int(prev.get("attempts") or 0) >= 2:
             continue
         if _should_skip_health(rel):
-            items[rel] = {
-                "status": "skipped",
-                "skip_reason": "health_medicine",
-                "raw_deleted": False,
-                "updated_at": now_utc(),
-            }
-            save_thought_state(vault, state)
+            patch_thought_item(
+                vault,
+                rel,
+                {
+                    "status": "skipped",
+                    "skip_reason": "health_medicine",
+                    "raw_deleted": False,
+                    "updated_at": now_utc(),
+                },
+            )
             skipped += 1
             done += 1
             continue
@@ -1008,13 +1062,16 @@ def _run_thought_batch_locked(
         try:
             dossier = prepare_one(vault, rel)
         except Exception as exc:  # noqa: BLE001
-            items[rel] = {
-                "status": "failed",
-                "error": f"prepare:{exc}",
-                "attempts": attempts,
-                "updated_at": now_utc(),
-            }
-            save_thought_state(vault, state)
+            patch_thought_item(
+                vault,
+                rel,
+                {
+                    "status": "failed",
+                    "error": f"prepare:{exc}",
+                    "attempts": attempts,
+                    "updated_at": now_utc(),
+                },
+            )
             failed += 1
             done += 1
             continue
@@ -1024,13 +1081,16 @@ def _run_thought_batch_locked(
             continue
         dest = str(dossier.get("target_path") or "")
         if not dest:
-            items[rel] = {
-                "status": "failed",
-                "error": "no_target_path",
-                "attempts": attempts,
-                "updated_at": now_utc(),
-            }
-            save_thought_state(vault, state)
+            patch_thought_item(
+                vault,
+                rel,
+                {
+                    "status": "failed",
+                    "error": "no_target_path",
+                    "attempts": attempts,
+                    "updated_at": now_utc(),
+                },
+            )
             failed += 1
             done += 1
             continue
@@ -1044,25 +1104,23 @@ def _run_thought_batch_locked(
             inbox.write_text(json.dumps(soft, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             result = apply_one(vault, rel, draft_path, dest, write_backend="local-llm")
         except Exception as exc:  # noqa: BLE001
-            state = load_thought_state(vault)
-            state.setdefault("items", {})[rel] = {
-                **(state.get("items", {}).get(rel) or {}),
-                "status": "failed",
-                "error": f"draft_or_apply:{exc}",
-                "attempts": attempts,
-                "updated_at": now_utc(),
-            }
-            save_thought_state(vault, state)
+            patch_thought_item(
+                vault,
+                rel,
+                {
+                    "status": "failed",
+                    "error": f"draft_or_apply:{exc}",
+                    "attempts": attempts,
+                    "updated_at": now_utc(),
+                },
+            )
             failed += 1
             done += 1
             logging.exception("thought-batch failed %s", rel)
             continue
+        patch_thought_item(vault, rel, {"attempts": attempts})
         state = load_thought_state(vault)
         items = state.setdefault("items", {})
-        cur = items.get(rel) or {}
-        cur["attempts"] = attempts
-        items[rel] = cur
-        save_thought_state(vault, state)
         if result.get("ok"):
             written += 1
         else:

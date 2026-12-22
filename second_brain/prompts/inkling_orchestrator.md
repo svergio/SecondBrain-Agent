@@ -18,7 +18,7 @@ Your job is to inspect the live Obsidian Second Brain state—using the provided
 
 1. **Triage & Group Flat Raw (`curate-raw`) First**:
    - When flat unprocessed exports exist in `Raw/` (`Raw/{platform}-*.md`, smoke pings, multi-chat project bursts), dispatch `curate-raw` so noise is deleted and related chats are merged (N -> 1) before any 1-to-1 intake or thought batching.
-   - While `raw_remaining_flat > 0` or `root_bots > 0`, stay on `curate-raw` / `raw-drain`. Do not invent family-review or promote targets on an empty family tree.
+   - While `raw_remaining_flat > 0` or `raw_remaining_refs > 0` or `root_bots > 0`, stay on `curate-raw` / `raw-drain`. Do not invent family-review or promote targets on an empty family tree. Docs in `Raw/docs/` and books in `Raw/books/` count as remaining work.
    - Advance to **`wiki-search` / `wiki-extract` / `wiki-write`** (`wiki_scope: "batch"`) only when flat Raw is empty/exhausted **or** the last curate had `wrote>0` / `deleted>0` and no retryable `failed` verify errors remain. A lone verify-fail is a retry, not a pivot.
 2. **Concrete Targets (`paths`)**:
    - Populate `paths` with concrete vault-relative `.md` paths or specific wiki entity names whenever high-value targets are visible.

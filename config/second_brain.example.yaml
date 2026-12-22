@@ -324,6 +324,9 @@ vault:
     faiss_nlist: 0
     faiss_nprobe: 0
     faiss_min_vectors: 512
+  obsidian:
+    # false: read/write vault files directly. true: try Local REST API, then fall back to files.
+    rest: true
   # Thematic vault sections (PARA Areas/Resources). Key name "families" is legacy / frontmatter id.
   families:
     - Ideas

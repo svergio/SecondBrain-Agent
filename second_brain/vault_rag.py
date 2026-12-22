@@ -182,6 +182,12 @@ def iter_corpus(vault: Path) -> Iterable[Path]:
             if "/_machine/" in f"/{rel}/" or path.name.startswith("_"):
                 continue
             yield path
+    library = vault / "Library"
+    if library.is_dir():
+        for path in library.rglob("*.md"):
+            if path.name.startswith("_") or "/." in path.as_posix():
+                continue
+            yield path
     # Flat Raw chats + compact raw-index for cross-file grouping in curate-decide
     raw_dir = vault / "Raw"
     if raw_dir.is_dir():

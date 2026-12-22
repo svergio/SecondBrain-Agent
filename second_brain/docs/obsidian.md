@@ -25,4 +25,4 @@
 
 ## Local REST
 
-Put/get/search заметок идут через плагин Obsidian Local REST API, чтобы открытый Obsidian оставался источником истины для UI vault.
+По умолчанию put/get/search заметок идут по файлам vault. Плагин Obsidian Local REST API нужен только при `vault.obsidian.rest: true`, чтобы открытый Obsidian оставался источником истины для UI vault.

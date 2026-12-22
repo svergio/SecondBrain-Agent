@@ -36,7 +36,8 @@
 | Переменная | Назначение |
 |---|---|
 | `SECOND_BRAIN_VAULT` | Абсолютный путь к корню Obsidian vault |
-| `OBSIDIAN_API_KEY` | Ключ Local REST API |
+| `OBSIDIAN_REST` | `0` выключает Local REST API; чтение и запись идут по файлам vault |
+| `OBSIDIAN_API_KEY` | Ключ Local REST API, нужен только при `vault.obsidian.rest: true` |
 | `OBSIDIAN_PROTOCOL` / `OBSIDIAN_HOST` / `OBSIDIAN_PORT` | Сборка базового URL |
 | `OBSIDIAN_API_URL` | Полный URL REST (если задан явно) |
 | `VAULT_RAG_DB` | Путь к SQLite гибридного индекса |

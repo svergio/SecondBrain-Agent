@@ -56,6 +56,25 @@ def test_sources_already_merged_is_noop(vault) -> None:
     assert (res.action, res.rel) == ("NOOP", "new-ru-tech/Docker сеть.md")
 
 
+def test_source_already_cited_wins_over_unrelated_title(vault) -> None:
+    _card(vault, "new-ru-tech/iMac 2017- адаптеры жёсткого диска.md", "iMac 2017: адаптеры жёсткого диска", sources=["grok-Hard_Drive_Adapter_for_iMac"])
+    cards = load_cards(vault)
+    res = resolve_card(cards, "Hard Drive Adapter для iMac", "Hard Drive Adapter для iMac", ["Raw/grok-Hard_Drive_Adapter_for_iMac.md"])
+    assert (res.action, res.rel) == ("NOOP", "new-ru-tech/iMac 2017- адаптеры жёсткого диска.md")
+    res = resolve_card(cards, "Hard Drive Adapter для iMac", "x", ["Raw/grok-Hard_Drive_Adapter_for_iMac.md", "Raw/grok-new.md"])
+    assert (res.action, res.rel) == ("UPDATE", "new-ru-tech/iMac 2017- адаптеры жёсткого диска.md")
+
+
+def test_reference_pages_with_same_file_name_are_different_sources(vault) -> None:
+    path = vault / "new-ru-tech/pdf-inspector.md"
+    path.parent.mkdir(parents=True)
+    path.write_text('---\ntitle: "pdf-inspector"\nsources:\n  - "[[Library/docs/pdf-inspector/README]]"\n---\n', encoding="utf-8")
+    cards = load_cards(vault)
+    assert resolve_card(cards, "Kafka", "Kafka", ["Raw/docs/kafka/README.md"]).action == "ADD"
+    res = resolve_card(cards, "PDF OCR", "PDF OCR", ["Raw/docs/pdf-inspector/README.md"])
+    assert (res.action, res.rel) == ("NOOP", "new-ru-tech/pdf-inspector.md")
+
+
 def test_stage_prep_merges_tasks_into_one_existing_card_and_drops_noop_raws(vault, monkeypatch) -> None:
     from second_brain.pipelines import curation
 

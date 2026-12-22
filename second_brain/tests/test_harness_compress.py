@@ -668,6 +668,31 @@ def test_continue_on_missing_headings_when_draft_has_title() -> None:
     assert "## Install" in out
 
 
+def test_continuation_that_restarts_the_document_replaces_the_draft() -> None:
+    from second_brain import harness as harness_mod
+
+    draft = AIMessage(
+        content='---\ntitle: "Tool"\n---\n# Tool\n\n## Содержание\nold\n',
+        response_metadata={"finish_reason": "stop"},
+    )
+    rewrite = '---\ntitle: "Tool"\n---\n\n# Tool\n\n## Суть\nnew\n\n## Содержание\nnew\n'
+
+    class _FakeLLM:
+        def invoke(self, _msgs):
+            return AIMessage(content=rewrite, response_metadata={"finish_reason": "stop"})
+
+    with patch.object(harness_mod, "_continuation_llm", side_effect=lambda llm, **_k: llm):
+        out, _ = harness_mod._continue_truncated_answer(
+            llm=_FakeLLM(),
+            messages=[HumanMessage(content="write"), draft],
+            max_continuations=2,
+            required_headings=["## Суть", "## Содержание"],
+            model="fake",
+        )
+    assert "old" not in out and "## Суть\nnew" in out
+    assert out.count("title:") == 1 and out.count("# Tool") == 1
+
+
 def _openai_tool_pairs_ok(messages: list[dict[str, Any]]) -> bool:
     """No orphan tool msg without a preceding assistant tool_calls in the kept window."""
     pending = 0

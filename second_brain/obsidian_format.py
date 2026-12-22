@@ -15,7 +15,7 @@ EMBEDDED_FM_RE = re.compile(
     r"(?ms)\A((?:#\s+[^\n]+\n+)+)---\s*\n(.*?)\n---\s*\n+",
 )
 H1_LINE_RE = re.compile(r"(?m)^#\s+(.+)$")
-WIKILINK_FIND_RE = re.compile(r"\[\[([^\]]+)\]\]")
+WIKILINK_FIND_RE = re.compile(r"(?<!!)\[\[([^\]]+)\]\]")
 ABS_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.:/-])(?:/Users/[^\s\]\|<>\"')]+|/home/[^\s\]\|<>\"')]+)"
 )
@@ -66,6 +66,48 @@ def strip_frontmatter(text: str) -> str:
             body = (emb.group(1) or "") + body[emb.end() :]
             body = body.lstrip("\n")
     return _dedupe_leading_h1(body)
+
+
+def h1_lines(body: str) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    in_fence = False
+    for i, ln in enumerate((body or "").splitlines()):
+        s = ln.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and re.match(r"^#\s+\S", s):
+            out.append((i, s))
+    return out
+
+
+def keep_last_document(text: str) -> str:
+    # Models sometimes write the whole note, then write it again; the last copy is the finished one.
+    heads = h1_lines(text)
+    if not heads:
+        return text
+    repeats = [i for i, s in heads if s == heads[0][1]]
+    if len(repeats) < 2:
+        return text
+    m = FRONTMATTER_RE.match((text or "").lstrip("\ufeff"))
+    lead = m.group(0) if m else ""
+    return lead + "\n".join(text.splitlines()[repeats[-1] :]) + ("\n" if text.endswith("\n") else "")
+
+
+def drop_repeated_list_items(text: str) -> str:
+    # Quantized writers can loop on a link list until the token limit; short items like "- ok" may repeat legitimately.
+    seen: set[str] = set()
+    out: list[str] = []
+    in_fence = False
+    for ln in (text or "").splitlines(keepends=True):
+        s = ln.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and s.startswith(("- ", "* ")) and len(s) >= 20:
+            if s in seen:
+                continue
+            seen.add(s)
+        out.append(ln)
+    return "".join(out)
 
 
 def has_frontmatter(text: str) -> bool:

@@ -125,12 +125,7 @@ def update_current_slot(*, input_chars: int = 0, max_tokens: int = 0) -> None:
 def available_context_tokens(model_limit: int | None = None) -> int:
     from . import config
 
-    limit = int(model_limit if model_limit is not None else config.headroom_model_limit_default())
-    lease = _current_lease()
-    own_kv = lease.kv_tokens if (lease is not None and not lease.suspended) else 0
-    with _lock:
-        other_kv = max(0, _active_kv_tokens - own_kv)
-    return max(16_384, limit - other_kv)
+    return int(model_limit if model_limit is not None else config.headroom_model_limit_default())
 
 
 @contextmanager

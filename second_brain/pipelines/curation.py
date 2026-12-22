@@ -25,13 +25,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from .. import config
 from ..card_identity import load_cards, resolve_card
 from ..gpu_lock import acquire_gpu
-from ..harness import CONTINUE_AFTER_OUTPUT_LIMIT, _missing_required_headings, run_agent_loop
-
-try:
-    from ..harness import build_continuation_prompt
-except ImportError:  # Agent 1 not merged yet
-    build_continuation_prompt = None  # type: ignore[assignment]
-from ..llm import extract_message_text, finish_reason_of, invoke_with_upstream_retry, make_chat_openai
+from ..harness import _missing_required_headings, run_agent_loop, stitch_continuations
+from ..llm import extract_message_text, invoke_with_upstream_retry, make_chat_openai
 from ..llm_usage import configure_usage_log
 from ..mainw_forensics import set_call_context
 from ..model_broker import (
@@ -39,7 +34,15 @@ from ..model_broker import (
     decide_token_budget_with_inkling,
     heuristic_token_budget,
 )
-from ..obsidian_format import ensure_frontmatter, extract_h1_title, sanitize_obsidian_note, today_iso
+from ..obsidian_format import (
+    FRONTMATTER_RE,
+    drop_repeated_list_items,
+    ensure_frontmatter,
+    extract_h1_title,
+    keep_last_document,
+    sanitize_obsidian_note,
+    today_iso,
+)
 from ..safety import assert_obsidian_writable
 from ..skills import (
     DECIDE_PRELOAD_DEFAULT,
@@ -48,6 +51,8 @@ from ..skills import (
     with_skills,
 )
 from ..temporal import (
+    content_retention,
+    drop_restated_lines,
     merge_inplace_with_evolution,
     salvage_lost_content,
     source_dates_for_paths,
@@ -72,12 +77,23 @@ from .thought import (
     _inject_required_links,
     _strip_prompt_echo,
     delete_raw_source,
-    load_thought_state,
+    mutate_thought_state,
     research_related,
-    save_thought_state,
+)
+from ..source_kind import (
+    REFERENCE_EXCERPT_CHARS,
+    REFERENCE_GROUP_MAX,
+    is_reference_rel,
+    iter_reference_files,
+    library_rel,
+    reference_headings_block,
+    source_kind,
 )
 
-EXISTING_NOTE_CHARS = 30_000
+OUTLINE_MIN_CHARS = 16_000
+OUTLINE_PREAMBLE_CHARS = 2500
+OUTLINE_RETENTION_MIN = 0.9
+_HEADING_RE = re.compile(r"^ {0,3}#{1,6}\s+\S")
 
 SMOKE_TEST_PATTERNS = re.compile(
     r"(?i)(ce[-_]test|runlist\d*|smoke[-_]copilot|reply[-_]ok|simple[-_]acknowledgment|"
@@ -88,6 +104,37 @@ SMOKE_TEST_PATTERNS = re.compile(
 
 def now_utc() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def note_outline(text: str) -> str:
+    fm = FRONTMATTER_RE.match(text)
+    pos = fm.end() if fm else 0
+    heads: list[tuple[int, str]] = []
+    fenced = False
+    for line in text[pos:].splitlines(keepends=True):
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced and _HEADING_RE.match(line):
+            heads.append((pos, line.strip()))
+        pos += len(line)
+    rows = []
+    for i, (start, heading) in enumerate(heads):
+        end = heads[i + 1][0] if i + 1 < len(heads) else len(text)
+        body = text[start:end].splitlines()[1:]
+        first = next(
+            (ln.strip() for ln in body if ln.strip() and not ln.lstrip().startswith(("```", "~~~", "#"))),
+            "",
+        )
+        rows.append(f"- {heading} @{start} len={end - start}: {first[:160]}")
+    first_h2 = next((start for start, heading in heads if heading.startswith("## ")), len(text))
+    preamble = text[:first_h2].rstrip() if first_h2 <= OUTLINE_PREAMBLE_CHARS else ""
+    return "\n".join(
+        [
+            *([preamble, ""] if preamble else []),
+            f"OUTLINE ({len(text)} chars; heading @char_offset len=section_chars: first line):",
+            *rows,
+        ]
+    )
 
 
 def curation_state_path(vault: Path) -> Path:
@@ -219,10 +266,17 @@ def build_or_update_raw_catalog(vault: Path, *, force: bool = False) -> list[dic
             prev = {}
 
     items: list[dict[str, Any]] = []
+    catalog_paths: list[Path] = []
     if raw_dir.is_dir():
-        for p in sorted(raw_dir.glob("*.md"), key=lambda x: x.name.lower()):
-            if p.name.startswith("_"):
+        catalog_paths.extend(
+            p for p in sorted(raw_dir.glob("*.md"), key=lambda x: x.name.lower()) if not p.name.startswith("_")
+        )
+        catalog_paths.extend(iter_reference_files(vault))
+        seen_paths: set[Path] = set()
+        for p in catalog_paths:
+            if p in seen_paths:
                 continue
+            seen_paths.add(p)
             rel = p.relative_to(vault).as_posix()
             try:
                 st = p.stat()
@@ -236,6 +290,7 @@ def build_or_update_raw_catalog(vault: Path, *, force: bool = False) -> list[dic
                 and old.get("first_user_line") is not None
                 and "user_preview" in old
                 and "assistant_preview" in old
+                and "kind" in old
             ):
                 items.append(old)
                 continue
@@ -251,6 +306,7 @@ def build_or_update_raw_catalog(vault: Path, *, force: bool = False) -> list[dic
             items.append(
                 {
                     "rel": rel,
+                    "kind": summary.get("kind") or source_kind(rel),
                     "title": summary.get("title") or p.stem,
                     "platform": summary.get("platform") or "",
                     "chars": int(summary.get("chars") or st.st_size),
@@ -468,6 +524,22 @@ def iter_curation_candidates(
 def summarize_raw_candidate(vault: Path, path: Path) -> dict[str, Any]:
     rel = path.relative_to(vault).as_posix()
     raw = path.read_text(encoding="utf-8", errors="replace")
+    if is_reference_rel(rel):
+        headings = [ln.strip() for ln in raw.splitlines() if ln.lstrip().startswith("#")][:8]
+        preview = " | ".join(headings)[:600] or raw[:500]
+        return {
+            "rel": rel,
+            "name": path.name,
+            "kind": "reference",
+            "chars": len(raw),
+            "title": headings[0].lstrip("# ").strip() if headings else path.stem,
+            "platform": "docs" if rel.startswith("Raw/docs/") else "books",
+            "turns_count": 0,
+            "urls_count": len(URL_RE.findall(raw)),
+            "is_smoke_hint": False,
+            "user_preview": preview,
+            "assistant_preview": raw[:500],
+        }
     meta = extract_sys_meta(raw)
     parsed = parse_export(raw)
     turns = parsed.get("turns") or []
@@ -487,6 +559,7 @@ def summarize_raw_candidate(vault: Path, path: Path) -> dict[str, Any]:
     return {
         "rel": rel,
         "name": path.name,
+        "kind": "chat",
         "chars": len(raw),
         "title": meta.get("title") or path.stem,
         "platform": meta.get("platform") or path.name.split("-")[0],
@@ -496,6 +569,79 @@ def summarize_raw_candidate(vault: Path, path: Path) -> dict[str, Any]:
         "user_preview": (" | ".join(user_texts[:3])[:600] or raw[:500]),
         "assistant_preview": (asst_texts[0][:600] if asst_texts else raw[:500]),
     }
+
+
+def note_kind_for_rels(rels: list[str]) -> str:
+    if rels and all(is_reference_rel(r) for r in rels):
+        return "reference"
+    return "thought"
+
+
+def noise_delete_map(
+    summaries: list[dict[str, Any]],
+    plan_delete: list[dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    delete_map: dict[str, str] = {}
+    for d in plan_delete or []:
+        r = str(d.get("rel") or "").strip()
+        if r and not is_reference_rel(r):
+            delete_map[r] = str(d.get("reason") or "llm_delete")
+    for s in summaries:
+        rel = str(s.get("rel") or "").strip()
+        if not rel or is_reference_rel(rel):
+            continue
+        if "/_machine/" in f"/{rel}/" or rel.startswith("Важно/"):
+            continue
+        if s.get("is_smoke_hint") and rel not in delete_map:
+            delete_map[rel] = "smoke_test_pattern"
+        if s.get("decision_action_hint") == "delete_noise" and rel not in delete_map:
+            delete_map[rel] = "decision_delete_noise"
+    return delete_map
+
+
+def cap_reference_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for group in groups:
+        rels = [str(r).strip() for r in (group.get("rels") or []) if str(r).strip()]
+        refs = [r for r in rels if is_reference_rel(r)]
+        chats = [r for r in rels if not is_reference_rel(r)]
+        if chats:
+            out.append({**group, "rels": chats})
+        for i in range(0, len(refs), REFERENCE_GROUP_MAX):
+            chunk = refs[i : i + REFERENCE_GROUP_MAX]
+            if chunk:
+                out.append({**group, "rels": chunk})
+    return out
+
+
+def reference_write_tasks(
+    summaries: list[dict[str, Any]],
+    write_tasks: list[dict[str, Any]],
+    *,
+    families: list[str],
+) -> list[dict[str, Any]]:
+    # Decide may call a third-party doc "noise"; reference pages must still reach a card and Library/.
+    covered = {str(r) for t in write_tasks for r in (t.get("rels") or [])}
+    by_folder: dict[str, list[dict[str, Any]]] = {}
+    for s in summaries:
+        rel = str(s.get("rel") or "")
+        if is_reference_rel(rel) and rel not in covered:
+            by_folder.setdefault(Path(rel).parent.as_posix(), []).append(s)
+    tasks: list[dict[str, Any]] = []
+    for folder, rows in by_folder.items():
+        for i in range(0, len(rows), REFERENCE_GROUP_MAX):
+            chunk = rows[i : i + REFERENCE_GROUP_MAX]
+            hint = next((str(r.get("decision_family_hint")) for r in chunk if r.get("decision_family_hint") in families), "")
+            tasks.append(
+                {
+                    "title": str(chunk[0].get("title")) if len(chunk) == 1 else Path(folder).name,
+                    "family": hint or "new-ru-tech",
+                    "rels": [str(r["rel"]) for r in chunk],
+                    "kind": "group" if len(chunk) > 1 else "single",
+                    "reason": "reference_source",
+                }
+            )
+    return tasks
 
 
 def _curate_decide_tools() -> frozenset[str]:
@@ -549,51 +695,6 @@ def _compat_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     return fn(*args, **{k: v for k, v in kwargs.items() if k in params})
 
 
-def _missing_required_headings(text: str, required: list[str] | tuple[str, ...] | None) -> list[str]:
-    if not required:
-        return []
-    blob = (text or "").casefold()
-    missing: list[str] = []
-    for raw in required:
-        h = (raw or "").strip()
-        if not h:
-            continue
-        needle = h.lstrip("#").strip().casefold()
-        if needle and needle not in blob:
-            missing.append(h)
-    return missing
-
-
-def _oneshot_continuation_prompt(
-    written_so_far: str,
-    *,
-    required_headings: list[str] | tuple[str, ...] | None = None,
-) -> str:
-    missing = _missing_required_headings(written_so_far, required_headings)
-    unclosed = ((written_so_far or "").count("```") % 2) == 1
-    if build_continuation_prompt is not None:
-        return build_continuation_prompt(
-            written_so_far,
-            missing_headings=missing or None,
-            unclosed_fence=unclosed,
-        )
-    return CONTINUE_AFTER_OUTPUT_LIMIT
-
-
-def _oneshot_needs_continue(
-    text: str,
-    resp: Any,
-    required_headings: list[str] | tuple[str, ...] | None,
-) -> bool:
-    if finish_reason_of(resp) in {"length", "max_tokens", "max_length"}:
-        return True
-    if ((text or "").count("```") % 2) == 1:
-        return True
-    if _missing_required_headings(text, required_headings) and re.search(r"(?m)^#\s+\S", text or ""):
-        return True
-    return False
-
-
 def _write_timeout(system: str, user: str, max_tokens: int) -> int:
     return int(
         config.sized_call_timeout_sec(
@@ -628,27 +729,18 @@ def _oneshot_text(
     )
     msgs: list[Any] = [SystemMessage(content=system), HumanMessage(content=user)]
     resp = invoke_with_upstream_retry(llm, msgs, phase=phase)
-    text = extract_message_text(resp, model=model, phase=phase, command="curate-raw")
-    chunks = [text]
-    working = msgs + [resp]
-    for _ in range(max(0, int(max_continuations))):
-        joined = "".join(chunks)
-        if not _oneshot_needs_continue(joined, resp, required_headings):
-            break
-        logging.info("[curation] output-limit continuation for phase=%s", phase)
-        prompt = _oneshot_continuation_prompt(joined, required_headings=required_headings)
-        cont = working + [HumanMessage(content=prompt)]
-        try:
-            resp = llm.invoke(cont)
-        except Exception as exc:  # noqa: BLE001
-            logging.warning("[curation] continuation failed: %s", exc)
-            break
-        piece = extract_message_text(resp, model=model, phase=phase, command="curate-raw")
-        if not piece:
-            break
-        chunks.append(piece)
-        working = cont + [resp]
-    return "".join(chunks)
+    extract = lambda r: extract_message_text(r, model=model, phase=phase, command="curate-raw")  # noqa: E731
+    text, _ = stitch_continuations(
+        llm=llm,
+        messages=msgs + [resp],
+        last_resp=resp,
+        answer=extract(resp),
+        required_headings=required_headings,
+        max_continuations=max_continuations,
+        extract=extract,
+        tag=f"curation:{phase}",
+    )
+    return text
 
 
 _CURATE_RAW_STAGES = frozenset(
@@ -919,6 +1011,7 @@ def decide_curation_plan(
         for s in summaries:
             row: dict[str, Any] = {
                 "rel": s["rel"],
+                "kind": s.get("kind") or source_kind(str(s.get("rel") or "")),
                 "chars": s["chars"],
                 "turns": s["turns_count"],
                 "title": s["title"],
@@ -1042,6 +1135,7 @@ def decide_curation_plan(
                 logging.warning("[curate-decide] agent loop failed: %s", loop_res.get("error"))
         except Exception as exc:  # noqa: BLE001
             logging.warning("[curate-decide] agent loop error: %s", exc)
+    # Stitched JSON fragments never parse; a length cutoff goes straight to the JSON-only retry.
     if not text.strip():
         text = _oneshot_text(
             model=dmodel,
@@ -1050,6 +1144,7 @@ def decide_curation_plan(
             max_tokens=decide_tokens,
             phase="curate-decide",
             timeout=int(decide_timeout),
+            max_continuations=0,
         )
     try:
         plan = _parse_json_object(text)
@@ -1062,6 +1157,7 @@ def decide_curation_plan(
             max_tokens=decide_tokens,
             phase="curate-decide",
             timeout=int(decide_timeout),
+            max_continuations=0,
         )
         plan = _parse_json_object(text)
     _ = vault  # kept for API symmetry / future FS checks
@@ -1084,8 +1180,11 @@ def _task_metrics(vault: Path, rels: list[str], related: list[dict[str, Any]]) -
             continue
         raw = p.read_text(encoding="utf-8", errors="replace")
         total_chars += len(raw)
-        parsed = parse_export(raw)
-        urls_count += len(parsed.get("urls") or [])
+        if is_reference_rel(rel):
+            urls_count += len(URL_RE.findall(raw))
+        else:
+            parsed = parse_export(raw)
+            urls_count += len(parsed.get("urls") or [])
         blocks = extract_code_blocks(raw)
         code_blocks += len(blocks)
         code_lines += sum(len(b.splitlines()) for b in blocks)
@@ -1299,6 +1398,68 @@ def execute_inkling_stage_prep(
     }
 
 
+def _unfenced_heading_spans(text: str) -> list[tuple[int, str, int]]:
+    lines = text.splitlines(keepends=True)
+    fenced = False
+    heads: list[tuple[int, str, int]] = []
+    pos = 0
+    for line in lines:
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced:
+            raw = line.rstrip("\r\n")
+            m = re.match(r"^(#{1,6})\s+\S", raw)
+            if m:
+                heads.append((pos, raw.strip(), len(m.group(1))))
+        pos += len(line)
+    return heads
+
+
+def _section_span(text: str, heading: str) -> tuple[int, int] | None:
+    want = heading.strip().casefold()
+    heads = _unfenced_heading_spans(text)
+    for i, (start, raw, level) in enumerate(heads):
+        if raw.casefold() != want:
+            continue
+        end = len(text)
+        for start2, _raw2, level2 in heads[i + 1 :]:
+            if level2 <= level:
+                end = start2
+                break
+        return start, end
+    return None
+
+
+def _splice_repaired_sections(draft: str, addon: str, structural: list[str]) -> str:
+    wanted: list[str] = []
+    for problem in structural:
+        if problem.startswith("thin:") or problem.startswith("missing:"):
+            heading = problem.split(":", 1)[1].strip()
+            if heading and heading not in wanted:
+                wanted.append(heading)
+    if not wanted:
+        return draft
+    out = draft
+    for heading in wanted:
+        src = _section_span(addon, heading)
+        if src is None:
+            continue
+        block = addon[src[0] : src[1]]
+        if not block.endswith("\n"):
+            block += "\n"
+        dest = _section_span(out, heading)
+        if dest is not None:
+            out = out[: dest[0]] + block + out[dest[1] :]
+            continue
+        insert_at = len(out)
+        if heading.startswith("### "):
+            sources = _section_span(out, "## Источники")
+            if sources is not None:
+                insert_at = sources[1]
+        out = out[:insert_at].rstrip() + "\n\n" + block + out[insert_at:]
+    return out if out.endswith("\n") else out + "\n"
+
+
 def _structural_verify_problems(problems: list[str] | None) -> list[str]:
     out: list[str] = []
     for p in problems or []:
@@ -1325,14 +1486,23 @@ def repair_missing_sections(
     """Scaffold structure, then ask the decision model to fill thin/placeholder sections."""
     structural = _structural_verify_problems(problems)
     title = str(task.get("title") or "")
-    draft = ensure_thought_scaffold(draft, title=title)
+    rels = [str(r) for r in (task.get("rels") or []) if str(r).strip()]
+    if not rels and task.get("rel"):
+        rels = [str(task.get("rel"))]
+    note_kind = str(task.get("note_kind") or note_kind_for_rels(rels))
+    draft = ensure_thought_scaffold(draft, title=title, kind=note_kind)
     if not structural:
         return draft
     wmodel = (writer_model or config.decision_model()).strip()
     family = str(task.get("family") or "")
     required_links = filter_required_links(list(task.get("required_links") or []))
     urls = list(all_urls or [])
-    h2, h3 = config.required_thought_headings()
+    if note_kind == "reference":
+        from ..source_kind import REFERENCE_H2, REFERENCE_H3
+
+        h2, h3 = REFERENCE_H2, REFERENCE_H3
+    else:
+        h2, h3 = config.required_thought_headings()
     missing_h2_n = sum(1 for p in structural if p.startswith("missing:## "))
     want_full = ("missing_h1" in structural) or ("empty" in structural) or missing_h2_n >= 3
     system = (
@@ -1409,11 +1579,9 @@ def repair_missing_sections(
     addon = _strip_md_fences(addon)
     if not addon.strip():
         body = draft
-    elif want_full or addon.lstrip().startswith("# "):
-        body = addon.strip() + "\n"
     else:
-        body = draft.rstrip() + "\n\n" + addon.strip() + "\n"
-    body = ensure_thought_scaffold(body, title=title)
+        body = _splice_repaired_sections(draft, addon, structural)
+    body = ensure_thought_scaffold(body, title=title, kind=note_kind)
     body = _inject_required_links(body, required_links)
     body = _drop_disallowed_urls(body, urls)
     _ = vault
@@ -1453,19 +1621,40 @@ def synthesize_curated_note(
     assert_obsidian_writable(dest_rel)
     dest_path = vault / dest_rel
     existing = dest_path.read_text(encoding="utf-8", errors="replace") if dest_path.is_file() else ""
-    if existing.strip():
+    outline = len(existing) > OUTLINE_MIN_CHARS
+    if outline:
+        budget = max(budget, 8192)
+    elif existing.strip():
         budget = max(budget, len(existing) // 3 + 2048)
 
     source_blobs: list[str] = []
     all_urls: list[str] = []
     seen_urls: set[str] = set()
     export_archives: list[str] = []
+    note_kind = note_kind_for_rels(rels)
+    library_sources: list[str] = []
 
     for rel in rels:
         p = vault / rel
         if not p.is_file():
             continue
         raw = p.read_text(encoding="utf-8", errors="replace")
+        if is_reference_rel(rel):
+            for u in URL_RE.findall(raw):
+                u_clean = u.rstrip(".,;:")
+                if u_clean not in seen_urls:
+                    seen_urls.add(u_clean)
+                    all_urls.append(u_clean)
+            lib = library_rel(rel)
+            library_sources.append(lib)
+            excerpt = raw[:REFERENCE_EXCERPT_CHARS]
+            source_blobs.append(
+                f"=== ИСТОЧНИК {rel} ({len(raw)} chars) ===\n"
+                f"Полный текст читай через scan_docs(question, sources=[\"{rel}\"]).\n"
+                f"После записи источник будет в [[{lib[:-3]}]].\n"
+                f"{excerpt}"
+            )
+            continue
         parsed = parse_export(raw)
         for u in parsed.get("urls") or []:
             if u not in seen_urls:
@@ -1493,6 +1682,12 @@ def synthesize_curated_note(
             if u_clean not in seen_urls:
                 seen_urls.add(u_clean)
                 all_urls.append(u_clean)
+    if existing:
+        for u in URL_RE.findall(existing):
+            u_clean = u.rstrip(".,;:")
+            if u_clean not in seen_urls:
+                seen_urls.add(u_clean)
+                all_urls.append(u_clean)
 
     related_blobs: list[str] = []
     for hit in related[:5]:
@@ -1514,10 +1709,14 @@ def synthesize_curated_note(
         "similar_cards": task.get("similar_cards") or [],
         "allowed_urls": all_urls[:50],
         "export_archives": export_archives,
+        "library_sources": library_sources,
+        "note_kind": note_kind,
         "stage_dossier": task.get("stage_dossier"),
     }
 
     system = with_skills(config.load_prompt("thought_write.md"), WRITE_PRELOAD_DEFAULT)
+    if note_kind == "reference":
+        system = system.replace(config.thought_headings_block(), reference_headings_block())
     system = (
         system.rstrip()
         + "\n\nYou are the MoE synthesis author inside the vault. Anchor on the domain terminology "
@@ -1534,35 +1733,63 @@ def synthesize_curated_note(
         "include/extend `## Эволюция решений (Timeline)` with dated bullets — never flat-erase history. "
         "Final answer: ONLY the markdown note (no tool calls)."
     )
-    group_hint = (
-        f"GROUP SYNTHESIS (N -> 1): merge all knowledge, architectural decisions, conclusions, comparisons, "
-        f"CLI/config snippets, and code from all {len(rels)} source chats into one exhaustive, unabridged "
-        "long-form engineering reference note without losing technical detail."
-        if len(rels) > 1
-        else (
-            "Write an exhaustive, unabridged long-form technical/domain reference note from the source chat: "
-            "preserve every code block, SQL/CLI command, configuration snippet, comparison table, mathematical "
-            "or architectural derivation, and operational edge case in full detail."
+    if outline:
+        system += (
+            " OUTLINE MODE overrides the final-answer rule: reading sections of the target note with "
+            "`obsidian_get` is not a lookup; edit the note in place and answer `DONE`, never the full note."
         )
-    )
+    if note_kind == "reference":
+        group_hint = (
+            "REFERENCE SYNTHESIS: write one card from documentation or a book. "
+            "Read the full text with scan_docs. Cite Library paths, not Raw. "
+            "Do not use chat headings."
+        )
+    else:
+        group_hint = (
+            f"GROUP SYNTHESIS (N -> 1): merge all knowledge, architectural decisions, conclusions, comparisons, "
+            f"CLI/config snippets, and code from all {len(rels)} source chats into one exhaustive, unabridged "
+            "long-form engineering reference note without losing technical detail."
+            if len(rels) > 1
+            else (
+                "Write an exhaustive, unabridged long-form technical/domain reference note from the source chat: "
+                "preserve every code block, SQL/CLI command, configuration snippet, comparison table, mathematical "
+                "or architectural derivation, and operational edge case in full detail."
+            )
+        )
     existing_block = ""
+    final_ask = (
+        "Return ONLY document markdown with YAML frontmatter (`---`), `# {title}`, callout `> [!abstract]`, "
+        f"and required sections:\n{reference_headings_block() if note_kind == 'reference' else config.thought_headings_block()}"
+    )
     if existing.strip():
-        group_hint += (
-            f"\n\nUPDATE MODE: `{dest_rel}` already exists (EXISTING_NOTE). Extend its sections with new facts "
-            "from SOURCES; do not rewrite or drop existing text, code blocks, or Timeline. You may edit it in place "
+        edit_how = (
             f"with `obsidian_patch` (path `{dest_rel}`, append/prepend/replace under a heading) or `edit_file` "
-            f"(path `{dest_path}`, exact find/replace); then answer `DONE`. Otherwise answer with the full "
-            "updated note."
+            f"(path `{dest_path}`, exact find/replace)"
         )
-        shown = (
-            f" (first {EXISTING_NOTE_CHARS} of {len(existing)} chars; extend it with obsidian_patch, do not rewrite)"
-            if len(existing) > EXISTING_NOTE_CHARS
-            else ""
+        group_hint += (
+            f"\n\nUPDATE MODE: `{dest_rel}` already exists (EXISTING_NOTE). Add only facts from SOURCES that "
+            "EXISTING_NOTE does not already state, inside the matching existing section; skip anything it already "
+            "covers and never add a new session/stage block that retells existing content. Do not drop existing "
+            "text, code blocks, or Timeline. "
         )
+        if outline:
+            group_hint += (
+                f"The note has {len(existing)} chars, so EXISTING_NOTE is only its outline. Before editing a "
+                f"section, read it with `obsidian_get` (path `{dest_rel}`, offset = the section's @offset). "
+                f"Edit in place {edit_how}, then answer `DONE`. Never return the full note."
+            )
+            final_ask = f"Edit `{dest_rel}` in place, then answer `DONE`. Never return the full note."
+            shown = note_outline(existing)
+        else:
+            group_hint += (
+                f"You may edit it in place {edit_how}; then answer `DONE`. Otherwise answer with the full "
+                "updated note."
+            )
+            shown = existing
         existing_block = f"""
-EXISTING_NOTE{shown}:
+EXISTING_NOTE{" (outline)" if outline else ""}:
 <data source="existing_note">
-{existing[:EXISTING_NOTE_CHARS]}
+{shown}
 </data>
 """
     user = f"""\
@@ -1585,8 +1812,7 @@ RELATED_VAULT_NOTES:
 </data>
 
 {config.note_language_instruction()}
-Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, callout `> [!abstract]`, and required sections:
-{config.thought_headings_block()}
+{final_ask}
 """
     set_call_context(
         phase="curate-write",
@@ -1611,11 +1837,18 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
         tools |= {"obsidian_patch", "edit_file"}
     sid = f"curate-write-{family.lower()}-{dt.date.today().isoformat()}"
     pre_mtime = dest_path.stat().st_mtime if dest_path.is_file() else 0.0
-    h2, h3 = config.required_thought_headings()
+    if note_kind == "reference":
+        from ..source_kind import REFERENCE_H2, REFERENCE_H3
+
+        h2, h3 = REFERENCE_H2, REFERENCE_H3
+    else:
+        h2, h3 = config.required_thought_headings()
     req_headings = [*h2, *h3]
     from ..chat_slots import chat_slot
 
     draft = ""
+    from_disk = False
+    noop_done = False
     loop_res: dict[str, Any] | None = None
     prompt_chars = len(system) + len(user)
     write_timeout = _write_timeout(system, user, budget)
@@ -1625,7 +1858,7 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
                 run_agent_loop,
                 user,
                 model=wmodel,
-                max_steps=config.pipeline_max_steps("curate_write", default=6),
+                max_steps=config.pipeline_max_steps("curate_write", default=6) + (6 if outline else 0),
                 timeout=write_timeout,
                 max_tokens=budget,
                 system_prompt=system,
@@ -1650,15 +1883,28 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
         except Exception as exc:  # noqa: BLE001
             logging.warning("[curate-write] agent loop error for %s: %s", dest_rel, exc)
             loop_res = {"ok": False, "error": str(exc), "steps": 0, "trace": []}
+        agent_answer = draft
         if (len(draft.strip()) < 200 or "# " not in draft) and dest_path.is_file():
             try:
                 if dest_path.stat().st_mtime > pre_mtime:
                     disk_text = dest_path.read_text(encoding="utf-8", errors="replace")
                     if len(disk_text.strip()) > len(draft.strip()):
-                        draft = disk_text
+                        draft, from_disk = disk_text, True
             except OSError:
                 pass
-        if draft.strip():
+        try:
+            disk_now = dest_path.read_text(encoding="utf-8", errors="replace") if dest_path.is_file() else ""
+        except OSError:
+            disk_now = ""
+        if (
+            existing.strip()
+            and disk_now == existing
+            and not from_disk
+            and str(agent_answer).strip().casefold() == "done"
+        ):
+            noop_done = True
+            draft = existing
+        elif draft.strip():
             status_hits = agent_status_hits(draft)
             missing = _missing_required_headings(draft, req_headings)
             if status_hits or missing:
@@ -1668,8 +1914,8 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
                     status_hits,
                     missing,
                 )
-                draft = ""
-        if not draft.strip():
+                draft, from_disk = "", False
+        if not noop_done and not draft.strip():
             draft = _oneshot_text(
                 model=wmodel,
                 system=system,
@@ -1681,115 +1927,6 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
                 required_headings=req_headings,
                 max_continuations=3,
             )
-    draft = _strip_md_fences(draft)
-    draft = _strip_prompt_echo(draft)
-    draft = _inject_required_links(draft, required_links)
-    draft = ensure_thought_scaffold(draft, title=title)
-    if related and "### Заметки" in draft:
-        home_link = f"[[{family}/_HOME]]"
-        if "[[" not in draft.split("### Заметки", 1)[-1]:
-            draft = draft.replace("### Заметки", f"### Заметки\n- {home_link}", 1)
-    draft = _drop_disallowed_urls(draft, all_urls)
-    draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
-    draft = ensure_thought_scaffold(draft, title=title)
-    src_dates = source_dates_for_paths(vault, rels)
-    source_date, source_span = span_from_dates(src_dates)
-    as_of = source_date or today_iso()
-    priority = str(task.get("priority") or "").strip().lower() or None
-    if priority and priority not in {"p0", "p1", "p2", "p3"}:
-        priority = None
-    provenance = str(task.get("provenance") or "ai-inferred").strip().lower() or "ai-inferred"
-    draft = ensure_frontmatter(
-        draft,
-        title=extract_h1_title(draft, title),
-        family=family,
-        note_type="merged-thought" if len(rels) > 1 else "thought",
-        status="active",
-        tags=[family.lower(), *tags],
-        aliases=aliases,
-        sources=export_archives or None,
-        source_date=source_date,
-        source_span=source_span,
-        as_of=as_of,
-        priority=priority,
-        provenance=provenance,
-    )
-    draft = upsert_temporal_frontmatter(
-        draft,
-        source_date=source_date,
-        source_span=source_span,
-        as_of=as_of,
-        priority=priority,
-        provenance=provenance,
-        updated=today_iso(),
-    )
-    if existing.strip():
-        draft = merge_inplace_with_evolution(
-            existing,
-            draft,
-            as_of=as_of,
-            evolution_bullet=(
-                f"Обновление из Raw ({', '.join(Path(r).name for r in rels[:3])}"
-                + ("…" if len(rels) > 3 else "")
-                + ")"
-            ),
-        )
-    problems = verify_thought_markdown(
-        draft,
-        code_blocks=[],
-        allowed_urls=all_urls,
-        required_links=required_links,
-    )
-    repaired = False
-    if _structural_verify_problems(problems):
-        logging.warning("curation repairing sections for %s: %s", dest_rel, problems)
-        draft = repair_missing_sections(
-            vault,
-            draft,
-            task,
-            writer_model=wmodel,
-            problems=problems,
-            all_urls=all_urls,
-            broker=broker,
-        )
-        draft = _drop_disallowed_urls(draft, all_urls)
-        draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
-        draft = ensure_thought_scaffold(draft, title=title)
-        draft = ensure_frontmatter(
-            draft,
-            title=extract_h1_title(draft, title),
-            family=family,
-            note_type="merged-thought" if len(rels) > 1 else "thought",
-            status="active",
-            tags=[family.lower(), *tags],
-            aliases=aliases,
-            sources=export_archives or None,
-            source_date=source_date,
-            source_span=source_span,
-            as_of=as_of,
-            priority=priority,
-            provenance=provenance,
-        )
-        if existing.strip():
-            draft = merge_inplace_with_evolution(
-                existing,
-                draft,
-                as_of=as_of,
-                evolution_bullet="Repair pass after curation verify",
-            )
-        problems = verify_thought_markdown(
-            draft,
-            code_blocks=[],
-            allowed_urls=all_urls,
-            required_links=required_links,
-        )
-        repaired = True
-    # Soft problems: don't block write for empty_markdown_link or residual url_not_in_source after sanitize
-    hard = [
-        p
-        for p in problems
-        if p != "empty_markdown_link" and not p.startswith("url_not_in_source:")
-    ]
     def _tool_counts(trace: Any) -> dict[str, int]:
         counts: dict[str, int] = {}
         if not isinstance(trace, list):
@@ -1805,8 +1942,11 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
     agent_steps = int((loop_res or {}).get("steps") or 0)
     tool_counts = _tool_counts((loop_res or {}).get("trace"))
 
-    if hard:
+    def _reject(hard: list[str], draft: str, repaired: bool) -> dict[str, Any]:
         logging.warning("curation verify problems for %s: %s", dest_rel, hard)
+        if existing.strip() and dest_path.is_file() and dest_path.read_text(encoding="utf-8", errors="replace") != existing:
+            dest_path.write_text(existing, encoding="utf-8")
+            logging.warning("[curation] %s rejected after in-place edits; restored previous version", dest_rel)
         try:
             from ..curation_quality import append_quality_row
 
@@ -1839,17 +1979,176 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
             "agent_steps": agent_steps,
             "tool_counts": tool_counts,
         }
+
+    if noop_done:
+        deleted_raws: list[str] = []
+
+        def _mark_noop(state: dict[str, Any]) -> None:
+            for idx, rel in enumerate(rels):
+                if delete_raw_source(vault, rel):
+                    deleted_raws.append(rel)
+                state.setdefault("items", {})[rel] = {
+                    "status": "written",
+                    "family": family,
+                    "target_path": dest_rel,
+                    "target_mode": "group-merge" if len(rels) > 1 else "create",
+                    "merged_into": dest_rel if len(rels) > 1 else None,
+                    "merge_primary": rels[0] if idx > 0 else None,
+                    "write_backend": f"curation-{wmodel}",
+                    "raw_deleted": rel in deleted_raws,
+                    "error": None,
+                    "updated_at": now_utc(),
+                }
+
+        mutate_thought_state(vault, _mark_noop)
+        logging.info("[curation] NOOP %s already covers sources %s", dest_rel, rels)
+        return {
+            "ok": True,
+            "dest_rel": dest_rel,
+            "family": family,
+            "title": title,
+            "mode": "group-merge" if len(rels) > 1 else "single",
+            "sources": rels,
+            "deleted_raws": deleted_raws,
+            "max_tokens": budget,
+            "retention": 1.0,
+            "salvaged": False,
+            "repaired": False,
+            "agent_steps": agent_steps,
+            "tool_counts": tool_counts,
+            "token_budget_source": task.get("token_budget_source"),
+            "noop": True,
+        }
+
+    draft = drop_repeated_list_items(keep_last_document(_strip_prompt_echo(_strip_md_fences(draft))))
+    # The writer only saw an outline, so a full-note answer silently drops the sections it never read.
+    if outline and content_retention(existing, draft)[0] < OUTLINE_RETENTION_MIN:
+        return _reject(["outline_mode_rewrite"], draft, False)
+    draft = _inject_required_links(draft, required_links)
+    draft = ensure_thought_scaffold(draft, title=title, kind=note_kind)
+    if related and "### Заметки" in draft:
+        home_link = f"[[{family}/_HOME]]"
+        if "[[" not in draft.split("### Заметки", 1)[-1]:
+            draft = draft.replace("### Заметки", f"### Заметки\n- {home_link}", 1)
+    draft = _drop_disallowed_urls(draft, all_urls)
+    draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
+    draft = ensure_thought_scaffold(draft, title=title, kind=note_kind)
+    src_dates = source_dates_for_paths(vault, rels)
+    source_date, source_span = span_from_dates(src_dates)
+    as_of = source_date or today_iso()
+    priority = str(task.get("priority") or "").strip().lower() or None
+    if priority and priority not in {"p0", "p1", "p2", "p3"}:
+        priority = None
+    provenance = str(task.get("provenance") or "ai-inferred").strip().lower() or "ai-inferred"
+    draft = ensure_frontmatter(
+        draft,
+        title=extract_h1_title(draft, title),
+        family=family,
+        note_type="merged-thought" if len(rels) > 1 else "thought",
+        status="active",
+        tags=[family.lower(), *tags],
+        aliases=aliases,
+        sources=(library_sources or export_archives) or None,
+        source_date=source_date,
+        source_span=source_span,
+        as_of=as_of,
+        priority=priority,
+        provenance=provenance,
+    )
+    draft = upsert_temporal_frontmatter(
+        draft,
+        source_date=source_date,
+        source_span=source_span,
+        as_of=as_of,
+        priority=priority,
+        provenance=provenance,
+        updated=today_iso(),
+    )
+    if existing.strip():
+        draft = merge_inplace_with_evolution(
+            existing,
+            draft,
+            as_of=as_of,
+            evolution_bullet=(
+                f"Обновление из Raw ({', '.join(Path(r).name for r in rels[:3])}"
+                + ("…" if len(rels) > 3 else "")
+                + ")"
+            ),
+        )
+    problems = verify_thought_markdown(
+        draft,
+        code_blocks=[],
+        allowed_urls=all_urls,
+        required_links=required_links,
+        kind=note_kind,
+    )
+    repaired = False
+    if _structural_verify_problems(problems):
+        logging.warning("curation repairing sections for %s: %s", dest_rel, problems)
+        task = {**task, "note_kind": note_kind, "rels": rels}
+        draft = repair_missing_sections(
+            vault,
+            draft,
+            task,
+            writer_model=wmodel,
+            problems=problems,
+            all_urls=all_urls,
+            broker=broker,
+        )
+        draft = _drop_disallowed_urls(draft, all_urls)
+        draft = sanitize_obsidian_note(draft, note_rel=dest_rel, vault_root=str(vault))
+        draft = ensure_thought_scaffold(draft, title=title, kind=note_kind)
+        draft = ensure_frontmatter(
+            draft,
+            title=extract_h1_title(draft, title),
+            family=family,
+            note_type="merged-thought" if len(rels) > 1 else "thought",
+            status="active",
+            tags=[family.lower(), *tags],
+            aliases=aliases,
+            sources=(library_sources or export_archives) or None,
+            source_date=source_date,
+            source_span=source_span,
+            as_of=as_of,
+            priority=priority,
+            provenance=provenance,
+        )
+        if existing.strip():
+            draft = merge_inplace_with_evolution(
+                existing,
+                draft,
+                as_of=as_of,
+                evolution_bullet="Repair pass after curation verify",
+            )
+        problems = verify_thought_markdown(
+            draft,
+            code_blocks=[],
+            allowed_urls=all_urls,
+            required_links=required_links,
+            kind=note_kind,
+        )
+        repaired = True
+    # Soft problems: don't block write for empty_markdown_link or residual url_not_in_source after sanitize
+    hard = [
+        p
+        for p in problems
+        if p != "empty_markdown_link" and not p.startswith("url_not_in_source:")
+    ]
+    if hard:
+        return _reject(hard, draft, repaired)
     if problems:
         logging.warning("curation soft verify ignored for %s: %s", dest_rel, problems)
     retention, salvaged = 1.0, False
     if existing.strip():
-        draft, retention, salvaged = salvage_lost_content(existing, draft)
-        if len(existing) > EXISTING_NOTE_CHARS:
-            # The writer never saw this tail, so anything missing from it was dropped blindly.
-            draft, _, tail_salvaged = salvage_lost_content(existing[EXISTING_NOTE_CHARS:], draft, min_retention=1.01)
-            salvaged = salvaged or tail_salvaged
-        if salvaged:
-            logging.warning("[curation] %s retention=%.2f: salvaged lost content", dest_rel, retention)
+        draft, restated = drop_restated_lines(existing, draft)
+        if restated:
+            logging.info("[curation] %s dropped %d restated lines", dest_rel, restated)
+        if placeholder_count(existing) or agent_status_hits(existing):
+            logging.info("[curation] %s previous version was an unfinished draft; not salvaging it", dest_rel)
+        else:
+            draft, retention, salvaged = salvage_lost_content(existing, draft)
+            if salvaged:
+                logging.warning("[curation] %s retention=%.2f: salvaged lost content", dest_rel, retention)
 
     try:
         from ..revisions import snapshot_before_write
@@ -1889,23 +2188,25 @@ Return ONLY document markdown with YAML frontmatter (`---`), `# {{title}}`, call
         }
 
     deleted_raws: list[str] = []
-    tstate = load_thought_state(vault)
-    for idx, rel in enumerate(rels):
-        if delete_raw_source(vault, rel):
-            deleted_raws.append(rel)
-        tstate.setdefault("items", {})[rel] = {
-            "status": "written",
-            "family": family,
-            "target_path": dest_rel,
-            "target_mode": "group-merge" if len(rels) > 1 else "create",
-            "merged_into": dest_rel if len(rels) > 1 else None,
-            "merge_primary": rels[0] if idx > 0 else None,
-            "write_backend": f"curation-{wmodel}",
-            "raw_deleted": rel in deleted_raws,
-            "error": None,
-            "updated_at": now_utc(),
-        }
-    save_thought_state(vault, tstate)
+
+    def _mark_written(state: dict[str, Any]) -> None:
+        for idx, rel in enumerate(rels):
+            if delete_raw_source(vault, rel):
+                deleted_raws.append(rel)
+            state.setdefault("items", {})[rel] = {
+                "status": "written",
+                "family": family,
+                "target_path": dest_rel,
+                "target_mode": "group-merge" if len(rels) > 1 else "create",
+                "merged_into": dest_rel if len(rels) > 1 else None,
+                "merge_primary": rels[0] if idx > 0 else None,
+                "write_backend": f"curation-{wmodel}",
+                "raw_deleted": rel in deleted_raws,
+                "error": None,
+                "updated_at": now_utc(),
+            }
+
+    mutate_thought_state(vault, _mark_written)
     logging.info(
         "[curation] wrote %s (merged=%d sources, deleted_raw=%d)",
         dest_rel,
@@ -2232,27 +2533,11 @@ def run_curate_raw(
             "singles": [],
         }
 
-        delete_map: dict[str, str] = {}
-        for d in plan.get("delete") or []:
-            r = str(d.get("rel") or "").strip()
-            if r:
-                delete_map[r] = str(d.get("reason") or "llm_delete")
-        for s in summaries:
-            rel = str(s.get("rel") or "").strip()
-            if not rel:
-                continue
-            # Never auto-delete protected / machine paths via Decisions alone.
-            if "/_machine/" in f"/{rel}/" or rel.startswith("Важно/"):
-                continue
-            if s.get("is_smoke_hint") and rel not in delete_map:
-                delete_map[rel] = "smoke_test_pattern"
-            # Decisions delete_noise applies even without smoke_hint (plan: stronger pre-triage).
-            if s.get("decision_action_hint") == "delete_noise" and rel not in delete_map:
-                delete_map[rel] = "decision_delete_noise"
+        delete_map = noise_delete_map(summaries, list(plan.get("delete") or []))
 
         delete_items = [{"rel": r, "reason": reason} for r, reason in delete_map.items()]
         write_tasks: list[dict[str, Any]] = []
-        for g in plan.get("groups") or []:
+        for g in cap_reference_groups(list(plan.get("groups") or [])):
             clean_rels = [r for r in (g.get("rels") or []) if r not in delete_map]
             if len(clean_rels) >= 2:
                 write_tasks.append({**g, "rels": clean_rels, "kind": "group"})
@@ -2262,6 +2547,7 @@ def run_curate_raw(
             r = str(s.get("rel") or "").strip()
             if r and r not in delete_map:
                 write_tasks.append({**s, "rels": [r], "kind": "single"})
+        write_tasks += reference_write_tasks(summaries, write_tasks, families=config.vault_families())
 
         if max_write_tasks > 0:
             write_tasks = write_tasks[:max_write_tasks]
@@ -2426,8 +2712,10 @@ def run_curate_raw(
 
             after_snap = status_snapshot(vault)
             raw_remaining_flat = int(after_snap.get("raw_remaining_flat") or 0)
+            raw_remaining_refs = int(after_snap.get("raw_remaining_refs") or 0)
         except Exception:  # noqa: BLE001
             raw_remaining_flat = 0
+            raw_remaining_refs = 0
 
         return {
             "ok": len(failed) == 0,
@@ -2449,6 +2737,7 @@ def run_curate_raw(
             "written": written,
             "failed": failed,
             "raw_remaining_flat": raw_remaining_flat,
+            "raw_remaining_refs": raw_remaining_refs,
         }
     finally:
         lock.release()

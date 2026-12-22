@@ -633,6 +633,18 @@ def obsidian_base() -> str:
     return f"{protocol}://{host}:{port}".rstrip("/")
 
 
+def obsidian_rest_enabled() -> bool:
+    raw = env("OBSIDIAN_REST")
+    if raw:
+        return raw.lower() not in {"0", "false", "off", "no"}
+    val = yaml_get("vault", "obsidian", "rest", default=True)
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return True
+    return str(val).strip().lower() not in {"0", "false", "off", "no"}
+
+
 def _yaml_model(role: str, default: str = "") -> str:
     val = yaml_get("models", role, default="")
     if isinstance(val, dict):
@@ -1126,11 +1138,11 @@ def headroom_mode_default() -> str:
 def headroom_model_limit_default() -> int:
     raw = env("SECOND_BRAIN_HEADROOM_MODEL_LIMIT")
     if not raw:
-        raw = str(yaml_get("harness", "headroom_model_limit", default=200000) or 200000)
+        raw = str(yaml_get("harness", "headroom_model_limit", default=68266) or 68266)
     try:
         return max(8_000, int(raw))
     except ValueError:
-        return 200_000
+        return 68_266
 
 
 def context_summarize_enabled_default() -> bool:
@@ -1540,6 +1552,7 @@ _SYSTEM_VAULT_TOP_DIRS = frozenset(
     {
         "Raw",
         "Wiki",
+        "Library",
         "Важно",
         "Hubs",
         "Bases",

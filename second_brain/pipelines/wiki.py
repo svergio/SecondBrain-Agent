@@ -11,15 +11,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from ..llm import extract_message_text, finish_reason_of, make_chat_openai
+from ..llm import extract_message_text, make_chat_openai
 
 from .. import config
-from ..harness import CONTINUE_AFTER_OUTPUT_LIMIT, run_agent_loop
-
-try:
-    from ..harness import build_continuation_prompt
-except ImportError:  # Agent 1 not merged yet
-    build_continuation_prompt = None  # type: ignore[assignment]
+from ..harness import run_agent_loop, stitch_continuations
 from ..decisions_judge import judge_wiki_draft
 from ..link_verify import filter_web_snippets, verify_links
 from ..model_broker import ModelBroker, run_inkling_delegate
@@ -58,21 +53,6 @@ def _compat_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     return fn(*args, **{k: v for k, v in kwargs.items() if k in params})
 
 
-def _missing_required_headings(text: str, required: list[str] | tuple[str, ...] | None) -> list[str]:
-    if not required:
-        return []
-    blob = (text or "").casefold()
-    missing: list[str] = []
-    for raw in required:
-        h = (raw or "").strip()
-        if not h:
-            continue
-        needle = h.lstrip("#").strip().casefold()
-        if needle and needle not in blob:
-            missing.append(h)
-    return missing
-
-
 def _wiki_oneshot_continue(
     *,
     llm: Any,
@@ -83,43 +63,17 @@ def _wiki_oneshot_continue(
     required: list[str],
     max_continuations: int = 2,
 ) -> str:
-    chunks = [first_text]
-    working: list[Any] = [
-        SystemMessage(content=system),
-        HumanMessage(content=user),
-        first_resp,
-    ]
-    resp = first_resp
-    for _ in range(max(0, int(max_continuations))):
-        joined = "".join(chunks)
-        reason = finish_reason_of(resp)
-        unclosed = (joined.count("```") % 2) == 1
-        missing = _missing_required_headings(joined, required)
-        need = reason in {"length", "max_tokens", "max_length"} or unclosed or (
-            bool(missing) and bool(re.search(r"(?m)^#\s+\S", joined))
-        )
-        if not need:
-            break
-        if build_continuation_prompt is not None:
-            prompt = build_continuation_prompt(
-                joined,
-                missing_headings=missing or None,
-                unclosed_fence=unclosed,
-            )
-        else:
-            prompt = CONTINUE_AFTER_OUTPUT_LIMIT
-        cont = working + [HumanMessage(content=prompt)]
-        try:
-            resp = llm.invoke(cont)
-        except Exception as exc:  # noqa: BLE001
-            logging.warning("[wiki-write] continuation failed: %s", exc)
-            break
-        piece = extract_message_text(resp).strip()
-        if not piece:
-            break
-        chunks.append(piece)
-        working = cont + [resp]
-    return "".join(chunks)
+    text, _ = stitch_continuations(
+        llm=llm,
+        messages=[SystemMessage(content=system), HumanMessage(content=user), first_resp],
+        last_resp=first_resp,
+        answer=first_text,
+        required_headings=required,
+        max_continuations=max_continuations,
+        extract=lambda r: extract_message_text(r).strip(),
+        tag="wiki-write",
+    )
+    return text
 
 
 WIKI_EXTRACT_TOOLS = _wiki_extract_tools()

@@ -583,6 +583,12 @@ class HeadroomCompressMiddleware(AgentMiddleware):
         msg_chars = sum(len(str(getattr(m, "content", "") or "")) for m in msgs)
         update_current_slot(input_chars=msg_chars, max_tokens=req_max)
         eff_limit = min(self.model_limit, available_context_tokens(self.model_limit))
+        try:
+            from .long_read import fold_tool_messages
+
+            msgs = fold_tool_messages(msgs, model_limit=eff_limit, protect_recent=self.protect_recent)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[fold] skipped: %s", exc)
         if not self.enabled or len(msgs) < self.min_messages:
             if msgs is not request.messages:
                 return handler(request.override(messages=msgs))

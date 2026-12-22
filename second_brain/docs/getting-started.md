@@ -4,8 +4,8 @@
 2. Скопируйте `.env.example` → `.env` и задайте как минимум:
    - `LLM_BASE_URL` (или алиас `OMLX_BASE_URL`) — OpenAI-совместимый endpoint `/v1`
    - `LLM_API_KEY` / `OMLX_API_KEY` — если провайдер требует ключ (для локальных часто пусто)
-   - `SECOND_BRAIN_VAULT` — абсолютный путь к Obsidian vault
-   - `OBSIDIAN_API_KEY` (+ host/port) — Local REST API
+   - `SECOND_BRAIN_VAULT` — абсолютный путь к vault
+   - `OBSIDIAN_API_KEY` (+ host/port) — только если `vault.obsidian.rest: true`
 3. Скопируйте `config/second_brain.example.yaml` → `config/second_brain.yaml` и укажите id моделей на ролях `decision` / `tools` / `vision` / `stt` (или одну chat-модель на text-роли; `stt` — отдельный ASR id на `/audio/transcriptions`).
 4. Проверка здоровья:
 

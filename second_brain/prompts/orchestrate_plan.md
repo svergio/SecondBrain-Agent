@@ -29,12 +29,12 @@ First anchor on the concrete metrics, backlog distribution, family/wiki coverage
    - When `Raw/` has **flat** unprocessed chats (`Raw/{platform}-*.md`, smoke/ping junk, launch groups), **prefer `curate-raw` first**.
    - **`Raw/cursor/` is excluded by default**. Do not plan work that depends on cursor exports unless the operator explicitly enabled them.
    - Do **not** pick `thought-batch` or `intake` while flat Raw bots remain.
-   - While `raw_remaining_flat > 0` or `root_bots > 0`, next step MUST be `curate-raw` or `raw-drain`. Do **not** dispatch `family-review` / `promote-pick` / wiki batches yet.
+   - While `raw_remaining_flat > 0` or `raw_remaining_refs > 0` or `root_bots > 0`, next step MUST be `curate-raw` or `raw-drain`. Do **not** dispatch `family-review` / `promote-pick` / wiki batches yet.
    - Checklist `[!]` / `ok=false` on `curate-raw` with Raw still remaining means **retry** (verify/repair), not advance. Look at `curate_failed_attempts` / `failed=N` / `problems=` evidence.
    - Do not loop forever only on files already **quarantined** (≥2 strikes in curation-state) — leave 1–5 stubborn quarantined flats and then move on. A single verify-fail is **not** quarantine.
 
 2. **After Raw is quiet — family hygiene + promotion before endless wiki** (priority #2, often missed):
-   - “Quiet” = `raw_remaining_flat == 0` and `root_bots == 0` (or only quarantined leftovers). Until then stay on priority #1.
+   - “Quiet” = `raw_remaining_flat == 0` and `raw_remaining_refs == 0` and `root_bots == 0` (or only quarantined leftovers). Until then stay on priority #1.
    - Fresh family notes from curate are more valuable than draining a 2k wiki backlog immediately.
    - Prefer **`family-review`** (pass a live family in `paths` when mixed/weak: `Работа-DWH`, `Homelab`, `AI-Lab`, …) to migrate, heal weak atomics, build `{Family}/_Map.canvas`.
    - Then **`promote-pick` → `promote-queued`** for durable evergreen family notes (and recently written wiki that clearly deserves Promotion/).

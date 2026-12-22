@@ -20,7 +20,7 @@ flowchart LR
   mw --> dl[Repetition / doom-loop]
   mw --> tools[Tools + Skills]
   tools --> broker[ModelBroker<br/>decision / tools / vision]
-  broker --> vault[Vault I/O<br/>REST + Raw/_machine]
+  broker --> vault[Vault I/O<br/>files / optional REST]
   vault --> sess[Sessions JSONL<br/>todos · revisions]
   sess --> loop
 ```
@@ -66,7 +66,7 @@ python scripts/second_brainctl.py orchestrate-hybrid --once
 | `.env` | Secrets, provider URL, vault path |
 | `config/second_brain.yaml` | Model roles, tool allowlists, ceilings, RAG, token budget |
 
-**Dependencies:** [Obsidian Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) is required for writes; SearXNG and STT are optional.
+**Dependencies:** vault notes are read and written as files. [Obsidian Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) is optional (`vault.obsidian.rest: true`); SearXNG and STT are optional.
 
 ## Pipelines
 

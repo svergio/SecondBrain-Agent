@@ -392,6 +392,7 @@ def _snapshot_has_work(snapshot: dict[str, Any]) -> bool:
     root_bots = int(snapshot.get("root_bots") or 0)
     promote_q = int(snapshot.get("promote_queued") or 0)
     raw_flat = int(snapshot.get("raw_remaining_flat") or 0)
+    raw_refs = int(snapshot.get("raw_remaining_refs") or 0)
     raw_stats = snapshot.get("raw_stats") or {}
     raw_review = int(raw_stats.get("review") or 0)
     return (
@@ -401,6 +402,7 @@ def _snapshot_has_work(snapshot: dict[str, Any]) -> bool:
         or root_bots > 0
         or promote_q > 0
         or raw_flat > 0
+        or raw_refs > 0
         or raw_review > 0
     )
 
@@ -623,6 +625,7 @@ def fallback_plan(
     searx_ok = snapshot.get("searx") == "ok"
     raw_stats = snapshot.get("raw_stats") or {}
     raw_flat = int(snapshot.get("raw_remaining_flat") or 0)
+    raw_refs = int(snapshot.get("raw_remaining_refs") or 0)
     raw_review = int(raw_stats.get("review") or 0)
     failed = int(raw_stats.get("failed") or 0)
     skip = {str(c).strip() for c in (exclude_commands or ()) if str(c).strip()}
@@ -635,7 +638,7 @@ def fallback_plan(
         plan = HybridPlan("run", cmd, reason, files, items, "fallback")
         candidates.append(_clamp_plan_batches(plan) if clamp else plan)
 
-    if root_bots > 0 or raw_flat > 0 or raw_review > 0:
+    if root_bots > 0 or raw_flat > 0 or raw_refs > 0 or raw_review > 0:
         _add("curate-raw", "curate_and_group_raw", files=max(cap_f, 15), items=cap_i)
     if backlog > 0:
         _add("chat-distill", "distill_backlog", files=cap_f, items=cap_i)
@@ -742,8 +745,9 @@ def _apply_circuit_breaker(
     if no_progress_curate_streak < 2 and flat_raw_unchanged_streak < 3:
         return plan
     raw_flat = int(snapshot.get("raw_remaining_flat") or 0)
+    raw_refs = int(snapshot.get("raw_remaining_refs") or 0)
     root_bots = int(snapshot.get("root_bots") or 0)
-    if raw_flat > 0 or root_bots > 0:
+    if raw_flat > 0 or raw_refs > 0 or root_bots > 0:
         logging.warning(
             "[hybrid] circuit-breaker suppressed — Raw still present "
             "(flat=%d root_bots=%d no_progress=%d flat_unchanged=%d); staying on curate-raw",

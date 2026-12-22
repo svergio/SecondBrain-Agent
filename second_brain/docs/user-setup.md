@@ -48,11 +48,11 @@ curl -sS "$LLM_BASE_URL/models"
 
 1. Создайте пустой vault или укажите существующий.
 2. В `.env` поставьте абсолютный путь в `SECOND_BRAIN_VAULT`.
-3. Поставьте [Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api), включите плагин, скопируйте ключ в `OBSIDIAN_API_KEY`.
-4. Совместите `OBSIDIAN_HOST`, `OBSIDIAN_PORT` и `OBSIDIAN_PROTOCOL` с настройками плагина. Либо задайте полный `OBSIDIAN_API_URL`.
-5. Откройте в Obsidian тот же vault, что указан в `SECOND_BRAIN_VAULT`.
+3. По желанию поставьте [Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) и включите `vault.obsidian.rest: true`.
+4. Если REST включён, совместите `OBSIDIAN_HOST`, `OBSIDIAN_PORT` и `OBSIDIAN_PROTOCOL` с плагином и скопируйте ключ в `OBSIDIAN_API_KEY`.
+5. Откройте в Obsidian тот же vault, что указан в `SECOND_BRAIN_VAULT`, если правите заметки руками.
 
-Без REST агент не пишет заметки. Для CLI без Obsidian можно выставить `OBSIDIAN_PORT=1`, но запись в живой vault так не проверяют.
+При `vault.obsidian.rest: false` агент читает и пишет `.md` напрямую. Поиск идёт через `vault_rag` и `vault_grep`. Скилы `obsidian-markdown` остаются: они задают формат заметок.
 
 Первый прогон на копии vault безопаснее, чем на единственном экземпляре.
 
