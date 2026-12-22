@@ -429,9 +429,9 @@ def _maintain_quarantine_body(
     apply: bool = False,
     limit: int = 40,
 ) -> dict[str, Any]:
-    """Move schema-broken Wiki pages into Wiki/_machine/quarantine/ (with revision copy)."""
     qdir = vault / "Wiki" / "_machine" / "quarantine"
-    qdir.mkdir(parents=True, exist_ok=True)
+    if apply:
+        qdir.mkdir(parents=True, exist_ok=True)
     if action == "list":
         files = sorted(p.relative_to(vault).as_posix() for p in qdir.rglob("*.md") if p.is_file())
         return {"ok": True, "action": "list", "count": len(files), "paths": files[:limit]}

@@ -106,7 +106,7 @@ Return the answer with explicit vault note paths in backticks."""
             agent_name="handbook",
             include_tools=include,
             session_id=sid,
-            enable_history=bool(sid),
+            enable_history=True if sid else None,
             on_step=on_step,
         )
         answer = str(result.get("answer") or result.get("error") or "")

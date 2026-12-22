@@ -72,6 +72,7 @@ def _run_graph_lint_unlocked(
     *,
     max_report: int = 80,
     enqueue: bool = False,
+    persist: bool = True,
 ) -> dict[str, Any]:
     files = _iter_md(vault)
     incoming: dict[str, int] = {p.relative_to(vault).as_posix(): 0 for p in files}
@@ -104,45 +105,46 @@ def _run_graph_lint_unlocked(
         "broken_count": len(broken),
         "updated_at": now_utc(),
     }
-    path = state_path(vault)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    md_path = vault / "Wiki" / "_machine" / "graph-lint-last.md"
-    lines = [
-        f"# Graph lint {now_utc()}",
-        "",
-        f"scanned={report['scanned']} orphans={report['orphan_count']} "
-        f"stubs={report['stub_count']} broken={report['broken_count']}",
-        "",
-        "## Orphans (sample)",
-    ]
-    for o in report["orphans"][:30]:
-        lines.append(f"- `{o}`")
-    lines.append("\n## Stubs (sample)")
-    for s in report["stubs"][:30]:
-        lines.append(f"- `{s}`")
-    lines.append("\n## Broken (sample)")
-    for b in report["broken"][:30]:
-        lines.append(f"- `{b['from']}` → `{b['link']}`")
-    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if persist:
+        path = state_path(vault)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        md_path = vault / "Wiki" / "_machine" / "graph-lint-last.md"
+        lines = [
+            f"# Graph lint {now_utc()}",
+            "",
+            f"scanned={report['scanned']} orphans={report['orphan_count']} "
+            f"stubs={report['stub_count']} broken={report['broken_count']}",
+            "",
+            "## Orphans (sample)",
+        ]
+        for o in report["orphans"][:30]:
+            lines.append(f"- `{o}`")
+        lines.append("\n## Stubs (sample)")
+        for s in report["stubs"][:30]:
+            lines.append(f"- `{s}`")
+        lines.append("\n## Broken (sample)")
+        for b in report["broken"][:30]:
+            lines.append(f"- `{b['from']}` → `{b['link']}`")
+        md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    if enqueue:
-        qpath = vault / "Promotion" / "_queue.md"
-        if qpath.exists():
-            chunk = (
-                f"\n## {now_utc()[:10]} — graph-lint\n"
-                f"- orphans: {report['orphan_count']}\n"
-                f"- stubs: {report['stub_count']}\n"
-                f"- broken: {report['broken_count']}\n"
-                f"- report: `Wiki/_machine/graph-lint-last.md`\n"
-                f"- status: queued\n"
-            )
-            body = qpath.read_text(encoding="utf-8", errors="replace")
-            if "## Open" in body:
-                body = body.replace("## Open\n", "## Open\n" + chunk + "\n", 1)
-            else:
-                body += chunk
-            qpath.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")
+        if enqueue:
+            qpath = vault / "Promotion" / "_queue.md"
+            if qpath.exists():
+                chunk = (
+                    f"\n## {now_utc()[:10]} — graph-lint\n"
+                    f"- orphans: {report['orphan_count']}\n"
+                    f"- stubs: {report['stub_count']}\n"
+                    f"- broken: {report['broken_count']}\n"
+                    f"- report: `Wiki/_machine/graph-lint-last.md`\n"
+                    f"- status: queued\n"
+                )
+                body = qpath.read_text(encoding="utf-8", errors="replace")
+                if "## Open" in body:
+                    body = body.replace("## Open\n", "## Open\n" + chunk + "\n", 1)
+                else:
+                    body += chunk
+                qpath.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")
 
     logging.info(
         "graph-lint scanned=%s orphans=%s stubs=%s broken=%s",

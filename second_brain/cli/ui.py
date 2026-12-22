@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import os
-import re
 import sys
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Iterator
 
-from rich.console import Console, RenderableType
+from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
@@ -15,7 +14,6 @@ from rich.text import Text
 if TYPE_CHECKING:
     from ..pipelines.maintainer import MaintainPlan
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _BANNER_LINES = (
     " ____  ____  ",
     "/ ___|| __ ) ",
@@ -120,12 +118,3 @@ class Ui:
             sys.stderr.write(f"error: {msg}\n")
         else:
             self.console.print(Text(f"error: {msg}", style="bold red"))
-
-    def markdown_block(self, text: str) -> RenderableType | str:
-        if self.plain:
-            return text
-        return Markdown(text)
-
-
-def strip_ansi(text: str) -> str:
-    return _ANSI_RE.sub("", text)

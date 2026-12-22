@@ -281,7 +281,7 @@ COMMANDS: tuple[str, ...] = (
 )
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Second-brain LangGraph/Obsidian control")
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--vault-root", default=str(config.vault_root()))
@@ -426,7 +426,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="orchestrate-hybrid: max planner iterations (0 = env HYBRID_MAX_CYCLES)",
     )
-    return parser.parse_args(argv)
+    return parser
+
+
+def value_flags() -> frozenset[str]:
+    return frozenset(
+        opt
+        for action in build_parser()._actions
+        if action.option_strings and action.nargs != 0
+        for opt in action.option_strings
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return build_parser().parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:

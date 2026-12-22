@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import os
+import shlex
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -217,13 +218,19 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
             if cmd == "status":
                 from ..harness import health_status
 
-                Console().print_json(data=health_status())
+                try:
+                    Console().print_json(data=health_status())
+                except Exception as exc:  # noqa: BLE001
+                    ui.error(str(exc))
                 continue
             if cmd == "rag":
                 if not arg:
                     continue
-                hits = rag_search(vault, arg, k=5)
-                table_console = Console()
+                try:
+                    hits = rag_search(vault, arg, k=5)
+                except Exception as exc:  # noqa: BLE001
+                    ui.error(str(exc))
+                    continue
                 from rich.table import Table
 
                 t = Table(title=f"RAG: {arg[:60]}")
@@ -231,7 +238,7 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
                 t.add_column("Score")
                 for h in hits:
                     t.add_row(str(h.get("path") or ""), f"{float(h.get('score') or 0):.3f}")
-                table_console.print(t)
+                Console().print(t)
                 continue
             if cmd == "model":
                 if arg:
@@ -245,16 +252,28 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
             ui.console.print(f"unknown slash command /{cmd}")
             continue
 
-        first = line.split(None, 1)[0]
+        try:
+            tokens = shlex.split(line)
+        except ValueError as exc:
+            ui.error(str(exc))
+            continue
+        first = tokens[0]
         if first in ctl_set:
-            return _dispatch_ctl(line.split())
-        if first in AGENT_COMMANDS and first not in ("help", "version"):
+            _dispatch_ctl(tokens)
             continue
-        rc = cmd_ask(ui, line, model=model, session_id=session_id)
-        if rc == 130:
+        if first in ("ask", "maintain"):
+            arg = line.split(None, 1)[1].strip() if len(tokens) > 1 else ""
+            if arg and first == "ask":
+                cmd_ask(ui, arg, model=model, session_id=session_id)
+            elif arg:
+                cmd_maintain(ui, arg, model=model)
+            else:
+                ui.error(f"{first} requires text")
             continue
-        if rc != 0:
-            return rc
+        if first == "help":
+            _print_help(ui, ctl_commands)
+            continue
+        cmd_ask(ui, line, model=model, session_id=session_id)
 
 
 def _dispatch_ctl(argv: list[str]) -> int:
@@ -262,11 +281,16 @@ def _dispatch_ctl(argv: list[str]) -> int:
     return int(mod.main(argv))
 
 
+def _ctl_value_flags() -> frozenset[str]:
+    return frozenset(_load_ctl_module().value_flags()) | {"--model", "--continue"}
+
+
 def _first_command_token(argv: list[str]) -> str | None:
+    value_flags = _ctl_value_flags()
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok in ("--model", "--continue") and i + 1 < len(argv):
+        if tok in value_flags and i + 1 < len(argv):
             i += 2
             continue
         if tok.startswith("-"):
@@ -314,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
 
     opts, rest = _parse_agent_argv(raw)
     if opts.print_mode:
+        if rest and rest[0] == "ask":
+            rest = rest[1:]
         if not rest:
             ui.error("--print requires a question")
             return 2

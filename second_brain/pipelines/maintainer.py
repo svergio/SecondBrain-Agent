@@ -9,6 +9,7 @@ from typing import Any
 from langchain_core.tools import tool
 
 from .. import config
+from ..gpu_lock import acquire_gpu
 from ..harness import health_status, run_agent_loop
 from ..vault_rag import rebuild_vec_index, reindex, status as rag_status
 from .curate_repair import run_curate_repair
@@ -85,7 +86,7 @@ def _run_curate_repair_report(vault: Path, params: dict[str, Any], apply: bool) 
 
 def _run_graph_lint(vault: Path, params: dict[str, Any], apply: bool) -> dict[str, Any]:
     _ = apply, params
-    return _run_graph_lint_unlocked(vault, enqueue=False)
+    return _run_graph_lint_unlocked(vault, enqueue=False, persist=False)
 
 
 def _run_quarantine_list(vault: Path, params: dict[str, Any], apply: bool) -> dict[str, Any]:
@@ -196,8 +197,7 @@ ACTIONS: dict[str, ActionSpec] = {
 
 
 class _PlanCollector:
-    def __init__(self, vault: Path, actions: list[PlannedAction]) -> None:
-        self._vault = vault
+    def __init__(self, actions: list[PlannedAction]) -> None:
         self._actions = actions
 
     def add(self, name: str, params: dict[str, Any], preview: dict[str, Any]) -> None:
@@ -345,7 +345,7 @@ def run_maintainer(
         raise ValueError("maintain requires a request phrase")
 
     planned: list[PlannedAction] = []
-    collector = _PlanCollector(vault, planned)
+    collector = _PlanCollector(planned)
     extra = build_maintainer_extra_tools(vault, collector)
     include = set(
         config.pipeline_tools(
@@ -369,18 +369,22 @@ def run_maintainer(
 
 Inspect the vault, then propose minimal fix actions using maintainer_* tools. Write tools only plan changes."""
     step_budget = max(int(max_steps or 12), config.pipeline_max_steps("maintainer", default=12))
-    result = run_agent_loop(
-        task,
-        model=chosen,
-        max_steps=step_budget,
-        max_tokens=2000,
-        system_prompt=system,
-        agent_name="maintainer",
-        include_tools=include,
-        extra_tools=extra,
-        on_step=on_step,
-        enable_history=False,
-    )
+    lock = acquire_gpu(vault, "maintainer")
+    try:
+        result = run_agent_loop(
+            task,
+            model=chosen,
+            max_steps=step_budget,
+            max_tokens=2000,
+            system_prompt=system,
+            agent_name="maintainer",
+            include_tools=include,
+            extra_tools=extra,
+            on_step=on_step,
+            enable_history=False,
+        )
+    finally:
+        lock.release()
     answer = str(result.get("answer") or result.get("error") or "")
     return MaintainPlan(request=request, answer=answer, actions=list(planned))
 

@@ -137,7 +137,7 @@ def test_write_tools_no_apply_in_schema() -> None:
     from second_brain.pipelines.maintainer import build_maintainer_extra_tools, _PlanCollector
 
     vault = Path("/tmp/unused-vault")
-    collector = _PlanCollector(vault, [])
+    collector = _PlanCollector([])
     tools = build_maintainer_extra_tools(vault, collector)
     write_names = {
         "maintainer_restore",
@@ -160,6 +160,10 @@ def test_sb_dispatches_ctl(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) 
 
     class _FakeCtl:
         COMMANDS = ("maintain-revisions",)
+
+        @staticmethod
+        def value_flags() -> frozenset[str]:
+            return frozenset({"--limit", "--vault-root"})
 
         @staticmethod
         def main(argv: list[str] | None = None) -> int:
@@ -227,3 +231,108 @@ def test_agent_models_split(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.maintainer_model() == "work-model"
     monkeypatch.setenv("LOCAL_HANDBOOK_MODEL", "override")
     assert config.handbook_model() == "override"
+
+
+class _FakeCtlBase:
+    COMMANDS = ("query", "status")
+    calls: list[list[str]] = []
+
+    @staticmethod
+    def value_flags() -> frozenset[str]:
+        return frozenset({"--vault-root", "--q"})
+
+    @classmethod
+    def main(cls, argv: list[str] | None = None) -> int:
+        cls.calls.append(list(argv or []))
+        return 0
+
+
+def test_ctl_value_flag_before_command_reaches_ctl(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Ctl(_FakeCtlBase):
+        calls: list[list[str]] = []
+
+    monkeypatch.setattr("second_brain.cli.app._load_ctl_module", lambda: _Ctl)
+    from second_brain.cli import main
+
+    assert main(["--vault-root", str(isolated_env), "query", "--q", "x"]) == 0
+    assert _Ctl.calls and _Ctl.calls[0][2] == "query"
+
+
+def test_print_mode_drops_ask_word(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Ctl(_FakeCtlBase):
+        calls: list[list[str]] = []
+
+    asked: list[str] = []
+    monkeypatch.setattr("second_brain.cli.app._load_ctl_module", lambda: _Ctl)
+    monkeypatch.setattr("second_brain.cli.app.cmd_ask", lambda ui, q, **kw: asked.append(q) or 0)
+    from second_brain.cli import main
+
+    assert main(["--print", "ask", "why"]) == 0
+    assert main(["ask", "--print", "why"]) == 0
+    assert asked == ["why", "why"]
+
+
+def test_chat_survives_ctl_and_failed_ask(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Ctl(_FakeCtlBase):
+        calls: list[list[str]] = []
+
+    lines = iter(["status --x 'a b'", "plain question", "ask direct", "/quit"])
+    asked: list[str] = []
+
+    class _Session:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            pass
+
+        def prompt(self, *_a: Any, **_k: Any) -> str:
+            return next(lines)
+
+    def fake_ask(ui: Any, q: str, **kw: Any) -> int:
+        asked.append(q)
+        return 2
+
+    monkeypatch.setattr("second_brain.cli.app._load_ctl_module", lambda: _Ctl)
+    monkeypatch.setattr("second_brain.cli.app.PromptSession", _Session)
+    monkeypatch.setattr("second_brain.cli.app.cmd_ask", fake_ask)
+    from second_brain.cli.app import Ui, _run_interactive_chat
+
+    assert _run_interactive_chat(Ui(), _Ctl.COMMANDS) == 0
+    assert _Ctl.calls == [["status", "--x", "a b"]]
+    assert asked == ["plain question", "direct"]
+
+
+def test_maintainer_inspect_does_not_write(isolated_env: Path) -> None:
+    from second_brain.pipelines.graph_lint import _run_graph_lint_unlocked
+    from second_brain.pipelines.maintain import _maintain_quarantine_body
+
+    _vault_layout(isolated_env, "Wiki/Technologies/A.md", "# A\n")
+    _run_graph_lint_unlocked(isolated_env, persist=False)
+    _maintain_quarantine_body(isolated_env, action="list", apply=False)
+    assert not (isolated_env / "Wiki" / "_machine").exists()
+
+
+def test_maintainer_run_takes_and_releases_lock(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from second_brain.pipelines import maintainer as mod
+
+    events: list[str] = []
+
+    class _Lock:
+        def release(self) -> None:
+            events.append("release")
+
+    monkeypatch.setattr(mod, "acquire_gpu", lambda v, name, **k: events.append(f"acquire:{name}") or _Lock())
+    monkeypatch.setattr(mod, "run_agent_loop", lambda *a, **k: events.append("loop") or {"answer": "ok"})
+    plan = mod.run_maintainer(isolated_env, "check")
+    assert plan.answer == "ok"
+    assert events == ["acquire:maintainer", "loop", "release"]
+
+
+def test_handbook_history_default_unchanged(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from second_brain.pipelines import query as query_mod
+
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(query_mod, "run_agent_loop", lambda *a, **k: seen.update(k) or {"ok": True, "answer": "x"})
+    monkeypatch.setattr(query_mod, "acquire_gpu", lambda *_a, **_k: _DummyLock())
+    query_mod.run_query(isolated_env, "q")
+    assert seen["enable_history"] is None
+    query_mod.run_query(isolated_env, "q", session_id="s1")
+    assert seen["enable_history"] is True
