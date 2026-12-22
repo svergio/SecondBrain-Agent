@@ -27,6 +27,7 @@ from .wiki import run_wiki_extract, run_wiki_write
 from .wiki_audit import run_wiki_audit
 from .wiki_link import run_wiki_link
 from .wiki_search import run_wiki_search
+from ..source_kind import remaining_reference_count
 
 
 def _raw_drain_with_force(vault: Path) -> dict[str, Any]:
@@ -80,6 +81,7 @@ def status_snapshot(vault: Path) -> dict[str, Any]:
         "wiki_stats": wiki.get("stats"),
         "promote_queued": count_promote_queued(vault),
         "raw_remaining_flat": len(drain_preview.get("remaining_flat") or []),
+        "raw_remaining_refs": remaining_reference_count(vault),
         "raw_drain_eligible": int(drain_preview.get("deleted_count") or 0),
         "raw_acceptance": drain_preview.get("acceptance") or {},
     }

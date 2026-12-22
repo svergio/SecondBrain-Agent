@@ -4,7 +4,7 @@
 
 - ОС: macOS, Linux или Windows (WSL удобен для Docker/SearXNG)
 - Python **3.11+**
-- Obsidian с открытым vault (для живой синхронизации через Local REST API)
+- Obsidian не обязателен: vault — обычная папка с `.md`. Local REST API нужен только если включён `vault.obsidian.rest: true`
 - OpenAI-совместимый LLM-endpoint (локальный или облачный)
 
 ## Python-пакеты
@@ -39,15 +39,18 @@ cp config/second_brain.example.yaml config/second_brain.yaml
 
 В `.env` — URL провайдера, ключи, путь к vault. В YAML — id моделей и тулы. Пошагово: [user-setup.md](user-setup.md). Список ключей: [configuration.md](configuration.md).
 
-## Obsidian Local REST API
+## Obsidian Local REST API (опционально)
 
-1. В Obsidian: Community plugins → установите **Local REST API** ([репозиторий](https://github.com/coddingtonbear/obsidian-local-rest-api)).
-2. Включите плагин; выберите HTTPS (по умолчанию порт `27124`) или HTTP.
-3. Скопируйте API-ключ из настроек плагина в `OBSIDIAN_API_KEY` в `.env`.
-4. Укажите `OBSIDIAN_HOST` / `OBSIDIAN_PORT` / `OBSIDIAN_PROTOCOL` (или полный `OBSIDIAN_API_URL`).
-5. Откройте vault, путь которого совпадает с `SECOND_BRAIN_VAULT`.
+REST можно выключить. При `vault.obsidian.rest: false` second_brain читает и пишет файлы vault напрямую.
 
-Агенты пишут тела заметок через REST, когда это возможно; machine JSON и локи — на ФС под `_machine`.
+1. В YAML поставьте `vault.obsidian.rest: true`.
+2. В Obsidian: Community plugins → установите **Local REST API** ([репозиторий](https://github.com/coddingtonbear/obsidian-local-rest-api)).
+3. Включите плагин; выберите HTTPS (по умолчанию порт `27124`) или HTTP.
+4. Скопируйте API-ключ из настроек плагина в `OBSIDIAN_API_KEY` в `.env`.
+5. Укажите `OBSIDIAN_HOST` / `OBSIDIAN_PORT` / `OBSIDIAN_PROTOCOL` (или полный `OBSIDIAN_API_URL`).
+6. Откройте vault, путь которого совпадает с `SECOND_BRAIN_VAULT`.
+
+При `rest: false` или `OBSIDIAN_REST=0` агенты пишут тела заметок на ФС. Machine JSON и локи всегда на ФС под `_machine`.
 
 ## SearXNG (опционально)
 

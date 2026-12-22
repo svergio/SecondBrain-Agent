@@ -225,6 +225,22 @@ def build_planner_context(vault: Path, *, metrics: dict | None = None) -> str:
                 "\n".join(raw_lines),
                 budget,
             )
+        try:
+            from ..source_kind import iter_reference_files
+
+            refs = iter_reference_files(vault)[:40]
+        except Exception:  # noqa: BLE001
+            refs = []
+        if refs and budget > 500:
+            ref_lines = [
+                f"- `{p.relative_to(vault).as_posix()}` ({p.stat().st_size} bytes)" for p in refs
+            ]
+            budget = _append_section(
+                parts,
+                "Raw docs and books (for curate-raw, then Library)",
+                "\n".join(ref_lines),
+                budget,
+            )
 
     text = "".join(parts)
     max_chars = _env_int("HYBRID_PLANNER_CTX_CHARS", 96_000)
@@ -244,6 +260,7 @@ def slim_metrics(snapshot: dict) -> dict:
         "wiki_stats",
         "promote_queued",
         "raw_remaining_flat",
+        "raw_remaining_refs",
         "distill_backlog",
         "root_bots",
         "busy",

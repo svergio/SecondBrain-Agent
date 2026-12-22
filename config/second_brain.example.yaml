@@ -132,6 +132,8 @@ pipelines:
       - calendar_now
       - todowrite
       - todoread
+      - memory
+      - session_search
   curate_research:
     # Inkling (tools model) walks the vault and returns a compact FINDINGS digest.
     # Qwen decide never sees tool JSON: it gets FINDINGS only and answers with the plan JSON.
@@ -312,6 +314,8 @@ pipelines:
       - plan_read_
       - python_calc
       - set_reasoning
+      - memory
+      - session_search
 
 vault:
   rag:
@@ -320,6 +324,9 @@ vault:
     faiss_nlist: 0
     faiss_nprobe: 0
     faiss_min_vectors: 512
+  obsidian:
+    # false: read/write vault files directly. true: try Local REST API, then fall back to files.
+    rest: true
   # Thematic vault sections (PARA Areas/Resources). Key name "families" is legacy / frontmatter id.
   families:
     - Ideas

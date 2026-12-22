@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.1.0 — 2026-12-22
+
+Memory, card identity and vault I/O after the 1.0.0 overnight soak. Live hybrid on Библиотека for more than an hour with `vault.obsidian.rest: false`: 19 cards, 0 model failures, audit `ok`.
+
+### Added
+
+- Resolve each curated card to `ADD` / `UPDATE` / `NOOP` before writing. An existing card is updated in place; a source already covered by that card is a NOOP and its Raw file is removed after a revision snapshot.
+- Content retention on UPDATE: restated lines are dropped, lost facts fail the write, cards longer than 16 000 characters are edited through an outline.
+- Persistent `MEMORY.md` / `USER.md` and a `memory` tool for the planner and `curate_decide`. Agent sessions are archived in SQLite FTS and searchable with `session_search`.
+- `dedup-cards` dry-run report and reviewed apply.
+- `scan_docs` / long-read fold for documents that do not fit in one context window.
+- Docs and books under `Raw/docs/` and `Raw/books/` are reference sources: they move to `Library/` after a successful write and are never deleted as chat noise.
+- `vault.obsidian.rest` and env `OBSIDIAN_REST`. `false` reads and writes vault files directly. Example YAML keeps `rest: true` for people who want the Local REST plugin.
+
+### Fixed
+
+- Repeated `vault_rag` lookups no longer burn curate-write steps. The index stays in sync with the vault and matches Russian word forms.
+- Secret-review sources are skipped so they stop re-merging into duplicate cards. URLs are ignored by the base64 key heuristic.
+- Orphaned broker jobs from a killed run are dropped on the next start. Empty VRAM swaps are skipped.
+- Per-agent thinking can be turned off, so `curate-write` skips hidden reasoning.
+- EXISTING_NOTE tails the writer never saw are salvaged. Dedup apply keeps failed merges for retry.
+
+### Upgrade
+
+1. Copy `vault.obsidian.rest` from `config/second_brain.example.yaml`. Set `false` to skip Local REST API.
+2. `OBSIDIAN_API_KEY` is required only when REST stays enabled.
+
 ## 1.0.0 — 2026-12-19
 
 First stable release. Closes the findings of the 2026-12-18 overnight hybrid run audit: 89 scaffold-only notes and 12 agent status reports were saved as finished notes and their Raw sources were deleted; research digests came back empty; decide and write calls hung on stalled upstream slots; SIGTERM took minutes.

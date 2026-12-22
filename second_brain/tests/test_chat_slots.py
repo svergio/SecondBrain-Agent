@@ -169,9 +169,8 @@ def test_unified_kv_budget_throttles_large_max_tokens(monkeypatch) -> None:
     assert _measure_peak(exceeds_kv, slots=3, max_chars=200_000, max_kv=100_000, monkeypatch=monkeypatch) == 1
 
 
-def test_available_context_tokens_subtracts_other_slots_kv(monkeypatch) -> None:
+def test_available_context_tokens_keeps_per_slot_limit(monkeypatch) -> None:
     from second_brain import chat_slots as cs
-    from second_brain.context_compress import compute_dynamic_output_limit
 
     monkeypatch.setenv("SECOND_BRAIN_CHAT_SLOT_MAX_CHARS", "200000")
     monkeypatch.setenv("SECOND_BRAIN_CHAT_SLOT_KV_TOKENS", "180000")
@@ -190,13 +189,10 @@ def test_available_context_tokens_subtracts_other_slots_kv(monkeypatch) -> None:
         t.start()
         assert slot1_in.wait(timeout=2)
         with cs.chat_slot(input_chars=15_000, max_tokens=16_384):
-            avail = cs.available_context_tokens(200_000)
-            observed["avail"] = avail
-            observed["dyn"] = compute_dynamic_output_limit(65_536, input_tokens=100_000, context_limit=avail)
+            observed["avail"] = cs.available_context_tokens(68_266)
         release.set()
         t.join(timeout=2)
-        assert observed["avail"] <= 145_000
-        assert observed["dyn"] < 40_000
+        assert observed["avail"] == 68_266
     finally:
         release.set()
         cs.set_chat_slots_for_tests(None)

@@ -32,7 +32,7 @@ Rules (do NOT copy this instruction text into the document):
   - Inside sections use Obsidian Callouts for emphasis: `> [!abstract] TL;DR`, `> [!tip] Practical tip`, `> [!warning] Limits and traps`.
   - Internal links as `[[Family/Note|Text]]` or `[[Wiki/Technologies/Name|Name]]` (in tables escape pipe as `[[Note\|Alias]]`). External links only as `[Text](https://...)` from the dossier.
   - If screenshots under `Raw/скрины/` apply, embed with `![[Raw/скрины/filename.png|600]]`.
-- Never write under Важно/. Do not cite `Raw/…` as lasting content (raw is deleted after synthesis). Cite archive `Экспорты чатов/…` only when `export_cite=true` in the dossier.
+- Never write under Важно/. Do not cite `Raw/…` as lasting content. Chat sources are deleted after synthesis. Docs and books move to `Library/…`; cite the Library path. Cite archive `Экспорты чатов/…` only when `export_cite=true` in the dossier.
 - {note_language_instruction}
 - Return ONLY valid document markdown (no outer ```markdown fences around the whole reply).
 

@@ -74,7 +74,9 @@ def gc_turn_messages(messages: list[Any], *, protect_recent: int = 4) -> list[An
     seen_tool: set[str] = set()
     compact_idx: dict[int, str] = {}
 
-    for idx in range(len(messages) - 1, -1, -1):
+    # Forward scan keeps the first copy: rewriting an early message would invalidate the
+    # provider's KV prefix cache for everything after it.
+    for idx in range(len(messages)):
         m = messages[idx]
         if not isinstance(m, ToolMessage):
             continue
@@ -581,6 +583,12 @@ class HeadroomCompressMiddleware(AgentMiddleware):
         msg_chars = sum(len(str(getattr(m, "content", "") or "")) for m in msgs)
         update_current_slot(input_chars=msg_chars, max_tokens=req_max)
         eff_limit = min(self.model_limit, available_context_tokens(self.model_limit))
+        try:
+            from .long_read import fold_tool_messages
+
+            msgs = fold_tool_messages(msgs, model_limit=eff_limit, protect_recent=self.protect_recent)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[fold] skipped: %s", exc)
         if not self.enabled or len(msgs) < self.min_messages:
             if msgs is not request.messages:
                 return handler(request.override(messages=msgs))

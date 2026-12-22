@@ -211,3 +211,25 @@ def test_research_timeouts_cover_3wide_inkling_prefill(monkeypatch: pytest.Monke
     assert call > 300
     assert shard > call
     assert final > 180
+
+
+def test_vault_rag_drops_hits_already_seen_in_this_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from second_brain import tools, vault_rag
+    from second_brain.mainw_forensics import clear_call_context
+
+    clear_call_context()
+    results = {
+        "first": [{"path": "A.md", "heading": "x"}, {"path": "B.md", "heading": ""}],
+        "rephrased": [{"path": "A.md", "heading": "x"}, {"path": "C.md", "heading": ""}],
+        "again": [{"path": "B.md", "heading": ""}, {"path": "C.md", "heading": ""}],
+    }
+    monkeypatch.setattr(vault_rag, "search", lambda vault, query, k=8: results[query])
+    monkeypatch.setattr(vault_rag, "format_hits", lambda hits: ",".join(h["path"] for h in hits))
+    monkeypatch.setattr(tools.config, "vault_root", lambda: tmp_path)
+    seen: set[str] = set()
+    assert tools.tool_vault_rag("first", seen_hits=seen) == "A.md,B.md"
+    second = tools.tool_vault_rag("rephrased", seen_hits=seen)
+    assert second.startswith("C.md")
+    assert "1 more hits omitted" in second
+    assert tools.tool_vault_rag("again", seen_hits=seen).startswith("(vault_rag: no new notes")
+    assert tools.tool_vault_rag("first") == "A.md,B.md"

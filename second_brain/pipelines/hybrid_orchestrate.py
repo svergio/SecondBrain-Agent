@@ -108,6 +108,8 @@ PLANNER_AGENT_TOOLS = frozenset(
         "plan_read_",
         "python_calc",
         "set_reasoning",
+        "memory",
+        "session_search",
     }
 )
 
@@ -390,6 +392,7 @@ def _snapshot_has_work(snapshot: dict[str, Any]) -> bool:
     root_bots = int(snapshot.get("root_bots") or 0)
     promote_q = int(snapshot.get("promote_queued") or 0)
     raw_flat = int(snapshot.get("raw_remaining_flat") or 0)
+    raw_refs = int(snapshot.get("raw_remaining_refs") or 0)
     raw_stats = snapshot.get("raw_stats") or {}
     raw_review = int(raw_stats.get("review") or 0)
     return (
@@ -399,6 +402,7 @@ def _snapshot_has_work(snapshot: dict[str, Any]) -> bool:
         or root_bots > 0
         or promote_q > 0
         or raw_flat > 0
+        or raw_refs > 0
         or raw_review > 0
     )
 
@@ -548,6 +552,25 @@ def _planner_agent_steps() -> int:
     return max(0, min(24, config.pipeline_max_steps("hybrid_planner", default=10)))
 
 
+def _sync_vault_rag(vault: Path) -> None:
+    from .. import vault_rag
+
+    t0 = time.monotonic()
+    try:
+        st = vault_rag.reindex(vault)
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("[hybrid] vault-rag sync failed: %s", exc)
+        return
+    logging.info(
+        "[hybrid] vault-rag sync %.1fs indexed=%s dropped=%s skipped=%s failed=%s",
+        time.monotonic() - t0,
+        st.get("indexed"),
+        st.get("dropped"),
+        st.get("skipped"),
+        st.get("failed"),
+    )
+
+
 def _wait_before_plan(vault: Path) -> None:
     timeout = float(config.env("HYBRID_SWAP_WAIT_SEC", "3600") or "3600")
     poll = float(config.env("HYBRID_SWAP_POLL_SEC", "5") or "5")
@@ -602,6 +625,7 @@ def fallback_plan(
     searx_ok = snapshot.get("searx") == "ok"
     raw_stats = snapshot.get("raw_stats") or {}
     raw_flat = int(snapshot.get("raw_remaining_flat") or 0)
+    raw_refs = int(snapshot.get("raw_remaining_refs") or 0)
     raw_review = int(raw_stats.get("review") or 0)
     failed = int(raw_stats.get("failed") or 0)
     skip = {str(c).strip() for c in (exclude_commands or ()) if str(c).strip()}
@@ -614,7 +638,7 @@ def fallback_plan(
         plan = HybridPlan("run", cmd, reason, files, items, "fallback")
         candidates.append(_clamp_plan_batches(plan) if clamp else plan)
 
-    if root_bots > 0 or raw_flat > 0 or raw_review > 0:
+    if root_bots > 0 or raw_flat > 0 or raw_refs > 0 or raw_review > 0:
         _add("curate-raw", "curate_and_group_raw", files=max(cap_f, 15), items=cap_i)
     if backlog > 0:
         _add("chat-distill", "distill_backlog", files=cap_f, items=cap_i)
@@ -721,8 +745,9 @@ def _apply_circuit_breaker(
     if no_progress_curate_streak < 2 and flat_raw_unchanged_streak < 3:
         return plan
     raw_flat = int(snapshot.get("raw_remaining_flat") or 0)
+    raw_refs = int(snapshot.get("raw_remaining_refs") or 0)
     root_bots = int(snapshot.get("root_bots") or 0)
-    if raw_flat > 0 or root_bots > 0:
+    if raw_flat > 0 or raw_refs > 0 or root_bots > 0:
         logging.warning(
             "[hybrid] circuit-breaker suppressed — Raw still present "
             "(flat=%d root_bots=%d no_progress=%d flat_unchanged=%d); staying on curate-raw",
@@ -1183,6 +1208,8 @@ def run_hybrid_orchestrate(
     configure_forensics(vault, run_id=run_id)
     set_call_context(phase="hybrid", command="orchestrate-hybrid")
     broker = ModelBroker(vault, swap_cooldown_sec=20.0)
+    # A killed run leaves queued jobs on disk that would block every rotate in this one.
+    broker.drop_orphaned_jobs()
     install_stop_handlers()
     no_progress_curate_streak = 0
     flat_raw_unchanged_streak = 0
@@ -1533,6 +1560,7 @@ def run_hybrid_orchestrate(
             broker.gc_shared_context()
         except Exception:  # noqa: BLE001
             broker.gc_queues()
+        _sync_vault_rag(vault)
         time.sleep(max(3, sleep_seconds))
 
     return {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import ssl
@@ -57,6 +58,8 @@ def obsidian_request(
     headers: dict[str, str] | None = None,
     extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, str]:
+    if not config.obsidian_rest_enabled():
+        raise RuntimeError("Obsidian REST disabled")
     key = config.obsidian_api_key()
     if not key:
         raise RuntimeError("OBSIDIAN_API_KEY missing (and plugin data.json unavailable)")
@@ -294,6 +297,10 @@ def _vault_fs_path(rel: str):
 
 
 def tool_obsidian_status() -> str:
+    if not config.obsidian_rest_enabled():
+        return "http=200\n" + json.dumps(
+            {"authenticated": False, "mode": "fs", "rest": "disabled"}
+        )
     try:
         status, body = obsidian_request("GET", "/", accept="application/json", timeout=4)
         return f"http={status}\n{body[:2000]}"
@@ -400,7 +407,11 @@ def vault_rag_cycle_cache():
         _RAG_CYCLE = None
 
 
-def tool_vault_rag(query: str, k: int = 8) -> str:
+def _rag_hit_key(hit: dict[str, Any]) -> str:
+    return f"{hit.get('path') or ''}#{hit.get('heading') or ''}"
+
+
+def tool_vault_rag(query: str, k: int = 8, seen_hits: set[str] | None = None) -> str:
     """Hybrid semantic+FTS search over the curated second-brain vault index."""
     from . import vault_rag
 
@@ -414,10 +425,26 @@ def tool_vault_rag(query: str, k: int = 8) -> str:
     if cache is not None and key in cache:
         return "(repeat of an earlier vault_rag query this cycle; same hits)\n" + cache[key][:600]
     hits = vault_rag.search(config.vault_root(), query, k=k)
+    omitted = 0
+    if seen_hits is not None and hits:
+        # Rephrased queries mostly return chunks the agent already holds; resending them only
+        # grows the prompt and invites another rephrase.
+        fresh = [h for h in hits if _rag_hit_key(h) not in seen_hits]
+        if not fresh:
+            paths = sorted({str(h.get("path") or "") for h in hits})
+            return (
+                f"(vault_rag: no new notes; all {len(hits)} hits were already returned earlier in this task: "
+                f"{', '.join(paths[:8])}. Stop searching and work with what you have.)"
+            )
+        omitted = len(hits) - len(fresh)
+        seen_hits.update(_rag_hit_key(h) for h in fresh)
+        hits = fresh
     if phase.startswith("curate-research"):
         out = vault_rag.format_hits_compact(hits)
     else:
         out = vault_rag.format_hits(hits)
+    if omitted:
+        out += f"\n\n({omitted} more hits omitted: already returned earlier in this task)"
     if cache is not None:
         cache[key] = out
     return out
@@ -750,6 +777,19 @@ def _best_effort_vault_rag_upsert(rel: str) -> None:
         pass
 
 
+def best_effort_vault_rag_drop(rel: str) -> None:
+    try:
+        from . import vault_rag
+
+        vault_rag.drop_path(rel)
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("vault-rag drop failed for %s: %s", rel, exc)
+
+
+def _unfenced_heading_match(line: str) -> re.Match[str] | None:
+    return re.match(r"^(#{1,6})\s+(.+?)\s*$", line.rstrip("\r\n"))
+
+
 def _apply_heading_patch_fs(existing: str, operation: str, target_type: str, target: str, content: str) -> str:
     op = (operation or "append").strip().lower()
     ttype = (target_type or "heading").strip().lower()
@@ -759,27 +799,40 @@ def _apply_heading_patch_fs(existing: str, operation: str, target_type: str, tar
         lines = existing.splitlines(keepends=True)
         match_idx = -1
         match_level = 0
+        fenced = False
         for idx, line in enumerate(lines):
-            m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line.rstrip("\r\n"))
+            if line.lstrip().startswith(("```", "~~~")):
+                fenced = not fenced
+                continue
+            if fenced:
+                continue
+            m = _unfenced_heading_match(line)
             if m and m.group(2).strip().casefold() == heading_leaf.casefold():
                 match_idx = idx
                 match_level = len(m.group(1))
                 break
-        if match_idx >= 0:
-            end_idx = len(lines)
-            for idx in range(match_idx + 1, len(lines)):
-                m = re.match(r"^(#{1,6})\s+", lines[idx])
-                if m and len(m.group(1)) <= match_level:
-                    end_idx = idx
-                    break
-            patch_body = content if content.endswith("\n") else content + "\n"
-            if op == "replace":
-                new_lines = lines[: match_idx + 1] + ["\n", patch_body] + lines[end_idx:]
-            elif op == "prepend":
-                new_lines = lines[: match_idx + 1] + ["\n", patch_body] + lines[match_idx + 1 :]
-            else:
-                new_lines = lines[:end_idx] + (["\n"] if end_idx > match_idx + 1 else []) + [patch_body] + lines[end_idx:]
-            return "".join(new_lines)
+        if match_idx < 0:
+            raise ValueError(f"heading not found: {tgt}")
+        end_idx = len(lines)
+        fenced = False
+        for idx in range(match_idx + 1, len(lines)):
+            if lines[idx].lstrip().startswith(("```", "~~~")):
+                fenced = not fenced
+                continue
+            if fenced:
+                continue
+            m = re.match(r"^(#{1,6})\s+", lines[idx])
+            if m and len(m.group(1)) <= match_level:
+                end_idx = idx
+                break
+        patch_body = content if content.endswith("\n") else content + "\n"
+        if op == "replace":
+            new_lines = lines[: match_idx + 1] + ["\n", patch_body] + lines[end_idx:]
+        elif op == "prepend":
+            new_lines = lines[: match_idx + 1] + ["\n", patch_body] + lines[match_idx + 1 :]
+        else:
+            new_lines = lines[:end_idx] + (["\n"] if end_idx > match_idx + 1 else []) + [patch_body] + lines[end_idx:]
+        return "".join(new_lines)
     if op == "prepend":
         return content + ("\n" if not content.endswith("\n") else "") + existing
     if op == "replace":
@@ -855,6 +908,10 @@ def tool_vault_delete_safe(path: str) -> str:
     from .safety import _normalize_vault_rel
 
     rel = _normalize_vault_rel(path.strip().lstrip("/"))
+    from .source_kind import is_reference_rel
+
+    if is_reference_rel(rel):
+        raise PermissionError(f"vault_delete_safe: {rel} is a reference source, kept for Library")
     assert_planner_vault_delete(rel)
     assert_obsidian_writable(rel)
     _vault, local = _vault_fs_path(rel)
@@ -865,6 +922,7 @@ def tool_vault_delete_safe(path: str) -> str:
     if raw_delete_blocked(_vault, rel):
         raise PermissionError(f"vault_delete_safe: {rel} contains secrets, kept as needs_review")
     _best_effort_snapshot(rel, op="delete", command="vault_delete_safe")
+    best_effort_vault_rag_drop(rel)
     try:
         status, _body = obsidian_request(
             "DELETE",
@@ -1122,6 +1180,9 @@ def _is_ignored_machine_write(rel: str) -> bool:
     return "/_machine/" in f"/{r}/" or r.startswith("_machine/")
 
 
+READING_TOOLS = frozenset({"obsidian_get", "vault_rag", "vault_grep", "read_file", "fetch_url", "scrape_site"})
+
+
 def build_tools(
     thinking: SequentialThinkingSession,
     on_tool: Callable[[str], None] | None = None,
@@ -1139,6 +1200,7 @@ def build_tools(
     reasoning_state: dict[str, str] | None = None,
 ) -> list[Any]:
     written_vault_notes: set[str] = set()
+    rag_seen_hits: set[str] = set()
     note_read_chars = int(read_max_chars) if read_max_chars and int(read_max_chars) > 0 else 12000
     target_note_s = (target_note or "").replace("\\", "/").strip().lstrip("/")
     allowed_norm: set[str] = set()
@@ -1254,7 +1316,7 @@ def build_tools(
     @tool
     def vault_rag(query: str, k: int = 8) -> str:
         """Hybrid FTS+embedding search over curated second-brain notes (families/Wiki/distilled)."""
-        return _wrap("vault_rag", lambda **_: tool_vault_rag(query, k))()
+        return _wrap("vault_rag", lambda **_: tool_vault_rag(query, k, seen_hits=rag_seen_hits))()
 
     @tool
     def wiki_toc(query: str = "", kind: str = "", max_items: int = 60) -> str:
@@ -1380,6 +1442,57 @@ def build_tools(
         return _wrap("todowrite", lambda **_: tool_todowrite(todos_json, scope or todo_scope))()
 
     @tool
+    def memory(action: str, target: str = "memory", content: str = "", old_text: str = "") -> str:
+        """Edit persistent memory that is injected into every future run.
+
+        action: add | replace | remove. target: memory (your notes: routing rules, recurring fixes)
+        or user (stable user preferences). replace/remove pick the single entry containing old_text.
+        """
+        from . import agent_memory
+
+        return _wrap(
+            "memory",
+            lambda **_: agent_memory.apply(config.vault_root(), action, target, content, old_text),
+        )()
+
+    @tool
+    def session_search(query: str, k: int = 8) -> str:
+        """Search past agent runs (90 days): what was decided, written, or tried before. Words or code/path substrings."""
+
+        def _do(**_: Any) -> str:
+            from .session_archive import search
+
+            hits = search(query, max(1, min(int(k or 8), 20)))
+            if not hits:
+                return "No results"
+            return "\n".join(
+                f"- {h['ts'][:10]} {h['session_id']} {h['agent'] or '?'}/{h['role']}"
+                + (f" [{h['tool_name']}]" if h["tool_name"] else "")
+                + f": {h['snippet']}"
+                for h in hits
+            )
+
+        return _wrap("session_search", _do)()
+
+    @tool
+    def recall(handle: str, offset: int = 0) -> str:
+        """Reopen a folded tool output by its handle (from a '[folded #handle ...]' stub). Paged via offset."""
+        from .long_read import recall as _recall
+
+        return _wrap("recall", lambda **_: _recall(handle, offset))()
+
+    @tool
+    def scan_docs(question: str, sources: str, chunk_chars: int = 12000) -> str:
+        """Scan documents larger than your context: parallel readers check every chunk and return only verified quotes.
+
+        sources: comma/newline separated vault paths, vault globs (e.g. 'Homelab/*.md') or http(s) URLs.
+        Ask one focused question per call; follow up with a sharper question based on what came back.
+        """
+        from .long_read import scan_docs as _scan
+
+        return _wrap("scan_docs", lambda **_: _scan(question, sources, chunk_chars, parent_model=parent_model))()
+
+    @tool
     def plan_read_() -> str:
         """Read the hybrid orchestrator checkbox checklist ([ ]/[~]/[x]/[!])."""
         return _wrap("plan_read_", lambda **_: tool_plan_read_())()
@@ -1455,6 +1568,10 @@ def build_tools(
         load_skill,
         todoread,
         todowrite,
+        memory,
+        session_search,
+        recall,
+        scan_docs,
         plan_read_,
         plan_write_,
         plan_update_,
@@ -1543,6 +1660,10 @@ def build_tools(
         tools.append(delegate_to_inkling)
         tools.append(vault_deep_search)
     if include is not None:
+        # Folding can stub any tool output, so every tool-using agent must be able to reopen it.
+        include = set(include) | ({"recall"} if include else set())
+        if include & READING_TOOLS:
+            include.add("scan_docs")
         tools = [t for t in tools if getattr(t, "name", None) in include]
     if extra_tools:
         tools.extend(extra_tools)

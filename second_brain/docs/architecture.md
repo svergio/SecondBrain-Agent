@@ -40,7 +40,7 @@ Telegram принадлежит внешнему оркестратору (Clend
 2. **Харнес** — `second_brain.harness.run_agent_loop`: LangGraph-агент, middleware (ToolBudget / Headroom / doom-loop), сессии, continuation. Детали: [harness.md](harness.md).
 3. **ModelBroker** — работает с model id (роли `decision` / `tools` резолвятся в `config.py`); сериализует фазы по моделям и ротирует веса, когда id различаются. Подробнее: [model-broker.md](model-broker.md).
 4. **Пайплайны** — curation, wiki, thought, VLM, incoming convert, hybrid-планировщик, promote/graph/hubs.
-5. **Vault I/O** — Obsidian Local REST для заметок; файловая система для `Raw/_machine` и `Wiki/_machine`.
+5. **Vault I/O** — файлы vault напрямую; Obsidian Local REST только при `vault.obsidian.rest: true`. `Raw/_machine` и `Wiki/_machine` всегда на файловой системе.
 6. **Поиск** — `vault_rag`: FTS5 + эмбеддинги (default brute-force cosine; опционально FAISS IVF с центроидами **e-means**).
 7. **Provider health** — при outage hybrid: burst-ретраи → dormant с редкими ping; классификация `internet_down` vs `models_unreachable` через 5 публичных хостов.
 

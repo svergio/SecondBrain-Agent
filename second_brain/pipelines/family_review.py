@@ -192,19 +192,22 @@ def _delete_family_source(vault: Path, rel: str) -> dict[str, Any]:
     path = vault / rel
     rest_ok = False
     rest_err = ""
-    try:
-        from ..tools import obsidian_request, vault_url_path
+    if config.obsidian_rest_enabled():
+        try:
+            from ..tools import obsidian_request, vault_url_path
 
-        with _with_vault_env(vault):
-            try:
-                status, _body = obsidian_request("DELETE", f"/vault/{vault_url_path(rel)}", timeout=6)
-                rest_ok = int(status) < 400
-                if not rest_ok:
-                    rest_err = f"http={status}"
-            except Exception as exc:  # noqa: BLE001
-                rest_err = f"{type(exc).__name__}: {exc}"
-    except Exception as exc:  # noqa: BLE001
-        rest_err = f"{type(exc).__name__}: {exc}"
+            with _with_vault_env(vault):
+                try:
+                    status, _body = obsidian_request("DELETE", f"/vault/{vault_url_path(rel)}", timeout=6)
+                    rest_ok = int(status) < 400
+                    if not rest_ok:
+                        rest_err = f"http={status}"
+                except Exception as exc:  # noqa: BLE001
+                    rest_err = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            rest_err = f"{type(exc).__name__}: {exc}"
+    else:
+        rest_ok = True
     fs_deleted = False
     if path.is_file():
         path.unlink(missing_ok=True)

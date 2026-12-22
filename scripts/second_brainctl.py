@@ -43,6 +43,7 @@ from second_brain.pipelines.chat_clean import run_chat_clean  # noqa: E402
 from second_brain.pipelines.chat_distill import run_chat_distill  # noqa: E402
 from second_brain.pipelines.curate_repair import run_curate_repair  # noqa: E402
 from second_brain.pipelines.curation import run_curate_raw  # noqa: E402
+from second_brain.pipelines.dedup_cards import run_dedup_cards  # noqa: E402
 from second_brain.pipelines.intake import load_state as load_raw_state  # noqa: E402
 from second_brain.pipelines.intake import run_intake  # noqa: E402
 from second_brain.pipelines.graph_lint import run_graph_lint  # noqa: E402
@@ -233,6 +234,7 @@ def main() -> int:
         choices=[
             "curate-raw",
             "curate-repair",
+            "dedup-cards",
             "intake",
             "chat-clean",
             "chat-distill",
@@ -475,6 +477,10 @@ def main() -> int:
             apply=bool(args.apply) and not bool(args.dry_run),
             revert_prefixes=list(args.revert_revisions or []),
         )
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        return 0 if stats.get("ok") else 1
+    if args.command == "dedup-cards":
+        stats = run_dedup_cards(vault, apply=bool(args.apply) and not bool(args.dry_run), writer_model=args.model or "")
         print(json.dumps(stats, ensure_ascii=False, indent=2))
         return 0 if stats.get("ok") else 1
     if args.command == "incoming-convert":

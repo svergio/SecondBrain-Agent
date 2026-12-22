@@ -38,6 +38,11 @@ def wiki_leaf(path: str) -> str:
     return Path(stem).name.lower().strip()
 
 
+def is_unlinkable_path(low: str) -> bool:
+    # Raw sources are deleted after curation and machine/Важно paths are not notes: links there dangle.
+    return low.startswith("raw/") or "/_machine/" in f"/{low}/" or low.startswith("важно/")
+
+
 def is_junk_wiki_path(path: str) -> bool:
     """True for weak/invented wiki targets (required_links + sanitize share this)."""
     stem = (path or "").replace("\\", "/").strip().lstrip("/")
@@ -46,7 +51,7 @@ def is_junk_wiki_path(path: str) -> bool:
     low = stem.lower()
     if not low:
         return True
-    if low in JUNK_WIKI_EXACT:
+    if low in JUNK_WIKI_EXACT or is_unlinkable_path(low):
         return True
     leaf = wiki_leaf(stem)
     if leaf in JUNK_WIKI_LEAVES:

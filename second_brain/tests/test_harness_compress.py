@@ -420,13 +420,13 @@ def test_gc_turn_compacts_dupes_without_deleting() -> None:
         AIMessage(content="end"),
     ]
     once = gc_turn_messages(msgs, protect_recent=2)
-    # Both ToolMessages kept (no orphan tool_call_id); older duplicate compacted
+    # Both ToolMessages kept (no orphan tool_call_id); later duplicate compacted so the prefix stays cached
     tools = [m for m in once if isinstance(m, ToolMessage)]
     assert len(tools) == 2
     assert tools[0].tool_call_id == "a"
-    assert tools[0].content == "[gc: duplicate tool output omitted]"
+    assert tools[0].content == fat
     assert tools[1].tool_call_id == "b"
-    assert tools[1].content == fat
+    assert tools[1].content == "[gc: duplicate tool output omitted]"
 
     grown = once + [
         AIMessage(content="", tool_calls=[{"id": "c", "name": "obsidian_get", "args": {}}]),
@@ -437,7 +437,7 @@ def test_gc_turn_compacts_dupes_without_deleting() -> None:
     assert ids == {"a", "b", "c"}
     kept_fat = [m for m in twice if isinstance(m, ToolMessage) and m.content == fat]
     assert kept_fat
-    assert kept_fat[0].tool_call_id == "b"
+    assert kept_fat[0].tool_call_id == "a"
 
 
 def test_gc_drop_from_head_preserves_tail_bodies() -> None:
@@ -508,6 +508,17 @@ def test_resolve_thinking_for_write_and_subagents() -> None:
         assert _resolve_thinking("unknown-agent", None) is False
         assert _resolve_thinking("curate-write", False) is False
         assert _resolve_thinking("unknown-agent", True) is True
+
+
+def test_resolve_thinking_per_agent_off_list() -> None:
+    from second_brain.harness import _resolve_thinking
+
+    env = {"SECOND_BRAIN_AGENT_THINKING": "", "SECOND_BRAIN_NO_THINKING_AGENTS": "curate-write, wiki-write"}
+    with patch.dict(os.environ, env, clear=False):
+        assert _resolve_thinking("curate-write", None) is False
+        assert _resolve_thinking("wiki-write", None) is False
+        assert _resolve_thinking("curate-decide", None) is True
+        assert _resolve_thinking("curate-write", True) is True
 
 
 def test_prior_reasoning_injected_in_tool_budget_middleware() -> None:
@@ -655,6 +666,31 @@ def test_continue_on_missing_headings_when_draft_has_title() -> None:
             model="fake",
         )
     assert "## Install" in out
+
+
+def test_continuation_that_restarts_the_document_replaces_the_draft() -> None:
+    from second_brain import harness as harness_mod
+
+    draft = AIMessage(
+        content='---\ntitle: "Tool"\n---\n# Tool\n\n## Содержание\nold\n',
+        response_metadata={"finish_reason": "stop"},
+    )
+    rewrite = '---\ntitle: "Tool"\n---\n\n# Tool\n\n## Суть\nnew\n\n## Содержание\nnew\n'
+
+    class _FakeLLM:
+        def invoke(self, _msgs):
+            return AIMessage(content=rewrite, response_metadata={"finish_reason": "stop"})
+
+    with patch.object(harness_mod, "_continuation_llm", side_effect=lambda llm, **_k: llm):
+        out, _ = harness_mod._continue_truncated_answer(
+            llm=_FakeLLM(),
+            messages=[HumanMessage(content="write"), draft],
+            max_continuations=2,
+            required_headings=["## Суть", "## Содержание"],
+            model="fake",
+        )
+    assert "old" not in out and "## Суть\nnew" in out
+    assert out.count("title:") == 1 and out.count("# Tool") == 1
 
 
 def _openai_tool_pairs_ok(messages: list[dict[str, Any]]) -> bool:

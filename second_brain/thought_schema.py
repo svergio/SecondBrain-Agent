@@ -6,9 +6,9 @@ import re
 from typing import Any
 
 from . import config
-from .obsidian_format import FRONTMATTER_RE, parse_wikilink, strip_frontmatter
+from .obsidian_format import FRONTMATTER_RE, h1_lines, parse_wikilink, strip_frontmatter
 from .thought_parse import URL_RE
-from .wiki_junk import JUNK_WIKI_EXACT, JUNK_WIKI_LEAVES, is_junk_wiki_path
+from .wiki_junk import JUNK_WIKI_EXACT, JUNK_WIKI_LEAVES, is_junk_wiki_path, is_unlinkable_path
 
 _SECTION_PLACEHOLDER = "(черновик секции — заполнить содержанием из исходного Raw.)"
 
@@ -31,6 +31,14 @@ AGENT_STATUS_MARKERS: tuple[str, ...] = (
 
 def _thought_headings(lang: str | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return config.required_thought_headings(lang)
+
+
+def _headings_for(kind: str | None, lang: str | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if kind == "reference":
+        from .source_kind import REFERENCE_H2, REFERENCE_H3
+
+        return REFERENCE_H2, REFERENCE_H3
+    return _thought_headings(lang)
 
 
 # Default ru snapshot for importers/tests.
@@ -61,7 +69,7 @@ PROMPT_LEAK_MARKERS: tuple[str, ...] = (
 
 PLACEHOLDER_H1_RE = re.compile(r"^#\s*Смысловый заголовок\s*$", re.MULTILINE | re.IGNORECASE)
 EMPTY_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*\)")
-WIKI_LINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+WIKI_LINK_RE = re.compile(r"(?<!!)\[\[([^\]]+)\]\]")
 
 # Legacy English prefixes kept as soft allowlist; prefer config.vault_families() at runtime.
 _GOOD_WIKI_PREFIXES: tuple[str, ...] = (
@@ -115,7 +123,7 @@ def _wiki_target_stem(raw: str) -> str:
 
 def _family_wiki_prefixes() -> tuple[str, ...]:
     dyn = tuple(f"{fam}/" for fam in config.vault_families() if fam)
-    return tuple(dict.fromkeys([*dyn, *_GOOD_WIKI_PREFIXES, "Wiki/"]))
+    return tuple(dict.fromkeys([*dyn, *_GOOD_WIKI_PREFIXES, "Wiki/", "Library/"]))
 
 
 def is_junk_wiki_link(raw: str) -> bool:
@@ -126,9 +134,10 @@ def is_junk_wiki_link(raw: str) -> bool:
     low = stem.lower()
     if low in _JUNK_WIKI_EXACT:
         return True
-    # Raw hub links and machine paths must never land in finished thoughts.
-    if low.startswith("raw/") or "/_machine/" in f"/{low}/" or low.startswith("важно/"):
+    if is_unlinkable_path(low):
         return True
+    if stem.startswith("Экспорты чатов/") and len(stem) > len("Экспорты чатов/"):
+        return False
     prefixes = _family_wiki_prefixes()
     if any(stem.startswith(p) or low.startswith(p.lower()) for p in prefixes):
         # Still junk: one-letter / tiny Wiki/Terms/T-style noise under Wiki/
@@ -172,7 +181,9 @@ def placeholder_count(text: str) -> int:
     return (text or "").count(_SECTION_PLACEHOLDER)
 
 
-def ensure_thought_scaffold(text: str, *, title: str = "", lang: str | None = None) -> str:
+def ensure_thought_scaffold(
+    text: str, *, title: str = "", lang: str | None = None, kind: str | None = None
+) -> str:
     """Idempotent: ensure H1 + required H2/H3 with non-thin placeholders."""
     raw = (text or "").lstrip("\ufeff")
     fm = ""
@@ -182,7 +193,7 @@ def ensure_thought_scaffold(text: str, *, title: str = "", lang: str | None = No
         fm = raw[: m.end()]
         body = raw[m.end() :].lstrip("\n")
 
-    h2, h3 = _thought_headings(lang)
+    h2, h3 = _headings_for(kind, lang)
     labels = config.thought_locale_labels(lang)
     title_clean = (title or "").strip() or "Заметка"
     if title_clean.casefold() == "смысловый заголовок":
@@ -234,17 +245,20 @@ def verify_thought_markdown(
     required_links: list[str],
     max_junk_wiki: int = MAX_JUNK_WIKI,
     lang: str | None = None,
+    kind: str | None = None,
 ) -> list[str]:
     problems: list[str] = []
     body = strip_frontmatter((text or "").strip()).strip()
     if not body:
         return ["empty"]
-    h2, h3 = _thought_headings(lang)
+    h2, h3 = _headings_for(kind, lang)
     labels = config.thought_locale_labels(lang)
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
     first = lines[0] if lines else ""
     if not re.match(r"^#\s+\S", first) or first.startswith("##"):
         problems.append("missing_h1")
+    elif [s for _, s in h1_lines(body)].count(first) > 1:
+        problems.append("duplicate_document")
     problems.extend(prompt_leak_hits(body))
     if EMPTY_MD_LINK_RE.search(body):
         problems.append("empty_markdown_link")

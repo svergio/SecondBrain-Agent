@@ -119,3 +119,14 @@ if __name__ == "__main__":
         test_broker_enqueue_drain_without_llm(Path(td))
     test_protected_rel()
     print("ok")
+
+
+def test_drop_orphaned_jobs_unblocks_next_run(tmp_path: Path) -> None:
+    (tmp_path / "Raw" / "_machine").mkdir(parents=True, exist_ok=True)
+    killed = ModelBroker(tmp_path, persist=True)
+    killed.enqueue("inkling-2-mini", "curate-research", {"candidates": 35})
+
+    fresh = ModelBroker(tmp_path, persist=True)
+    assert fresh.queue_size("inkling-2-mini") == 1
+    assert fresh.drop_orphaned_jobs() == {"inkling-2-mini": 1}
+    assert ModelBroker(tmp_path, persist=True).queue_size("inkling-2-mini") == 0

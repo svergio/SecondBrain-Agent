@@ -31,7 +31,7 @@ wiki_toc -> obsidian_get -> vault_links -> (vault_rag / vault_grep как зап
 
 `wiki_toc`: `kind` (`technology`, `concept`, `term`, также во множественном числе) оставляет один раздел. `query` оставляет только строки-пункты, содержащие подстроку (без учёта регистра; алиасы в строку не входят). `max_items` от 1 до 120, default 60; лишнее обрезается с пометкой `truncated`.
 
-`obsidian_get` читает через Obsidian REST, при ошибке напрямую из файловой системы vault; в этом режиме путь вне vault даёт `PermissionError`.
+`obsidian_get` при включённом REST читает через Obsidian REST, иначе и при ошибке напрямую из файловой системы vault; путь вне vault даёт `PermissionError`.
 
 `vault_links` (`collect_vault_links`) разрешает путь, в том числе по одному имени файла без папки, и отдаёт:
 

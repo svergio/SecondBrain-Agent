@@ -32,6 +32,6 @@ PYTHONPATH=. pytest second_brain/tests/ -q
 python scripts/second_brainctl.py --help
 ```
 
-Live pipelines write the vault named by `SECOND_BRAIN_VAULT`. Do not run them against a personal vault unless the operator asked. Prefer a temp vault and `OBSIDIAN_PORT=1`.
+Live pipelines write the vault named by `SECOND_BRAIN_VAULT`. Do not run them against a personal vault unless the operator asked. Prefer a temp vault. Set `vault.obsidian.rest: false` or `OBSIDIAN_REST=0` to skip Local REST API.
 
 Do not add `Co-authored-by` trailers.

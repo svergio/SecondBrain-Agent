@@ -36,9 +36,14 @@ def _looks_like_key(token: str) -> bool:
     )
 
 
+_URL_RE = re.compile(r"https?://\S+")
+
+
 def secret_hits(text: str) -> list[str]:
     hits = [name for name, pattern in _SECRET_PATTERNS if pattern.search(text or "")]
-    if any(_looks_like_key(m.group(0)) for m in _BASE64_RE.finditer(text or "")):
+    # URL paths and query strings (MORE+THAN, ?id=) satisfy the key heuristic; they are public links, not keys.
+    without_urls = _URL_RE.sub(" ", text or "")
+    if any(_looks_like_key(m.group(0)) for m in _BASE64_RE.finditer(without_urls)):
         hits.append("base64_key")
     return hits
 
@@ -60,6 +65,28 @@ def flag_needs_review(vault: Path, rel: str, *, reason: str, hits: list[str]) ->
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     logging.warning("kept %s for review: %s (%s hit kinds)", rel, reason, len(labels))
+
+
+def secret_review_rels(vault: Path) -> set[str]:
+    path = vault / "Raw" / "_machine" / "needs-review.jsonl"
+    if not path.is_file():
+        return set()
+    rels: set[str] = set()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("reason") == "secrets" and row.get("rel"):
+            rels.add(str(row["rel"]))
+    return rels
+
+
+def still_has_secrets(vault: Path, rel: str) -> bool:
+    path = vault / rel
+    if not path.is_file():
+        return False
+    return bool(secret_hits(path.read_text(encoding="utf-8", errors="replace")))
 
 
 def raw_delete_blocked(vault: Path, rel: str) -> bool:

@@ -6,7 +6,7 @@ Decisions hints (when present) are a **prior filter** — a summary to speed tri
 
 ## Input
 
-- `CANDIDATES_JSON`: rows `rel, chars, turns, title, user, assistant` (+ `smoke:true` when a smoke/ping pattern matched).
+- `CANDIDATES_JSON`: rows `rel, kind, chars, turns, title, user, assistant` (+ `smoke:true` when a smoke/ping pattern matched). `kind=reference` is a page under `Raw/docs/` or `Raw/books/`. Never put a reference in `delete`. Group at most 6 reference pages from the same folder. After a successful write those pages move to `Library/`.
 - `DECISION_HINTS` / `DECISION_SOFT_GROUPS`: fast letter-protocol filter (`delete_noise` / `merge_candidate` / family). Use as a starting map — not as final truth.
 - `RELATED_RAW_FROM_CATALOG`: other Raw chats on overlapping topics — pull into `groups` when they belong to the same thread.
 - `EXISTING_FAMILIES`: `family, note_count, titles`.

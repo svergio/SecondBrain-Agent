@@ -81,7 +81,8 @@ def test_non_path_args_keep_calls_distinct() -> None:
 
 
 def test_other_tools_keep_raw_args_behavior() -> None:
-    assert _sig("vault_rag", {"query": "vllm"}) != _sig("vault_rag", {"query": "VLLM"})
+    assert _sig("vault_rag", {"query": "vllm"}) != _sig("vault_rag", {"query": "ollama"})
+    assert _sig("vault_grep", {"pattern": "vllm"}) != _sig("vault_grep", {"pattern": "VLLM"})
     assert _sig("write_file", {"path": "A.md", "content": "x"}) != _sig(
         "write_file", {"path": "a", "content": "x"}
     )
@@ -144,3 +145,47 @@ def test_abab_with_variants_trips_doom_loop() -> None:
         ],
     )
     assert counter2.get("doom_loop") == 1
+
+
+def test_vault_rag_query_spacing_and_case_collapse() -> None:
+    assert _sig("vault_rag", {"query": "Sber  Queue", "k": 5}) == _sig("vault_rag", {"query": "sber queue", "k": 5})
+
+
+def test_non_adjacent_repeats_trip_doom_loop() -> None:
+    mw, counter = _middleware()
+    calls = [
+        ("vault_rag", {"query": "s1", "k": 5}),
+        ("vault_rag", {"query": "s2", "k": 5}),
+        ("vault_rag", {"query": "s3", "k": 5}),
+        ("vault_rag", {"query": "s2", "k": 5}),
+    ]
+    assert [mw.note_tool_call(n, a) for n, a in calls] == [False, False, False, False]
+    assert mw.note_tool_call("vault_rag", {"query": "S1", "k": 5}) is True
+    assert counter["doom_loop"] == 1
+
+
+def test_stateful_tool_repeats_do_not_trip() -> None:
+    mw, counter = _middleware()
+    for _ in range(2):
+        assert mw.note_tool_call("todoread", {}) is False
+        assert mw.note_tool_call("vault_rag", {"query": "x"}) is False
+        assert mw.note_tool_call("set_reasoning", {"level": "low"}) is False
+    assert "doom_loop" not in counter
+
+
+def test_replayed_session_history_does_not_trip() -> None:
+    mw, counter = _middleware()
+    msgs: list[Any] = [HumanMessage(content="old cycle")]
+    for i in range(3):
+        msgs.append(AIMessage(content="", tool_calls=[{"id": f"o{i}", "name": "vault_rag", "args": {"query": "same"}}]))
+        msgs.append(ToolMessage(content="hits", tool_call_id=f"o{i}"))
+    msgs.append(AIMessage(content="done"))
+    msgs.append(HumanMessage(content="new cycle"))
+    msgs.append(AIMessage(content="", tool_calls=[{"id": "n0", "name": "vault_rag", "args": {"query": "same"}}]))
+    msgs.append(ToolMessage(content="hits", tool_call_id="n0"))
+
+    def handler(request: ModelRequest) -> ModelResponse:
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    mw.wrap_model_call(ModelRequest(model=FakeListChatModel(responses=["ok"]), messages=msgs, tools=[]), handler)
+    assert "doom_loop" not in counter

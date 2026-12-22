@@ -7,9 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from .obsidian_format import FRONTMATTER_RE, today_iso
-from .thought_parse import extract_source_date, extract_sys_meta
+from .thought_parse import CODE_RE, extract_source_date, extract_sys_meta
 
 EVOLUTION_HEADING = "## Эволюция решений (Timeline)"
+SALVAGE_HEADING = "## Из предыдущей версии"
+RETENTION_MIN = 0.6
+_MIN_SUBSTANTIVE_CHARS = 20
 _PRIORITY_FM_RE = re.compile(r"(?m)^priority:\s*[\"']?(p[0-3])[\"']?\s*$", re.IGNORECASE)
 _AS_OF_FM_RE = re.compile(r"(?m)^as_of:\s*[\"']?([0-9]{4}-[0-9]{2}-[0-9]{2})[\"']?\s*$")
 _SOURCE_DATE_FM_RE = re.compile(r"(?m)^source_date:\s*[\"']?([0-9]{4}-[0-9]{2}-[0-9]{2})[\"']?\s*$")
@@ -128,6 +131,137 @@ def merge_inplace_with_evolution(
     if evolution_bullet.strip():
         merged = ensure_evolution_section(merged, date=as_of_str, bullet=evolution_bullet.strip())
     return upsert_temporal_frontmatter(merged, as_of=as_of_str, updated=today_iso())
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _substantive_lines(body: str) -> list[str]:
+    lines = []
+    for line in CODE_RE.sub("", body).splitlines():
+        line = line.rstrip()
+        if line.lstrip().startswith("#") or len(_flat(line.lstrip("-*+> \t"))) < _MIN_SUBSTANTIVE_CHARS:
+            continue
+        lines.append(line)
+    return lines
+
+
+_WORD_RE = re.compile(r"[^\W\d_]{3,}")
+_TOKEN_RE = re.compile(r"[^\W\d_]+")
+_NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
+NEAR_DUP_MIN = 0.6
+RESTATED_MIN = 0.7
+_NEGATIONS = frozenset({"не", "no", "not"})
+# 2-letter function words; content shorts like КЗ/РБ must match exactly or Jaccard still treats them as restatements.
+_SHORT_STOP = frozenset({
+    "из", "на", "по", "от", "до", "за", "во", "со", "об", "ко", "же", "ли", "бы",
+    "то", "ни", "да", "ну", "уж", "мы", "вы", "он", "ты", "их", "ее", "им", "ей",
+    "in", "on", "at", "to", "of", "or", "if", "is", "as", "by", "an", "we", "it",
+    "be", "do", "up", "so", "me", "my", "am",
+})
+
+
+def _fingerprint(line: str) -> tuple[frozenset[str], frozenset[str], frozenset[str], bool]:
+    low = line.casefold()
+    tokens = _TOKEN_RE.findall(low)
+    shorts = frozenset(t for t in tokens if len(t) == 2 and t not in _SHORT_STOP and t not in _NEGATIONS)
+    return frozenset(_WORD_RE.findall(low)), frozenset(_NUM_RE.findall(low)), shorts, bool(_NEGATIONS & set(tokens))
+
+
+def _near_dup(
+    a: tuple[frozenset[str], frozenset[str], frozenset[str], bool],
+    b: tuple[frozenset[str], frozenset[str], frozenset[str], bool],
+    threshold: float,
+) -> bool:
+    # Numbers must match exactly: "до 100 rps" vs "до 200 rps" are different facts, not paraphrases.
+    # Full dotted versions stay one token so 0.110.2/2.6.1 vs 0.110.1/2.6.2 are not the same set.
+    (wa, na, sa, ga), (wb, nb, sb, gb) = a, b
+    if na != nb or sa != sb or ga != gb or len(wa) < 4 or len(wb) < 4:
+        return False
+    return len(wa & wb) / len(wa | wb) >= threshold
+
+
+def content_retention(old: str, new: str) -> tuple[float, list[str], list[str]]:
+    """Share of the old card's substantive lines still present (verbatim or paraphrased) in new."""
+    old_body = FRONTMATTER_RE.sub("", old or "", count=1)
+    new_body = FRONTMATTER_RE.sub("", new or "", count=1)
+    new_flat = _flat(new_body)
+    new_prints = [_fingerprint(ln) for ln in _substantive_lines(new_body)]
+    lines = _substantive_lines(old_body)
+    lost_lines = [
+        ln
+        for ln in lines
+        if _flat(ln.lstrip("-*+> \t")) not in new_flat
+        and not any(_near_dup(_fingerprint(ln), p, NEAR_DUP_MIN) for p in new_prints)
+    ]
+    lost_code = [
+        m.group(0)
+        for m in CODE_RE.finditer(old_body)
+        if m.group(2).strip() and _flat(m.group(2)) not in new_flat
+    ]
+    retention = 1 - len(lost_lines) / len(lines) if lines else 1.0
+    return round(retention, 3), lost_lines, lost_code
+
+
+def _is_restatable(line: str) -> bool:
+    s = line.strip()
+    return bool(s) and not s.startswith(("#", "|")) and len(_flat(s.lstrip("-*+> \t"))) >= _MIN_SUBSTANTIVE_CHARS
+
+
+def drop_restated_lines(old: str, new: str) -> tuple[str, int]:
+    """Drop lines the update added that only restate a line the card still has (merging duplicate cards)."""
+    fm = FRONTMATTER_RE.match(new or "")
+    head, body = (new[: fm.end()], new[fm.end() :]) if fm else ("", new or "")
+    old_flats = {_flat(ln.lstrip("-*+> \t")) for ln in _substantive_lines(FRONTMATTER_RE.sub("", old or "", count=1))}
+    segments: list[tuple[bool, str]] = []
+    pos = 0
+    for m in CODE_RE.finditer(body):
+        segments += [(False, body[pos : m.start()]), (True, m.group(0))]
+        pos = m.end()
+    segments.append((False, body[pos:]))
+
+    def is_old(line: str) -> bool:
+        return _flat(line.strip().lstrip("-*+> \t")) in old_flats
+
+    known = [
+        _fingerprint(ln)
+        for is_code, seg in segments
+        if not is_code
+        for ln in seg.splitlines()
+        if _is_restatable(ln) and is_old(ln)
+    ]
+    dropped = 0
+    out: list[str] = []
+    for is_code, seg in segments:
+        if is_code:
+            out.append(seg)
+            continue
+        kept = []
+        for ln in seg.splitlines(keepends=True):
+            if _is_restatable(ln) and not is_old(ln):
+                fp = _fingerprint(ln)
+                if any(_near_dup(fp, k, RESTATED_MIN) for k in known):
+                    dropped += 1
+                    continue
+            kept.append(ln)
+        out.append("".join(kept))
+    return head + "".join(out), dropped
+
+
+def salvage_lost_content(old: str, new: str, *, min_retention: float = RETENTION_MIN) -> tuple[str, float, bool]:
+    retention, lost_lines, lost_code = content_retention(old, new)
+    salvage = lost_code + (lost_lines if retention < min_retention else [])
+    if not salvage:
+        return new, retention, False
+    block = "\n\n".join(s.strip("\n") for s in salvage)
+    text = (new or "").rstrip()
+    if SALVAGE_HEADING in text:
+        head, tail = text.split(SALVAGE_HEADING, 1)
+        text = f"{head}{SALVAGE_HEADING}\n\n{block}\n{tail}"
+    else:
+        text += f"\n\n{SALVAGE_HEADING}\n\n{block}"
+    return text.rstrip() + "\n", retention, True
 
 
 def upsert_temporal_frontmatter(
