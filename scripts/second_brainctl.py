@@ -227,63 +227,63 @@ def cmd_monitor(vault: Path) -> int:
     return 0
 
 
-def main() -> int:
+COMMANDS: tuple[str, ...] = (
+    "curate-raw",
+    "curate-repair",
+    "dedup-cards",
+    "intake",
+    "chat-clean",
+    "chat-distill",
+    "wiki-extract",
+    "wiki-write",
+    "wiki-search",
+    "wiki-link",
+    "wiki-audit",
+    "thought-prepare",
+    "thought-apply",
+    "thought-apply-merge",
+    "thought-batch",
+    "thought-write",
+    "query",
+    "hubs-update",
+    "family-review",
+    "contradict-scan",
+    "refactor-apply",
+    "maintain-revisions",
+    "maintain-restore",
+    "maintain-rollback",
+    "maintain-mass-delete",
+    "maintain-quarantine",
+    "graph-lint",
+    "notes-sanitize",
+    "promote",
+    "promote-enqueue",
+    "promote-queued",
+    "user-bio",
+    "vlm-ingest",
+    "incoming-convert",
+    "audio-ingest",
+    "audio-loop",
+    "raw-drain",
+    "vault-rag-reindex",
+    "vault-rag-rebuild-vec",
+    "vault-rag-search",
+    "vault-rag-status",
+    "eval-nav",
+    "orchestrate",
+    "orchestrate-hybrid",
+    "evolve",
+    "status",
+    "monitor",
+    "vault-reset",
+    "raw-refill-exports",
+    "raw-sync-screens",
+)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Second-brain LangGraph/Obsidian control")
-    parser.add_argument(
-        "command",
-        choices=[
-            "curate-raw",
-            "curate-repair",
-            "dedup-cards",
-            "intake",
-            "chat-clean",
-            "chat-distill",
-            "wiki-extract",
-            "wiki-write",
-            "wiki-search",
-            "wiki-link",
-            "wiki-audit",
-            "thought-prepare",
-            "thought-apply",
-            "thought-apply-merge",
-            "thought-batch",
-            "thought-write",
-            "query",
-            "hubs-update",
-            "family-review",
-            "contradict-scan",
-            "refactor-apply",
-            "maintain-revisions",
-            "maintain-restore",
-            "maintain-rollback",
-            "maintain-mass-delete",
-            "maintain-quarantine",
-            "graph-lint",
-            "notes-sanitize",
-            "promote",
-            "promote-enqueue",
-            "promote-queued",
-            "user-bio",
-            "vlm-ingest",
-            "incoming-convert",
-            "audio-ingest",
-            "audio-loop",
-            "raw-drain",
-            "vault-rag-reindex",
-            "vault-rag-rebuild-vec",
-            "vault-rag-search",
-            "vault-rag-status",
-            "eval-nav",
-            "orchestrate",
-            "orchestrate-hybrid",
-            "evolve",
-            "status",
-            "monitor",
-            "vault-reset",
-            "raw-refill-exports",
-            "raw-sync-screens",
-        ],
-    )
+    parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--vault-root", default=str(config.vault_root()))
     parser.add_argument(
         "--model",
@@ -426,7 +426,11 @@ def main() -> int:
         default=0,
         help="orchestrate-hybrid: max planner iterations (0 = env HYBRID_MAX_CYCLES)",
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     max_tokens_explicit = args.max_tokens
     args.max_tokens = args.max_tokens or 1600
     cli_model_explicit = args.model is not None
