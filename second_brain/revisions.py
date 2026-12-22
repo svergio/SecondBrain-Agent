@@ -270,16 +270,17 @@ def rollback_window(
             )
         except Exception as exc:  # noqa: BLE001
             results.append({"ok": False, "id": rid, "rel": meta.get("rel"), "error": str(exc)})
-    append_maintain_log(
-        vault,
-        {
-            "event": "rollback",
-            "since": since,
-            "command_filter": command_filter or "",
-            "apply": apply,
-            "count": len(results),
-        },
-    )
+    if apply:
+        append_maintain_log(
+            vault,
+            {
+                "event": "rollback",
+                "since": since,
+                "command_filter": command_filter or "",
+                "apply": True,
+                "count": len(results),
+            },
+        )
     return {
         "ok": all(r.get("ok") for r in results) if results else True,
         "dry_run": not apply,

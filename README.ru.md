@@ -25,7 +25,7 @@ flowchart LR
   sess --> loop
 ```
 
-Подробнее: [docs/harness.md](docs/harness.md) · [docs/architecture.md](docs/architecture.md)
+Подробнее: [docs/cli.md](docs/cli.md) · [docs/harness.md](docs/harness.md) · [docs/architecture.md](docs/architecture.md)
 
 ## Ключевые решения
 
@@ -55,7 +55,10 @@ cp config/second_brain.example.yaml config/second_brain.yaml
 
 Заполните `.env` и id в `models:` по [docs/user-setup.md](docs/user-setup.md). Затем:
 
+![sb demo](docs/assets/sb-demo.gif)
+
 ```bash
+scripts/sb ask "Что у меня в заметках про homelab?"
 python scripts/second_brainctl.py status
 python scripts/second_brainctl.py curate-raw --max-files 10 --max-items 3
 python scripts/second_brainctl.py orchestrate-hybrid --once

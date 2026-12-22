@@ -4,6 +4,7 @@
 
 | Документ | Тема |
 |---|---|
+| [cli.md](cli.md) | Единый CLI `sb`: Handbook, Maintainer, операторские команды |
 | [getting-started.md](getting-started.md) | Первый запуск и частые команды CLI |
 | [installation.md](installation.md) | Python-зависимости, Obsidian REST, SearXNG |
 | [user-setup.md](user-setup.md) | Как перенести проект на свой vault, сервер и id моделей |

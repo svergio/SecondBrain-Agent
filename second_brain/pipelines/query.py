@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .. import config
 from ..gpu_lock import acquire_gpu
@@ -51,6 +51,8 @@ def run_query(
     web: bool = False,
     file_back: str = "",
     append: bool = True,
+    session_id: str = "",
+    on_step: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     question = (question or "").strip()
     if not question:
@@ -58,7 +60,7 @@ def run_query(
 
     lock = acquire_gpu(vault, "query")
     try:
-        chosen = (model or config.agent_model()).strip()
+        chosen = (model or config.handbook_model()).strip()
         system = config.load_prompt("query.md")
         web_line = (
             "Web search ALLOWED via web_search, fetch_url, and scrape_site if vault needs external context."
@@ -94,14 +96,18 @@ Return the answer with explicit vault note paths in backticks."""
         else:
             include.difference_update({"web_search", "fetch_url", "scrape_site"})
         step_budget = max(int(max_steps or 16), config.pipeline_max_steps("query", default=16))
+        sid = (session_id or "").strip()
         result = run_agent_loop(
             task,
             model=chosen,
             max_steps=step_budget,
             max_tokens=max_tokens,
             system_prompt=system,
-            agent_name="query",
+            agent_name="handbook",
             include_tools=include,
+            session_id=sid,
+            enable_history=True if sid else None,
+            on_step=on_step,
         )
         answer = str(result.get("answer") or result.get("error") or "")
         paths: list[str] = []

@@ -238,6 +238,17 @@ def _mass_delete_allowed(rel: str, *, allow_wiki_cards: bool) -> bool:
     return False
 
 
+def _maintain_revisions_body(
+    vault: Path,
+    *,
+    rel: str | None = None,
+    since: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    items = list_revisions(vault, rel=rel, since=since, limit=limit)
+    return {"ok": True, "count": len(items), "revisions": items}
+
+
 def run_maintain_revisions(
     vault: Path,
     *,
@@ -247,10 +258,19 @@ def run_maintain_revisions(
 ) -> dict[str, Any]:
     lock = acquire_gpu(vault, "maintain")
     try:
-        items = list_revisions(vault, rel=rel, since=since, limit=limit)
-        return {"ok": True, "count": len(items), "revisions": items}
+        return _maintain_revisions_body(vault, rel=rel, since=since, limit=limit)
     finally:
         lock.release()
+
+
+def _maintain_restore_body(
+    vault: Path,
+    *,
+    rev_id: str | None = None,
+    rel: str | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    return restore_revision(vault, rev_id=rev_id, rel=rel, apply=apply)
 
 
 def run_maintain_restore(
@@ -262,9 +282,19 @@ def run_maintain_restore(
 ) -> dict[str, Any]:
     lock = acquire_gpu(vault, "maintain")
     try:
-        return restore_revision(vault, rev_id=rev_id, rel=rel, apply=apply)
+        return _maintain_restore_body(vault, rev_id=rev_id, rel=rel, apply=apply)
     finally:
         lock.release()
+
+
+def _maintain_rollback_body(
+    vault: Path,
+    *,
+    since: str,
+    command: str | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    return rollback_window(vault, since=since, command_filter=command, apply=apply)
 
 
 def run_maintain_rollback(
@@ -276,7 +306,7 @@ def run_maintain_rollback(
 ) -> dict[str, Any]:
     lock = acquire_gpu(vault, "maintain")
     try:
-        return rollback_window(vault, since=since, command_filter=command, apply=apply)
+        return _maintain_rollback_body(vault, since=since, command=command, apply=apply)
     finally:
         lock.release()
 
@@ -392,6 +422,120 @@ def run_maintain_mass_delete(
         lock.release()
 
 
+def _maintain_quarantine_body(
+    vault: Path,
+    *,
+    action: str = "list",
+    apply: bool = False,
+    limit: int = 40,
+) -> dict[str, Any]:
+    qdir = vault / "Wiki" / "_machine" / "quarantine"
+    if apply:
+        qdir.mkdir(parents=True, exist_ok=True)
+    if action == "list":
+        files = sorted(p.relative_to(vault).as_posix() for p in qdir.rglob("*.md") if p.is_file())
+        return {"ok": True, "action": "list", "count": len(files), "paths": files[:limit]}
+    if action == "restore":
+        restored: list[str] = []
+        for path in sorted(qdir.rglob("*.md")):
+            if not path.is_file():
+                continue
+            meta_path = path.with_suffix(".json")
+            target_rel = ""
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    target_rel = str(meta.get("rel") or "")
+                except (OSError, json.JSONDecodeError):
+                    target_rel = ""
+            if not target_rel:
+                continue
+            if is_protected_vault_rel(target_rel):
+                continue
+            if not apply:
+                restored.append(target_rel)
+                continue
+            snapshot_before_write(vault, target_rel, op="pre_quarantine_restore", command="maintain-quarantine")
+            from ..tools import tool_obsidian_put
+
+            body_q = path.read_text(encoding="utf-8", errors="replace")
+            restored_text = body_q if body_q.endswith("\n") else body_q + "\n"
+            _with_vault_env(vault, lambda: tool_obsidian_put(target_rel, restored_text))
+            dest = vault / target_rel
+            if not dest.is_file() or dest.read_text(encoding="utf-8", errors="replace") != restored_text:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(restored_text, encoding="utf-8")
+            path.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+            restored.append(target_rel)
+        return {
+            "ok": True,
+            "action": "restore",
+            "dry_run": not apply,
+            "count": len(restored),
+            "paths": restored[:limit],
+        }
+
+    broken: list[dict[str, Any]] = []
+    for kind_dir, kind in (
+        ("Technologies", "technology"),
+        ("Concepts", "concept"),
+        ("Terms", "term"),
+    ):
+        root = vault / "Wiki" / kind_dir
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*.md"):
+            if not path.is_file() or path.name.startswith("_"):
+                continue
+            rel = path.relative_to(vault).as_posix()
+            body = path.read_text(encoding="utf-8", errors="replace")
+            problems = verify_wiki_markdown(kind, path.stem, body)
+            if problems:
+                broken.append({"rel": rel, "kind": kind, "problems": problems[:8]})
+            if len(broken) >= limit:
+                break
+        if len(broken) >= limit:
+            break
+
+    moved: list[str] = []
+    if apply:
+        for item in broken:
+            rel = item["rel"]
+            src = vault / rel
+            if not src.is_file():
+                continue
+            snapshot_before_write(vault, rel, op="quarantine", command="maintain-quarantine")
+            dest_name = rel.replace("/", "__")
+            dest = qdir / dest_name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            _delete_vault_note(vault, rel)
+            (qdir / f"{dest_name}.json").write_text(
+                json.dumps(
+                    {"rel": rel, "kind": item["kind"], "problems": item["problems"]},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            moved.append(rel)
+        append_maintain_log(
+            vault,
+            {"event": "quarantine", "apply": True, "count": len(moved), "paths": moved[:40]},
+        )
+
+    return {
+        "ok": True,
+        "action": "quarantine",
+        "dry_run": not apply,
+        "count": len(moved) if apply else len(broken),
+        "moved": moved if apply else [],
+        "broken": broken if not apply else [],
+    }
+
+
 def run_maintain_quarantine(
     vault: Path,
     *,
@@ -399,125 +543,8 @@ def run_maintain_quarantine(
     apply: bool = False,
     limit: int = 40,
 ) -> dict[str, Any]:
-    """Move schema-broken Wiki pages into Wiki/_machine/quarantine/ (with revision copy)."""
     lock = acquire_gpu(vault, "maintain")
     try:
-        qdir = vault / "Wiki" / "_machine" / "quarantine"
-        qdir.mkdir(parents=True, exist_ok=True)
-        if action == "list":
-            files = sorted(p.relative_to(vault).as_posix() for p in qdir.rglob("*.md") if p.is_file())
-            return {"ok": True, "action": "list", "count": len(files), "paths": files[:limit]}
-        if action == "restore":
-            restored: list[str] = []
-            for path in sorted(qdir.rglob("*.md")):
-                if not path.is_file():
-                    continue
-                rel_q = path.relative_to(vault).as_posix()
-                # Quarantine stores original rel as sibling .orig.json or encoded in name
-                meta_path = path.with_suffix(".json")
-                target_rel = ""
-                if meta_path.is_file():
-                    try:
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                        target_rel = str(meta.get("rel") or "")
-                    except (OSError, json.JSONDecodeError):
-                        target_rel = ""
-                if not target_rel:
-                    continue
-                if is_protected_vault_rel(target_rel):
-                    continue
-                if not apply:
-                    restored.append(target_rel)
-                    continue
-                snapshot_before_write(vault, target_rel, op="pre_quarantine_restore", command="maintain-quarantine")
-                from ..tools import tool_obsidian_put
-
-                body_q = path.read_text(encoding="utf-8", errors="replace")
-                restored_text = body_q if body_q.endswith("\n") else body_q + "\n"
-                _with_vault_env(vault, lambda: tool_obsidian_put(target_rel, restored_text))
-                dest = vault / target_rel
-                if not dest.is_file() or dest.read_text(encoding="utf-8", errors="replace") != restored_text:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text(restored_text, encoding="utf-8")
-                path.unlink(missing_ok=True)
-                meta_path.unlink(missing_ok=True)
-                restored.append(target_rel)
-            return {
-                "ok": True,
-                "action": "restore",
-                "dry_run": not apply,
-                "count": len(restored),
-                "paths": restored[:limit],
-            }
-
-        # action == scan / quarantine broken
-        broken: list[dict[str, Any]] = []
-        for kind_dir, kind in (
-            ("Technologies", "technology"),
-            ("Concepts", "concept"),
-            ("Terms", "term"),
-        ):
-            root = vault / "Wiki" / kind_dir
-            if not root.is_dir():
-                continue
-            for path in root.rglob("*.md"):
-                if not path.is_file() or path.name.startswith("_"):
-                    continue
-                rel = path.relative_to(vault).as_posix()
-                body = path.read_text(encoding="utf-8", errors="replace")
-                problems = verify_wiki_markdown(kind, path.stem, body)
-                if problems:
-                    broken.append({"rel": rel, "kind": kind, "problems": problems[:8]})
-                if len(broken) >= limit:
-                    break
-            if len(broken) >= limit:
-                break
-
-        moved: list[str] = []
-        if apply:
-            for item in broken:
-                rel = item["rel"]
-                src = vault / rel
-                if not src.is_file():
-                    continue
-                snapshot_before_write(vault, rel, op="quarantine", command="maintain-quarantine")
-                dest_name = rel.replace("/", "__")
-                dest = qdir / dest_name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dest)
-                _delete_vault_note(vault, rel)
-                (qdir / f"{dest_name}.json").write_text(
-                    json.dumps(
-                        {"rel": rel, "kind": item["kind"], "problems": item["problems"]},
-                        ensure_ascii=False,
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
-                moved.append(rel)
-            append_maintain_log(
-                vault,
-                {"event": "quarantine", "apply": True, "count": len(moved), "paths": moved[:40]},
-            )
-        else:
-            append_maintain_log(
-                vault,
-                {
-                    "event": "quarantine",
-                    "apply": False,
-                    "count": len(broken),
-                    "paths": [b["rel"] for b in broken[:40]],
-                },
-            )
-
-        return {
-            "ok": True,
-            "action": "quarantine",
-            "dry_run": not apply,
-            "count": len(moved) if apply else len(broken),
-            "moved": moved if apply else [],
-            "broken": broken if not apply else [],
-        }
+        return _maintain_quarantine_body(vault, action=action, apply=apply, limit=limit)
     finally:
         lock.release()

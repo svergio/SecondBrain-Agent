@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT, ROOT / "tools"):
+    s = str(_p)
+    if s not in sys.path:
+        sys.path.insert(0, s)
+
+from second_brain.cli.logging_quiet import configure_sb_logging, strip_verbose_flag
+
+_verbose, _argv = strip_verbose_flag(sys.argv[1:])
+configure_sb_logging(verbose=_verbose)
+
+from second_brain.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

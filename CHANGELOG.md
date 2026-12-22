@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.0.0 — 2026-12-22
+
+The `sb` CLI. One command for people who ask questions and for operators who run pipelines. See [docs/cli.md](docs/cli.md).
+
+### Added
+
+- `sb` entry point (`scripts/sb`, `python -m second_brain.cli`, `pyproject.toml` script). Without arguments in a terminal it opens an interactive chat with slash commands (`/ask`, `/maintain`, `/read`, `/plan`, `/agents`, `/rag`, `/status`, `/model`, `/new`, `/help`, `/quit`). Without a terminal it prints help.
+- Handbook agent: `sb ask "..."` answers questions from the vault with note paths, read-only. `--continue SESSION` keeps history, `--web` allows web tools, `--print` for scripts. The pipeline agent `query` is now `handbook`.
+- Maintainer agent: `sb maintain "..."` inspects the vault, plans repairs (restore, rollback, quarantine, RAG reindex, curate-repair) and applies them only after you confirm in the CLI (`--yes` for non-interactive use). The agent has no apply argument. Inspection tools write nothing.
+- Every `second_brainctl` command runs as `sb <command>` with the same flags.
+- `sb read <path>`, `sb plan` (hybrid orchestrator checklist), `sb agents` (live pid locks, stale locks, plan, broker queue and recent LLM calls per agent; `--watch` for a live layout).
+- Live step panel for `ask` and `maintain` in a terminal. `NO_COLOR` and non-TTY output stay plain.
+- `models.handbook` (default `models.decision`) and `models.maintainer` (default `models.tools`) with env overrides `LOCAL_HANDBOOK_MODEL`, `LOCAL_MAINTAINER_MODEL`.
+- `rich` and `prompt_toolkit` requirements.
+
+### Changed
+
+- `maintain-rollback` and `maintain-quarantine` dry-runs no longer append to `maintain.jsonl` or create `quarantine/`. Dry-run paths take no GPU lock.
+- `sb` hides HuggingFace, httpx and sentence-transformers log noise; `--verbose` restores it.
+
+### Upgrade
+
+1. `pip install -r requirements.txt` (adds `rich`, `prompt_toolkit`).
+2. Optional: set `models.handbook` and `models.maintainer` in your YAML; see `config/second_brain.example.yaml`.
+3. Agent name in logs and session ids is `handbook` instead of `query`. If you set `SECOND_BRAIN_NO_THINKING_AGENTS`, list `handbook` there. The `second_brainctl query` command and the `pipelines.query` YAML key are unchanged.
+
 ## 1.1.0 — 2026-12-22
 
 Memory, card identity and vault I/O after the 1.0.0 overnight soak. Live hybrid on Библиотека for more than an hour with `vault.obsidian.rest: false`: 19 cards, 0 model failures, audit `ok`.

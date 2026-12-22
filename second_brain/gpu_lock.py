@@ -30,6 +30,7 @@ MAINW_LOCKS: frozenset[str] = frozenset(
         "hubs-update",
         "promote",
         "maintain",
+        "maintainer",
         "graph-lint",
         "orchestrator",
         "curate-raw",

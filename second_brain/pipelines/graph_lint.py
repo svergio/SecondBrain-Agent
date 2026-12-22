@@ -67,45 +67,45 @@ def _resolve_link(vault: Path, link: str, from_rel: str) -> str | None:
     return None
 
 
-def run_graph_lint(
+def _run_graph_lint_unlocked(
     vault: Path,
     *,
     max_report: int = 80,
     enqueue: bool = False,
+    persist: bool = True,
 ) -> dict[str, Any]:
-    lock = acquire_gpu(vault, "graph-lint")
-    try:
-        files = _iter_md(vault)
-        incoming: dict[str, int] = {p.relative_to(vault).as_posix(): 0 for p in files}
-        broken: list[dict[str, str]] = []
-        stubs: list[str] = []
-        for path in files:
-            rel = path.relative_to(vault).as_posix()
-            body = path.read_text(encoding="utf-8", errors="replace")
-            if len(body.strip()) < STUB_CHARS and not rel.endswith("/_HOME.md"):
-                stubs.append(rel)
-            for m in WIKILINK_RE.finditer(body):
-                target = _resolve_link(vault, m.group(1), rel)
-                if target is None:
-                    broken.append({"from": rel, "link": m.group(1)})
-                else:
-                    incoming[target] = incoming.get(target, 0) + 1
-        orphans = [
-            rel
-            for rel, n in incoming.items()
-            if n == 0 and not rel.endswith("/_HOME.md") and not Path(rel).name.startswith("_")
-        ]
-        report = {
-            "ok": True,
-            "scanned": len(files),
-            "orphans": orphans[:max_report],
-            "orphan_count": len(orphans),
-            "stubs": stubs[:max_report],
-            "stub_count": len(stubs),
-            "broken": broken[:max_report],
-            "broken_count": len(broken),
-            "updated_at": now_utc(),
-        }
+    files = _iter_md(vault)
+    incoming: dict[str, int] = {p.relative_to(vault).as_posix(): 0 for p in files}
+    broken: list[dict[str, str]] = []
+    stubs: list[str] = []
+    for path in files:
+        rel = path.relative_to(vault).as_posix()
+        body = path.read_text(encoding="utf-8", errors="replace")
+        if len(body.strip()) < STUB_CHARS and not rel.endswith("/_HOME.md"):
+            stubs.append(rel)
+        for m in WIKILINK_RE.finditer(body):
+            target = _resolve_link(vault, m.group(1), rel)
+            if target is None:
+                broken.append({"from": rel, "link": m.group(1)})
+            else:
+                incoming[target] = incoming.get(target, 0) + 1
+    orphans = [
+        rel
+        for rel, n in incoming.items()
+        if n == 0 and not rel.endswith("/_HOME.md") and not Path(rel).name.startswith("_")
+    ]
+    report = {
+        "ok": True,
+        "scanned": len(files),
+        "orphans": orphans[:max_report],
+        "orphan_count": len(orphans),
+        "stubs": stubs[:max_report],
+        "stub_count": len(stubs),
+        "broken": broken[:max_report],
+        "broken_count": len(broken),
+        "updated_at": now_utc(),
+    }
+    if persist:
         path = state_path(vault)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -146,13 +146,24 @@ def run_graph_lint(
                     body += chunk
                 qpath.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")
 
-        logging.info(
-            "graph-lint scanned=%s orphans=%s stubs=%s broken=%s",
-            report["scanned"],
-            report["orphan_count"],
-            report["stub_count"],
-            report["broken_count"],
-        )
-        return report
+    logging.info(
+        "graph-lint scanned=%s orphans=%s stubs=%s broken=%s",
+        report["scanned"],
+        report["orphan_count"],
+        report["stub_count"],
+        report["broken_count"],
+    )
+    return report
+
+
+def run_graph_lint(
+    vault: Path,
+    *,
+    max_report: int = 80,
+    enqueue: bool = False,
+) -> dict[str, Any]:
+    lock = acquire_gpu(vault, "graph-lint")
+    try:
+        return _run_graph_lint_unlocked(vault, max_report=max_report, enqueue=enqueue)
     finally:
         lock.release()

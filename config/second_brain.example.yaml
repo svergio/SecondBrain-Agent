@@ -25,6 +25,8 @@ provider:
 models:
   decision: your-decision-model
   tools: your-tools-model
+  handbook: your-decision-model
+  maintainer: your-tools-model
   vision: your-vision-model
   coder: your-coder-model
   # Decisions classifier slot (Nemotron Decision / aliases: decisions, decision, openjev-2)
