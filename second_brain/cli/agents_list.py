@@ -56,7 +56,7 @@ def scan_locks(vault: Path) -> tuple[list[tuple[str, int]], list[tuple[str, int]
         name = f.stem
         try:
             pid = int(f.read_text(encoding="utf-8").strip() or "0")
-        except ValueError:
+        except (ValueError, OSError, PermissionError):
             stale.append((name, 0))
             continue
         if pid and _pid_alive(pid):

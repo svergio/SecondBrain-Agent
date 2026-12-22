@@ -68,8 +68,11 @@ def format_usage_row(row: dict[str, Any]) -> str:
     hhmmss = ts[11:19] if len(ts) >= 19 else (ts[:8] if ts else "??:??:??")
     phase = str(row.get("phase") or "-")
     model = str(row.get("model") or "-")
-    tok = int(row.get("total_tokens") or 0)
-    wall_ms = float(row.get("wall_ms") or 0)
+    try:
+        tok = int(row.get("total_tokens") or 0)
+        wall_ms = float(row.get("wall_ms") or 0)
+    except (TypeError, ValueError):
+        return f"{hhmmss} {phase} {model} - -"
     wall_s = f"{wall_ms / 1000:.1f}s" if wall_ms else "0.0s"
     return f"{hhmmss} {phase} {model} {tok} {wall_s}"
 

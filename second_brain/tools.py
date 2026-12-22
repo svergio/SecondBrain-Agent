@@ -1198,6 +1198,7 @@ def build_tools(
     max_written_notes: int = 1,
     read_max_chars: int = 0,
     reasoning_state: dict[str, str] | None = None,
+    agent_name: str = "",
 ) -> list[Any]:
     written_vault_notes: set[str] = set()
     rag_seen_hits: set[str] = set()
@@ -1662,7 +1663,10 @@ def build_tools(
     if include is not None:
         # Folding can stub any tool output, so every tool-using agent must be able to reopen it.
         include = set(include) | ({"recall"} if include else set())
-        if include & READING_TOOLS:
+        an = (agent_name or "").strip().lower()
+        web_ok = bool(include & {"web_search", "fetch_url", "scrape_site"})
+        skip_scan = an in ("maintainer", "handbook") and not web_ok
+        if include & READING_TOOLS and not skip_scan:
             include.add("scan_docs")
         tools = [t for t in tools if getattr(t, "name", None) in include]
     if extra_tools:

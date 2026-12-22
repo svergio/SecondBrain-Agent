@@ -927,6 +927,7 @@ def run_agent_loop(
         "max_written_notes": max_written_notes,
         "read_max_chars": read_max_chars,
         "reasoning_state": reasoning_state,
+        "agent_name": agent_name,
     }
     try:
         bt_params = inspect.signature(build_tools).parameters
