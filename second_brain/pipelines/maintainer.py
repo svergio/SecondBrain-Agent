@@ -202,8 +202,14 @@ class _PlanCollector:
 
     def add(self, name: str, params: dict[str, Any], preview: dict[str, Any]) -> None:
         clean = {k: v for k, v in params.items() if v is not None and v != ""}
-        for existing in self._actions:
+        for i, existing in enumerate(self._actions):
             if existing.name == name and existing.params == clean:
+                return
+            same_note = name == "restore" and existing.name == name and existing.preview.get("rel") == preview.get("rel")
+            if same_note:
+                # A second restore of one note would apply the pre-restore snapshot and undo the first.
+                if clean.get("rev_id") and not existing.params.get("rev_id"):
+                    self._actions[i] = PlannedAction(name=name, params=clean, preview=preview)
                 return
         self._actions.append(PlannedAction(name=name, params=clean, preview=preview))
 

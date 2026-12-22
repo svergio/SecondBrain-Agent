@@ -336,3 +336,14 @@ def test_handbook_history_default_unchanged(isolated_env: Path, monkeypatch: pyt
     assert seen["enable_history"] is None
     query_mod.run_query(isolated_env, "q", session_id="s1")
     assert seen["enable_history"] is True
+
+
+def test_plan_collapses_double_restore_of_one_note() -> None:
+    from second_brain.pipelines.maintainer import PlannedAction, _PlanCollector
+
+    actions: list[PlannedAction] = []
+    collector = _PlanCollector(actions)
+    collector.add("restore", {"rel": "Wiki/A.md"}, {"rel": "Wiki/A.md", "id": "r1"})
+    collector.add("restore", {"rev_id": "r1", "rel": "Wiki/A.md"}, {"rel": "Wiki/A.md", "id": "r1"})
+    collector.add("restore", {"rel": "Wiki/A.md"}, {"rel": "Wiki/A.md", "id": "r1"})
+    assert [a.params for a in actions] == [{"rev_id": "r1", "rel": "Wiki/A.md"}]

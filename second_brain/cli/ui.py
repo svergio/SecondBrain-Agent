@@ -91,7 +91,8 @@ class Ui:
             for row in results:
                 name = row.get("name")
                 ok = row.get("ok")
-                self.console.print(f"{name}: {'ok' if ok else 'FAIL'}")
+                detail = row.get("error") or (row.get("result") or {}).get("rel") or ""
+                self.console.print(f"{name}: {'ok' if ok else 'FAIL'} {detail}".rstrip())
             return
         table = Table(title="Apply results", show_header=True)
         table.add_column("Action")
@@ -99,7 +100,8 @@ class Ui:
         table.add_column("Detail")
         for row in results:
             ok = bool(row.get("ok"))
-            detail = row.get("error") or str((row.get("result") or {}).get("count", ""))
+            result = row.get("result") or {}
+            detail = row.get("error") or result.get("rel") or result.get("count", "")
             table.add_row(str(row.get("name")), "yes" if ok else "no", str(detail)[:120])
         self.console.print(table)
 
