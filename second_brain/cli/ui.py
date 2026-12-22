@@ -117,7 +117,7 @@ class Ui:
 
     def error(self, msg: str) -> None:
         if self.plain:
-            self.console.print(f"error: {msg}", file=sys.stderr)
+            sys.stderr.write(f"error: {msg}\n")
         else:
             self.console.print(Text(f"error: {msg}", style="bold red"))
 

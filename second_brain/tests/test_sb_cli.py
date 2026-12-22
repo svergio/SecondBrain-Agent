@@ -206,3 +206,12 @@ def test_plain_mode_no_ansi(isolated_env: Path, monkeypatch: pytest.MonkeyPatch,
     main(["ask", "hi"])
     out = capsys.readouterr().out
     assert re.search(r"\x1b\[", out) is None
+
+def test_error_in_plain_mode_goes_to_stderr(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from second_brain.cli.ui import Ui
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    Ui().error("GPU busy")
+    captured = capsys.readouterr()
+    assert "error: GPU busy" in captured.err
+    assert "GPU busy" not in captured.out

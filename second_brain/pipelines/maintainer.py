@@ -1,5 +1,3 @@
-"""Maintainer agent: inspect vault, plan repairs; writes only after operator confirm."""
-
 from __future__ import annotations
 
 import json
@@ -98,8 +96,7 @@ def _run_quarantine_list(vault: Path, params: dict[str, Any], apply: bool) -> di
 
 def _run_restore(vault: Path, params: dict[str, Any], apply: bool) -> dict[str, Any]:
     if apply:
-        lock_fn = run_maintain_restore
-        return lock_fn(
+        return run_maintain_restore(
             vault,
             rev_id=params.get("rev_id") or params.get("id") or None,
             rel=params.get("rel") or None,

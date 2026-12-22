@@ -173,6 +173,8 @@ def cmd_maintain(
 def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
     from rich.console import Console
 
+    from . import __version__
+
     cache = Path.home() / ".cache" / "second-brain"
     cache.mkdir(parents=True, exist_ok=True)
     history_path = cache / "sb_history"
@@ -181,7 +183,7 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
     model = config.agent_model()
     vault = _vault_path()
 
-    ui.banner(__import__("second_brain.cli", fromlist=["__version__"]).__version__)
+    ui.banner(__version__)
     ui.console.print("Handbook chat. Slash commands: /help /ask /maintain /status /rag /model /new /quit")
     ui.console.print(f"session {session_id}")
 
