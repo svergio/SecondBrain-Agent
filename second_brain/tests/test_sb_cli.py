@@ -521,3 +521,16 @@ def test_plan_collapses_double_restore_of_one_note() -> None:
     collector.add("restore", {"rev_id": "r1", "rel": "Wiki/A.md"}, {"rel": "Wiki/A.md", "id": "r1"})
     collector.add("restore", {"rel": "Wiki/A.md"}, {"rel": "Wiki/A.md", "id": "r1"})
     assert [a.params for a in actions] == [{"rev_id": "r1", "rel": "Wiki/A.md"}]
+
+
+def test_watch_and_full_flags_reach_commands(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr("second_brain.cli.app.cmd_agents", lambda ui, watch=False: seen.update(agents=watch) or 0)
+    monkeypatch.setattr("second_brain.cli.app.cmd_plan", lambda ui, watch=False: seen.update(plan=watch) or 0)
+    monkeypatch.setattr("second_brain.cli.app.cmd_read", lambda ui, path, full=False: seen.update(read=(path, full)) or 0)
+    from second_brain.cli import main
+
+    assert main(["agents", "--watch"]) == 0
+    assert main(["plan", "--watch"]) == 0
+    assert main(["read", "--full", "Some", "Note"]) == 0
+    assert seen == {"agents": True, "plan": True, "read": ("Some Note", True)}

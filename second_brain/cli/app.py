@@ -430,6 +430,8 @@ def _parse_agent_argv(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--continue", dest="session_cont", default="")
     parser.add_argument("--yes", action="store_true")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--watch", action="store_true")
+    parser.add_argument("--full", action="store_true")
     parser.add_argument("rest", nargs="*")
     ns = parser.parse_intermixed_args(argv)
     return ns, list(ns.rest)
@@ -521,22 +523,15 @@ def main(argv: list[str] | None = None) -> int:
             phrase = phrase[1:-1]
         return cmd_maintain(ui, phrase, model=opts.model, yes=opts.yes)
     if sub == "read":
-        full = False
-        args = list(rest[1:])
-        while args and args[0] == "--full":
-            full = True
-            args = args[1:]
-        if not args:
+        path_arg = " ".join(rest[1:]).strip()
+        if not path_arg:
             ui.error("sb read requires a vault-relative path")
             return 2
-        path_arg = args[0]
-        return cmd_read(ui, path_arg, full=full)
+        return cmd_read(ui, path_arg, full=opts.full)
     if sub == "plan":
-        watch = "--watch" in rest
-        return cmd_plan(ui, watch=watch)
+        return cmd_plan(ui, watch=opts.watch)
     if sub == "agents":
-        watch = "--watch" in rest
-        return cmd_agents(ui, watch=watch)
+        return cmd_agents(ui, watch=opts.watch)
 
     if sub in ctl_list():
         return _dispatch_ctl(raw, verbose=verbose_cli or opts.verbose)
