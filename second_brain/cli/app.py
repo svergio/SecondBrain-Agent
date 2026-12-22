@@ -16,11 +16,15 @@ from .. import config
 from ..pipelines.maintainer import apply_plan, run_maintainer
 from ..pipelines.query import run_query
 from ..vault_rag import search as rag_search
+from .agents_list import format_agents_report
+from .read_note import close_matches, read_note_payload, resolve_read_file
 from .ui import Ui
 
 AGENT_COMMANDS: dict[str, str] = {
     "ask": "Handbook Q&A over the vault (read-only)",
     "maintain": "Maintainer repairs with confirm-before-write",
+    "read": "Print a vault note (read-only)",
+    "agents": "Show running pipeline PID locks",
     "help": "Show agent and operator commands",
     "version": "Print package version",
 }
@@ -119,6 +123,54 @@ def cmd_ask(
     return 0
 
 
+def cmd_read(ui: Ui, rel_path: str, *, full: bool = False) -> int:
+    vault = _vault_path()
+    try:
+        path = resolve_read_file(vault, rel_path)
+    except PermissionError as exc:
+        ui.error(str(exc))
+        return 2
+    except FileNotFoundError:
+        ui.console.print(f"not found: {rel_path}")
+        matches = close_matches(vault, rel_path)
+        if matches:
+            ui.console.print("close matches:")
+            for m in matches:
+                ui.console.print(f"  {m}")
+        return 2
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        ui.error(str(exc))
+        return 2
+    fm_line, body, extra = read_note_payload(text, full=full)
+    ui.vault_read(fm_line, body, more_lines=extra)
+    return 0
+
+
+def cmd_agents(ui: Ui, *, watch: bool = False) -> int:
+    import time
+
+    from rich.live import Live
+
+    vault = _vault_path()
+
+    def snapshot() -> str:
+        return format_agents_report(vault)
+
+    if watch and not ui.plain:
+        try:
+            with Live(snapshot(), console=ui.console, refresh_per_second=2) as live:
+                while True:
+                    time.sleep(2)
+                    live.update(snapshot())
+        except KeyboardInterrupt:
+            ui.console.print()
+            return 0
+    ui.console.print(snapshot())
+    return 0
+
+
 def cmd_maintain(
     ui: Ui,
     phrase: str,
@@ -185,7 +237,7 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
     vault = _vault_path()
 
     ui.banner(__version__)
-    ui.console.print("Handbook chat. Slash commands: /help /ask /maintain /status /rag /model /new /quit")
+    ui.console.print("Handbook chat. Slash commands: /help /ask /maintain /read /agents /status /rag /model /new /quit")
     ui.console.print(f"session {session_id}")
 
     ctl_set = set(ctl_commands)
@@ -214,6 +266,13 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
             if cmd == "maintain":
                 if arg:
                     cmd_maintain(ui, arg, model=model)
+                continue
+            if cmd == "read":
+                if arg:
+                    cmd_read(ui, arg)
+                continue
+            if cmd == "agents":
+                cmd_agents(ui)
                 continue
             if cmd == "status":
                 from ..harness import health_status
@@ -261,8 +320,22 @@ def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
         if first in ctl_set:
             _dispatch_ctl(tokens)
             continue
-        if first in ("ask", "maintain"):
+        if first in ("ask", "maintain", "read", "agents"):
             arg = line.split(None, 1)[1].strip() if len(tokens) > 1 else ""
+            if first == "agents":
+                watch = "--watch" in tokens
+                cmd_agents(ui, watch=watch)
+                continue
+            if first == "read":
+                full = "--full" in tokens
+                path_arg = arg.replace("--full", "").strip() if arg else ""
+                if not path_arg and len(tokens) > 1:
+                    path_arg = " ".join(t for t in tokens[1:] if t != "--full").strip()
+                if path_arg:
+                    cmd_read(ui, path_arg, full=full)
+                else:
+                    ui.error("read requires a path")
+                continue
             if arg and first == "ask":
                 cmd_ask(ui, arg, model=model, session_id=session_id)
             elif arg:
@@ -392,6 +465,20 @@ def main(argv: list[str] | None = None) -> int:
         if phrase.startswith('"') and phrase.endswith('"'):
             phrase = phrase[1:-1]
         return cmd_maintain(ui, phrase, model=opts.model, yes=opts.yes)
+    if sub == "read":
+        full = False
+        args = list(rest[1:])
+        while args and args[0] == "--full":
+            full = True
+            args = args[1:]
+        if not args:
+            ui.error("sb read requires a vault-relative path")
+            return 2
+        path_arg = args[0]
+        return cmd_read(ui, path_arg, full=full)
+    if sub == "agents":
+        watch = "--watch" in rest
+        return cmd_agents(ui, watch=watch)
 
     if sub in ctl_list():
         return _dispatch_ctl(raw)

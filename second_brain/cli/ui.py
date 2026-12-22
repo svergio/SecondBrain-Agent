@@ -120,3 +120,18 @@ class Ui:
             sys.stderr.write(f"error: {msg}\n")
         else:
             self.console.print(Text(f"error: {msg}", style="bold red"))
+
+    def vault_read(self, fm_line: str, markdown_body: str, *, more_lines: int = 0) -> None:
+        if self.plain:
+            if fm_line:
+                self.console.print(fm_line)
+            self.console.print(markdown_body)
+            if more_lines:
+                self.console.print(f"... {more_lines} more lines")
+            return
+        if fm_line:
+            self.console.print(Text(fm_line, style="dim"))
+        if markdown_body:
+            self.console.print(Markdown(markdown_body))
+        if more_lines:
+            self.console.print(Text(f"... {more_lines} more lines", style="dim"))

@@ -49,6 +49,25 @@ sb maintain "откати сломанные заметки за последн�
 sb maintain "верни заметку Ideas/foo.md" --yes   # для скриптов, stdin не TTY
 ```
 
+### Чтение заметки без LLM
+
+```bash
+sb read Ideas/foo.md
+sb read Ideas/foo          # без .md попробует Ideas/foo.md
+sb read Ideas/foo --full   # без лимита ~400 строк
+```
+
+Путь относительно корня vault (как в строке `Paths:` у `ask`). За пределы vault (`..`) не выходит; защищённые папки читать можно. В TTY — Markdown и строка метаданных из YAML; с `NO_COLOR` — plain text.
+
+### Активные пайплайны
+
+```bash
+sb agents
+sb agents --watch   # обновление каждые 2 с в TTY (Ctrl-C — выход 0)
+```
+
+Список живых `.pid` в `Wiki/_machine/`, устаревшие файлы отдельно, хвост `status.log` (5 строк). Блокировки GPU не берёт.
+
 ### Интерактивный чат (TTY)
 
 ```bash
@@ -62,6 +81,8 @@ sb
 | `/help` | Список команд |
 | `/ask <вопрос>` | Разовый вопрос Handbook |
 | `/maintain <фраза>` | Maintainer |
+| `/read <путь>` | Печать заметки |
+| `/agents` | PID-локи пайплайнов |
 | `/status` | JSON health |
 | `/rag <запрос>` | Топ-5 RAG-хитов |
 | `/model [id]` | Показать или сменить модель |

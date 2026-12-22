@@ -338,6 +338,82 @@ def test_handbook_history_default_unchanged(isolated_env: Path, monkeypatch: pyt
     assert seen["enable_history"] is True
 
 
+def test_sb_read_note_strips_frontmatter(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = (
+        "---\n"
+        "title: Demo\n"
+        "tags:\n"
+        "  - alpha\n"
+        "updated: 2025-06-01\n"
+        "---\n"
+        "# Demo\n\n"
+        "visible body\n"
+    )
+    _vault_layout(isolated_env, "Ideas/demo.md", body)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    from second_brain.cli import main
+
+    rc = main(["read", "Ideas/demo"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "title=Demo" in out
+    assert "tags=alpha" in out
+    assert "updated=2025-06-01" in out
+    assert "visible body" in out
+    assert "---" not in out.split("visible body")[0][-80:]
+
+
+def test_sb_read_rejects_traversal(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    from second_brain.cli import main
+
+    rc = main(["read", "../secret.md"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "error:" in captured.err
+    assert "outside vault" in captured.err.lower()
+
+
+def test_sb_read_suggests_close_matches(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _vault_layout(isolated_env, "Ideas/alpha-homelab-note.md", "# A\n")
+    _vault_layout(isolated_env, "Wiki/beta-homelab.md", "# B\n")
+    monkeypatch.setenv("NO_COLOR", "1")
+    from second_brain.cli import main
+
+    rc = main(["read", "homelab"])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "not found" in out
+    assert "close matches" in out
+    assert "homelab" in out
+
+
+def test_sb_agents_live_and_stale_pid(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mdir = isolated_env / "Wiki" / "_machine"
+    mdir.mkdir(parents=True)
+    (mdir / "query.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    (mdir / "wiki-search.pid").write_text("999999999\n", encoding="utf-8")
+    monkeypatch.setenv("NO_COLOR", "1")
+    from second_brain.cli import main
+
+    rc = main(["agents"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "query" in out
+    assert f"pid={os.getpid()}" in out
+    assert "stale" in out
+    assert "wiki-search" in out
+
+
 def test_plan_collapses_double_restore_of_one_note() -> None:
     from second_brain.pipelines.maintainer import PlannedAction, _PlanCollector
 
