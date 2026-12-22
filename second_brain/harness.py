@@ -718,20 +718,6 @@ def _landing_deliverable(
     return what + (f" with every required section: {', '.join(heads)}" if heads else "")
 
 
-def _landing_deliverable(
-    target_note: str,
-    required_headings: list[str] | tuple[str, ...] | None,
-    final_format: str,
-) -> str:
-    if final_format.strip():
-        return final_format.strip()
-    heads = [h.strip() for h in (required_headings or ()) if (h or "").strip()]
-    if not heads and not target_note:
-        return ""
-    what = f"the complete document for {target_note}" if target_note else "the complete document"
-    return what + (f" with every required section: {', '.join(heads)}" if heads else "")
-
-
 def run_agent_loop(
     task: str,
     model: str = "",
