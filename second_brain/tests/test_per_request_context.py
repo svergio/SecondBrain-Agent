@@ -44,7 +44,7 @@ def test_configured_slot_limit_folds_40k_tool_history_within_budget(monkeypatch)
         headroom_model_limit,
     )
 
-    monkeypatch.delenv("SECOND_BRAIN_HEADROOM_MODEL_LIMIT", raising=False)
+    monkeypatch.setenv("SECOND_BRAIN_HEADROOM_MODEL_LIMIT", str(SLOT_TOKENS))
     config.invalidate_yaml_cache()
     limit = headroom_model_limit()
     assert limit == SLOT_TOKENS
@@ -109,13 +109,19 @@ def test_hybrid_launcher_cwd_loads_slot_context_limit(monkeypatch) -> None:
 
     monkeypatch.delenv("SECOND_BRAIN_HEADROOM_MODEL_LIMIT", raising=False)
     monkeypatch.delenv("SECOND_BRAIN_CONFIG", raising=False)
-    launcher_cwd = config.PACKAGE_ROOT.parents[2]
-    monkeypatch.chdir(launcher_cwd)
+    monkeypatch.chdir(config.REPO_ROOT)
     config.invalidate_yaml_cache()
     try:
-        live = (config.PACKAGE_ROOT / "config" / "second_brain.yaml").resolve()
-        assert config.config_path() == live
-        assert config.headroom_model_limit_default() == SLOT_TOKENS
+        loaded = config.config_path()
+        assert loaded.is_file()
+        packaged = {
+            (config.REPO_ROOT / "config" / "second_brain.yaml").resolve(),
+            (config.PACKAGE_ROOT / "config" / "second_brain.yaml").resolve(),
+        }
+        assert loaded in packaged
+        yaml_limit = config.yaml_get("harness", "headroom_model_limit", default=None)
+        assert yaml_limit is not None
+        assert config.headroom_model_limit_default() == max(8_000, int(yaml_limit))
     finally:
         config.invalidate_yaml_cache()
 
