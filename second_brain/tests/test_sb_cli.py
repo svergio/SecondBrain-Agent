@@ -536,6 +536,107 @@ def test_watch_and_full_flags_reach_commands(isolated_env: Path, monkeypatch: py
     assert seen == {"agents": True, "plan": True, "read": ("Some Note", True)}
 
 
+def test_load_plan_coerces_bad_steps_and_ids(isolated_env: Path) -> None:
+    import json
+
+    from second_brain.hybrid_checklist import load_plan
+
+    bad = isolated_env / "Raw" / "_machine" / "hybrid-checklist.json"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_text(json.dumps({"plan_id": "y", "task": "t", "steps": 3}), encoding="utf-8")
+    plan = load_plan(isolated_env)
+    assert plan["steps"] == []
+    bad.write_text(
+        json.dumps(
+            {
+                "plan_id": "z",
+                "task": "t",
+                "steps": [{"id": "nope", "title": "step a", "status": "weird"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan = load_plan(isolated_env)
+    assert len(plan["steps"]) == 1
+    assert plan["steps"][0]["id"] == 0
+    assert plan["steps"][0]["status"] == "pending"
+
+
+def test_sb_plan_and_agents_tolerate_corrupt_checklist(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    mdir = isolated_env / "Raw" / "_machine"
+    mdir.mkdir(parents=True)
+    (mdir / "hybrid-checklist.json").write_text(json.dumps({"steps": 3, "task": "x"}), encoding="utf-8")
+    monkeypatch.setenv("NO_COLOR", "1")
+    from second_brain.cli import main
+
+    assert main(["plan"]) == 0
+    assert main(["agents"]) == 0
+    capsys.readouterr()
+
+
+def test_format_usage_row_skips_bad_numbers() -> None:
+    from second_brain.cli.machine_data import format_usage_row
+
+    row = {"ts": "2025-01-01T12:00:00Z", "phase": "p", "model": "m", "total_tokens": "x", "wall_ms": 100}
+    assert format_usage_row(row).endswith("- -")
+
+
+def test_scan_locks_unreadable_pid_is_stale(isolated_env: Path) -> None:
+    from second_brain.cli.agents_list import scan_locks
+
+    mdir = isolated_env / "Wiki" / "_machine"
+    mdir.mkdir(parents=True)
+    bad = mdir / "broken.pid"
+    bad.write_text("12\n", encoding="utf-8")
+    bad.chmod(0o000)
+    try:
+        live, stale = scan_locks(isolated_env)
+    finally:
+        bad.chmod(0o644)
+    assert live == []
+    assert ("broken", 0) in stale
+
+
+def test_sb_read_rejects_absolute_and_nul(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    from second_brain.cli import main
+
+    for arg in ("/etc/passwd", "C:/Windows/foo.md", "Ideas/a\x00b.md"):
+        rc = main(["read", arg])
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "error:" in captured.err
+
+
+def test_plan_watch_surfaces_snapshot_errors(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from second_brain.cli.app import Ui, cmd_plan
+
+    class _Live:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            pass
+
+        def __enter__(self) -> _Live:
+            return self
+
+        def __exit__(self, *a: Any) -> None:
+            return None
+
+        def update(self, *_a: Any) -> None:
+            raise RuntimeError("plan live broke")
+
+    monkeypatch.setattr("rich.live.Live", _Live)
+    monkeypatch.setattr("time.sleep", lambda *_a: None)
+    ui = Ui()
+    ui.plain = False
+    assert cmd_plan(ui, watch=True) == 2
+
+
 def test_plan_shows_paused_without_live_lock(isolated_env: Path) -> None:
     from second_brain.cli.plan_view import format_plan_plain
 

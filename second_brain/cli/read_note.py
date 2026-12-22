@@ -62,6 +62,11 @@ def resolve_read_file(vault: Path, rel_arg: str) -> Path:
     raw = (rel_arg or "").strip()
     if not raw:
         raise FileNotFoundError(raw)
+    if "\x00" in raw:
+        raise ValueError("path contains null byte")
+    slash = raw.replace("\\", "/")
+    if slash.startswith("/") or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
+        raise ValueError("absolute paths not allowed")
     norm = _normalize_vault_rel(raw)
     path = vault / norm
     if path.is_file():

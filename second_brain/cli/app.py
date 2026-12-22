@@ -130,6 +130,9 @@ def cmd_read(ui: Ui, rel_path: str, *, full: bool = False) -> int:
     vault = _vault_path()
     try:
         path = resolve_read_file(vault, rel_path)
+    except (ValueError, OSError) as exc:
+        ui.error(str(exc))
+        return 2
     except PermissionError as exc:
         ui.error(str(exc))
         return 2
@@ -172,6 +175,9 @@ def cmd_plan(ui: Ui, *, watch: bool = False) -> int:
         except KeyboardInterrupt:
             ui.console.print()
             return 0
+        except Exception as exc:  # noqa: BLE001
+            ui.error(str(exc))
+            return 2
     if ui.plain:
         ui.console.print(snapshot(), markup=False)
     else:
@@ -195,6 +201,9 @@ def cmd_agents(ui: Ui, *, watch: bool = False) -> int:
         except KeyboardInterrupt:
             ui.console.print()
             return 0
+        except Exception as exc:  # noqa: BLE001
+            ui.error(str(exc))
+            return 2
     text = format_agents_report(vault)
     if ui.plain:
         ui.console.print(text, markup=False)

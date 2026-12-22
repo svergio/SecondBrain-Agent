@@ -42,8 +42,11 @@ def load_plan(vault: Path | None = None) -> dict[str, Any]:
         return empty_plan()
     if not isinstance(data, dict):
         return empty_plan()
+    raw_steps = data.get("steps")
+    if not isinstance(raw_steps, list):
+        raw_steps = []
     steps = []
-    for i, raw in enumerate(list(data.get("steps") or [])):
+    for i, raw in enumerate(raw_steps):
         if not isinstance(raw, dict):
             continue
         title = str(raw.get("title") or raw.get("content") or "").strip()
@@ -52,9 +55,17 @@ def load_plan(vault: Path | None = None) -> dict[str, Any]:
         st = str(raw.get("status") or "pending").strip().lower()
         if st not in STATUSES:
             st = "pending"
+        rid = raw.get("id")
+        if rid is None:
+            step_id = i
+        else:
+            try:
+                step_id = int(rid)
+            except (TypeError, ValueError):
+                step_id = i
         steps.append(
             {
-                "id": int(raw.get("id") if raw.get("id") is not None else i),
+                "id": step_id,
                 "title": title[:200],
                 "status": st,
                 "evidence": str(raw.get("evidence") or "")[:500],
