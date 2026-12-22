@@ -1,0 +1,372 @@
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from prompt_toolkit import PromptSession
+from prompt_toolkit.history import FileHistory
+
+from .. import config
+from ..pipelines.maintainer import apply_plan, run_maintainer
+from ..pipelines.query import run_query
+from ..vault_rag import search as rag_search
+from .ui import Ui
+
+AGENT_COMMANDS: dict[str, str] = {
+    "ask": "Handbook Q&A over the vault (read-only)",
+    "maintain": "Maintainer repairs with confirm-before-write",
+    "help": "Show agent and operator commands",
+    "version": "Print package version",
+}
+
+_CTL_DESCRIPTIONS: dict[str, str] = {
+    "query": "JSON vault Q&A (same handbook agent as sb ask)",
+    "maintain-revisions": "List revision snapshots",
+    "maintain-restore": "Restore a note from a revision",
+    "maintain-rollback": "Rollback notes since a timestamp",
+    "maintain-quarantine": "Quarantine or restore broken wiki pages",
+    "vault-rag-status": "RAG index statistics",
+    "vault-rag-search": "Semantic search over the vault",
+    "status": "Pipeline health snapshot",
+    "graph-lint": "Orphans, stubs, broken links report",
+}
+
+
+def _load_ctl_module():
+    script = config.REPO_ROOT / "scripts" / "second_brainctl.py"
+    spec = importlib.util.spec_from_file_location("second_brainctl", script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {script}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _vault_path() -> Path:
+    return config.vault_root().resolve()
+
+
+def _session_id(prefix: str = "sb") -> str:
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{prefix}-{ts}"
+
+
+def _print_help(ui: Ui, ctl_commands: tuple[str, ...]) -> None:
+    lines = ["Agent commands:"]
+    for name, desc in AGENT_COMMANDS.items():
+        lines.append(f"  sb {name:<12} {desc}")
+    lines.append("")
+    lines.append("Operator commands (second_brainctl):")
+    for cmd in ctl_commands:
+        desc = _CTL_DESCRIPTIONS.get(cmd, "Pipeline / operator command")
+        lines.append(f"  sb {cmd:<22} {desc}")
+    ui.console.print("\n".join(lines))
+
+
+def _confirm_apply(ui: Ui, n: int) -> bool:
+    if n <= 0:
+        return False
+    if not sys.stdin.isatty():
+        return False
+    try:
+        reply = input(f"Apply these {n} changes? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return reply in ("y", "yes")
+
+
+def cmd_ask(
+    ui: Ui,
+    question: str,
+    *,
+    model: str = "",
+    web: bool = False,
+    session_id: str = "",
+) -> int:
+    vault = _vault_path()
+    chosen_model = (model or config.agent_model()).strip()
+
+    def on_step(ev: dict[str, Any]) -> None:
+        ui.step(ev)
+
+    try:
+        with ui.spinner("Handbook"):
+            result = run_query(
+                vault,
+                question,
+                model=chosen_model,
+                web=web,
+                session_id=session_id,
+                on_step=on_step,
+            )
+    except KeyboardInterrupt:
+        ui.console.print("interrupted")
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        ui.error(str(exc))
+        return 2
+    if not result.get("ok"):
+        ui.error(str(result.get("error") or "query failed"))
+        return 2
+    ui.answer(str(result.get("answer") or ""), list(result.get("paths") or []))
+    ui.footer("handbook", chosen_model, str(vault), session_id)
+    return 0
+
+
+def cmd_maintain(
+    ui: Ui,
+    phrase: str,
+    *,
+    model: str = "",
+    yes: bool = False,
+) -> int:
+    vault = _vault_path()
+    chosen_model = (model or config.agent_model()).strip()
+
+    def on_step(ev: dict[str, Any]) -> None:
+        ui.step(ev)
+
+    try:
+        with ui.spinner("Maintainer"):
+            plan = run_maintainer(
+                vault,
+                phrase,
+                model=chosen_model,
+                on_step=on_step,
+            )
+    except KeyboardInterrupt:
+        ui.console.print("interrupted")
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        ui.error(str(exc))
+        return 2
+
+    ui.answer(plan.answer, None)
+    ui.plan(plan)
+    ui.footer("maintainer", chosen_model, str(vault))
+
+    if not plan.actions:
+        return 0
+
+    if sys.stdin.isatty():
+        do_apply = _confirm_apply(ui, len(plan.actions))
+    else:
+        do_apply = bool(yes)
+    if not do_apply:
+        return 0
+
+    try:
+        with ui.spinner("Applying"):
+            results = apply_plan(vault, plan)
+    except KeyboardInterrupt:
+        ui.console.print("interrupted")
+        return 130
+    ui.apply_results(results)
+    return 0 if all(r.get("ok") for r in results) else 2
+
+
+def _run_interactive_chat(ui: Ui, ctl_commands: tuple[str, ...]) -> int:
+    from rich.console import Console
+
+    cache = Path.home() / ".cache" / "second-brain"
+    cache.mkdir(parents=True, exist_ok=True)
+    history_path = cache / "sb_history"
+    session = PromptSession(history=FileHistory(str(history_path)))
+    session_id = _session_id()
+    model = config.agent_model()
+    vault = _vault_path()
+
+    ui.banner(__import__("second_brain.cli", fromlist=["__version__"]).__version__)
+    ui.console.print("Handbook chat. Slash commands: /help /ask /maintain /status /rag /model /new /quit")
+    ui.console.print(f"session {session_id}")
+
+    ctl_set = set(ctl_commands)
+
+    while True:
+        try:
+            line = session.prompt("sb> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            ui.console.print()
+            return 0
+        if not line:
+            continue
+        if line.startswith("/"):
+            parts = line[1:].split(maxsplit=1)
+            cmd = parts[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if cmd in ("quit", "exit", "q"):
+                return 0
+            if cmd == "help":
+                _print_help(ui, ctl_commands)
+                continue
+            if cmd == "ask":
+                if arg:
+                    cmd_ask(ui, arg, model=model, session_id=session_id)
+                continue
+            if cmd == "maintain":
+                if arg:
+                    cmd_maintain(ui, arg, model=model)
+                continue
+            if cmd == "status":
+                from ..harness import health_status
+
+                Console().print_json(data=health_status())
+                continue
+            if cmd == "rag":
+                if not arg:
+                    continue
+                hits = rag_search(vault, arg, k=5)
+                table_console = Console()
+                from rich.table import Table
+
+                t = Table(title=f"RAG: {arg[:60]}")
+                t.add_column("Path")
+                t.add_column("Score")
+                for h in hits:
+                    t.add_row(str(h.get("path") or ""), f"{float(h.get('score') or 0):.3f}")
+                table_console.print(t)
+                continue
+            if cmd == "model":
+                if arg:
+                    model = arg
+                ui.console.print(f"model={model}")
+                continue
+            if cmd == "new":
+                session_id = _session_id()
+                ui.console.print(f"session {session_id}")
+                continue
+            ui.console.print(f"unknown slash command /{cmd}")
+            continue
+
+        first = line.split(None, 1)[0]
+        if first in ctl_set:
+            return _dispatch_ctl(line.split())
+        if first in AGENT_COMMANDS and first not in ("help", "version"):
+            continue
+        rc = cmd_ask(ui, line, model=model, session_id=session_id)
+        if rc == 130:
+            continue
+        if rc != 0:
+            return rc
+
+
+def _dispatch_ctl(argv: list[str]) -> int:
+    mod = _load_ctl_module()
+    return int(mod.main(argv))
+
+
+def _first_command_token(argv: list[str]) -> str | None:
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("--model", "--continue") and i + 1 < len(argv):
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok
+    return None
+
+
+def _parse_agent_argv(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
+    parser = argparse.ArgumentParser(prog="sb", add_help=False)
+    parser.add_argument("--print", dest="print_mode", action="store_true")
+    parser.add_argument("--model", default="")
+    parser.add_argument("--web", action="store_true")
+    parser.add_argument("--continue", dest="session_cont", default="")
+    parser.add_argument("--yes", action="store_true")
+    parser.add_argument("rest", nargs="*")
+    ns = parser.parse_intermixed_args(argv)
+    return ns, list(ns.rest)
+
+
+def _ctl_commands() -> tuple[str, ...]:
+    mod = _load_ctl_module()
+    return getattr(mod, "COMMANDS", ())
+
+
+def main(argv: list[str] | None = None) -> int:
+    from . import __version__
+
+    raw = list(argv if argv is not None else sys.argv[1:])
+    ui = Ui()
+
+    def ctl_list() -> tuple[str, ...]:
+        return _ctl_commands()
+
+    if not raw:
+        if sys.stdin.isatty():
+            return _run_interactive_chat(ui, ctl_list())
+        _print_help(ui, ctl_list())
+        return 2
+
+    head = _first_command_token(raw)
+    if head and head in ctl_list() and head not in AGENT_COMMANDS:
+        return _dispatch_ctl(raw)
+
+    opts, rest = _parse_agent_argv(raw)
+    if opts.print_mode:
+        if not rest:
+            ui.error("--print requires a question")
+            return 2
+        question = " ".join(rest).strip()
+        os.environ["NO_COLOR"] = os.environ.get("NO_COLOR", "1")
+        ui = Ui()
+        return cmd_ask(
+            ui,
+            question,
+            model=opts.model,
+            web=opts.web,
+            session_id=opts.session_cont,
+        )
+
+    if not rest:
+        if sys.stdin.isatty():
+            return _run_interactive_chat(ui, ctl_list())
+        _print_help(ui, ctl_list())
+        return 2
+
+    sub = rest[0]
+    if sub in ("-h", "--help"):
+        _print_help(ui, ctl_list())
+        return 0
+    if sub == "help":
+        _print_help(ui, ctl_list())
+        return 0
+    if sub == "version":
+        ui.console.print(__version__)
+        return 0
+    if sub == "ask":
+        if len(rest) < 2:
+            ui.error('sb ask requires a question, e.g. sb ask "..."')
+            return 2
+        question = " ".join(rest[1:]).strip()
+        if question.startswith('"') and question.endswith('"'):
+            question = question[1:-1]
+        return cmd_ask(
+            ui,
+            question,
+            model=opts.model,
+            web=opts.web,
+            session_id=opts.session_cont,
+        )
+    if sub == "maintain":
+        if len(rest) < 2:
+            ui.error('sb maintain requires a phrase')
+            return 2
+        phrase = " ".join(rest[1:]).strip()
+        if phrase.startswith('"') and phrase.endswith('"'):
+            phrase = phrase[1:-1]
+        return cmd_maintain(ui, phrase, model=opts.model, yes=opts.yes)
+
+    if sub in ctl_list():
+        return _dispatch_ctl(raw)
+
+    ui.error(f"unknown command: {sub}")
+    return 2

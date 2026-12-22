@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.tools import BaseTool
+
+os.environ.setdefault("HEADROOM_OFFLINE", "1")
+os.environ.setdefault("SECOND_BRAIN_HEADROOM", "0")
+os.environ.setdefault("OBSIDIAN_REST", "0")
+
+
+class _DummyLock:
+    def release(self) -> None:
+        pass
+
+
+def _vault_layout(vault: Path, rel: str, body: str) -> None:
+    path = vault / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+
+
+@pytest.fixture
+def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    from second_brain import config as cfg
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    monkeypatch.setenv("SECOND_BRAIN_VAULT", str(vault))
+    monkeypatch.setenv("OBSIDIAN_REST", "0")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(cfg, "vault_root", lambda: vault)
+    return vault
+
+
+def test_sb_ask_handbook_plain(isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from second_brain.pipelines import query as query_mod
+
+    seen: dict[str, Any] = {}
+
+    def fake_loop(*_a: Any, **kw: Any) -> dict[str, Any]:
+        seen["agent_name"] = kw.get("agent_name")
+        return {"ok": True, "answer": "Answer from handbook"}
+
+    monkeypatch.setattr(query_mod, "run_agent_loop", fake_loop)
+    monkeypatch.setattr(query_mod, "acquire_gpu", lambda *_a, **_k: _DummyLock())
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    from second_brain.cli import main
+
+    rc = main(["ask", "what is homelab?"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert seen.get("agent_name") == "handbook"
+    assert "Answer from handbook" in out
+    assert "\x1b[" not in out
+
+
+def test_sb_maintain_dry_run_rollback(isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from second_brain.pipelines import maintainer as maint_mod
+    from second_brain.revisions import list_revisions, snapshot_before_write
+
+    rel = "Ideas/note.md"
+    original = "# Note\n\noriginal body\n"
+    changed = "# Note\n\nchanged body\n"
+    _vault_layout(isolated_env, rel, original)
+    snap = snapshot_before_write(isolated_env, rel, op="test", command="test")
+    assert snap
+    _vault_layout(isolated_env, rel, changed)
+    since = str(snap.get("ts") or "")
+
+    def fake_loop(task: str, *, extra_tools: list[Any] | None = None, **_kw: Any) -> dict[str, Any]:
+        rollback_tool: BaseTool | None = None
+        for t in extra_tools or []:
+            if getattr(t, "name", "") == "maintainer_rollback":
+                rollback_tool = t
+                break
+        assert rollback_tool is not None
+        rollback_tool.invoke({"since": since})
+        return {"ok": True, "answer": "Will rollback your note."}
+
+    monkeypatch.setattr(maint_mod, "run_agent_loop", fake_loop)
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    from second_brain.cli import main
+
+    rc = main(["maintain", "rollback my note"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "rollback" in out.lower() or "Planned" in out
+    assert (isolated_env / rel).read_text(encoding="utf-8") == changed
+    revs = list_revisions(isolated_env, rel=rel, limit=5)
+    assert revs
+
+
+def test_sb_maintain_yes_applies_rollback(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from second_brain.pipelines import maintainer as maint_mod
+    from second_brain.revisions import snapshot_before_write
+
+    rel = "Ideas/note.md"
+    original = "# Note\n\noriginal body\n"
+    changed = "# Note\n\nchanged body\n"
+    _vault_layout(isolated_env, rel, original)
+    snap = snapshot_before_write(isolated_env, rel, op="test", command="test")
+    since = str(snap.get("ts") or "")
+    _vault_layout(isolated_env, rel, changed)
+
+    def fake_loop(task: str, *, extra_tools: list[Any] | None = None, **_kw: Any) -> dict[str, Any]:
+        for t in extra_tools or []:
+            if getattr(t, "name", "") == "maintainer_rollback":
+                t.invoke({"since": since})
+                break
+        return {"ok": True, "answer": "Rollback planned."}
+
+    from second_brain.pipelines import maintain as maintain_pipe
+
+    monkeypatch.setattr(maint_mod, "run_agent_loop", fake_loop)
+    monkeypatch.setattr(maintain_pipe, "acquire_gpu", lambda *_a, **_k: _DummyLock())
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    from second_brain.cli import main
+
+    rc = main(["maintain", "fix note", "--yes"])
+    assert rc == 0
+    assert (isolated_env / rel).read_text(encoding="utf-8") == original
+
+
+def test_write_tools_no_apply_in_schema() -> None:
+    from second_brain.pipelines.maintainer import build_maintainer_extra_tools, _PlanCollector
+
+    vault = Path("/tmp/unused-vault")
+    collector = _PlanCollector(vault, [])
+    tools = build_maintainer_extra_tools(vault, collector)
+    write_names = {
+        "maintainer_restore",
+        "maintainer_rollback",
+        "maintainer_quarantine",
+        "maintainer_quarantine_restore",
+        "maintainer_rag_reindex",
+        "maintainer_rag_rebuild_vec",
+        "maintainer_curate_repair",
+    }
+    for t in tools:
+        if t.name in write_names:
+            schema = t.args_schema.model_json_schema() if t.args_schema else {}
+            props = schema.get("properties") or {}
+            assert "apply" not in props, t.name
+
+
+def test_sb_dispatches_ctl(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    class _FakeCtl:
+        COMMANDS = ("maintain-revisions",)
+
+        @staticmethod
+        def main(argv: list[str] | None = None) -> int:
+            calls.append(list(argv or []))
+            return 0
+
+    monkeypatch.setattr("second_brain.cli.app._load_ctl_module", lambda: _FakeCtl())
+
+    from second_brain.cli import main
+
+    rc = main(["maintain-revisions", "--limit", "1", "--vault-root", str(isolated_env)])
+    assert rc == 0
+    assert calls and calls[0][0] == "maintain-revisions"
+    assert "--limit" in calls[0]
+
+
+def test_sb_no_tty_prints_help(isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: False)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    from second_brain.cli import main
+
+    rc = main([])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "ask" in out
+    assert "maintain-rollback" in out
+
+
+def test_plain_mode_no_ansi(isolated_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from second_brain.pipelines import query as query_mod
+
+    monkeypatch.setattr(
+        query_mod,
+        "run_agent_loop",
+        lambda *_a, **_k: {"ok": True, "answer": "plain"},
+    )
+    monkeypatch.setattr(query_mod, "acquire_gpu", lambda *_a, **_k: _DummyLock())
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    from second_brain.cli import main
+
+    main(["ask", "hi"])
+    out = capsys.readouterr().out
+    assert re.search(r"\x1b\[", out) is None

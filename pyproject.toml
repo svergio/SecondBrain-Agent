@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "second-brain-agent"
+version = "2.0.0"
+description = "Second Brain vault agents and operator CLI"
+requires-python = ">=3.11"
+dependencies = [
+    "rich>=13",
+    "prompt_toolkit>=3.0",
+]
+
+[project.scripts]
+sb = "second_brain.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["second_brain*"]
+
+[tool.setuptools.package-data]
+second_brain = ["prompts/*", "config/*", "locale/*", ".agents/**/*"]
