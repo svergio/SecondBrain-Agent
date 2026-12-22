@@ -17,11 +17,11 @@ if TYPE_CHECKING:
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _BANNER_LINES = (
-    " ____  _                 _           _       ",
-    "/ ___|| |__   ___  _ __ | |__   __ _| |_ ___ ",
-    "\\___ \\| '_ \\ / _ \\| '_ \\| '_ \\ / _` | __/ _ \\",
-    " ___) | |_) | (_) | | | | | | | (_| | ||  __/",
-    "|____/|_.__/ \\___/|_| |_|_| |_|\\__,_|\\__\\___|",
+    " ____  ____  ",
+    "/ ___|| __ ) ",
+    "\\___ \\|  _ \\ ",
+    " ___) | |_) |",
+    "|____/|____/ ",
 )
 
 
@@ -37,7 +37,7 @@ class Ui:
         body = Text()
         for line in _BANNER_LINES:
             body.append(line + "\n", style="bold cyan")
-        body.append(f"v{version}", style="dim")
+        body.append(f"Second Brain v{version}", style="dim")
         self.console.print(Panel(body, border_style="cyan", padding=(0, 1)))
 
     @contextmanager
@@ -68,7 +68,7 @@ class Ui:
         self.console.print()
         self.console.print(Markdown(text))
         if paths:
-            self.console.print(Text("Paths: " + ", ".join(f"`{p}`" for p in paths), style="dim"))
+            self.console.print(Text("Paths: " + ", ".join(paths), style="dim"))
 
     def plan(self, plan: MaintainPlan) -> None:
         if not plan.actions:
